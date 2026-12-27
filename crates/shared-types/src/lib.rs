@@ -116,6 +116,10 @@ pub struct TorrentProgress {
     pub downloaded_bytes: u64,
     pub total_bytes: u64,
     pub speed_bytes_per_second: u64,
+    #[serde(default)]
+    pub upload_speed_bytes_per_second: u64,
+    #[serde(default)]
+    pub peers_connected: usize,
     pub percentage: f64,
     pub status: String,
     pub error: Option<String>,

@@ -218,13 +218,16 @@ export default function App() {
     if (!isTauri) return;
     const list = await invoke<TorrentProgress[]>('list_torrents');
     const sig = list
-      .map((t) => `${t.id}:${t.status}:${t.downloadedBytes}:${t.totalBytes}:${t.speedBytesPerSecond}:${t.name}`)
+      .map(
+        (t) =>
+          `${t.id}:${t.status}:${t.downloadedBytes}:${t.totalBytes}:${t.speedBytesPerSecond}:${t.uploadSpeedBytesPerSecond ?? 0}:${t.peersConnected ?? 0}:${t.name}`
+      )
       .join('|');
     if (sig !== lastTorrentSigRef.current) {
       lastTorrentSigRef.current = sig;
       setTorrents(list);
-      if (list.length > 0) {
-        setPendingTorrents([]);
+      if (list.some((t) => t.id > 0)) {
+        setPendingTorrents((prev) => (prev.length > 0 && list.every((t) => t.id > 0) ? [] : prev));
       }
     }
   }, [isTauri]);
@@ -236,6 +239,16 @@ export default function App() {
     invoke<AppSettings>('get_settings')
       .then(setSettings)
       .catch((e) => setErrorMsg(String(e)));
+    invoke<[string, string][]>('list_bookmarks')
+      .then((rows) => {
+        if (rows.length > 0) setBookmarks(rows.map(([u]) => u));
+      })
+      .catch(() => {});
+    invoke<[string, string][]>('list_history')
+      .then((rows) => {
+        if (rows.length > 0) setHistory(rows.map(([u]) => u));
+      })
+      .catch(() => {});
 
     const unlistenProgress = listen<DownloadProgress>('download-progress', (event) => {
       const updated = event.payload;
@@ -304,7 +317,8 @@ export default function App() {
       if (!url) return;
       setBrowserUrl(url);
       if (!privateMode) {
-        setHistory((prev) => [url, ...prev.filter((h) => h !== url)].slice(0, 20));
+        setHistory((prev) => [url, ...prev.filter((h) => h !== url)].slice(0, 30));
+        invoke('add_history', { url, title: url }).catch(() => {});
       }
     });
     return () => {
@@ -347,7 +361,10 @@ export default function App() {
         percentage: t.percentage ?? 0,
         etaSeconds: eta,
         category: 'other',
-        meta: 'BitTorrent',
+        meta:
+          (t.peersConnected ?? 0) > 0 || (t.uploadSpeedBytesPerSecond ?? 0) > 0
+            ? `${t.peersConnected ?? 0} peers • ↑ ${formatBytes(t.uploadSpeedBytesPerSecond ?? 0)}/s`
+            : 'BitTorrent',
         error: t.error,
         raw: t,
       };
@@ -406,12 +423,10 @@ export default function App() {
       setAddingTransfer(true);
       try {
         if (isTauri) {
-          const added = await invoke<TorrentProgress>('add_torrent', {
+          await invoke<TorrentProgress>('add_torrent', {
             source: unquoted,
             destination: dest ?? null,
           });
-          setPendingTorrents((prev) => [added, ...prev]);
-          setSelectedKey(`torrent-pending:0`);
           await refreshTorrents();
         }
         setView('transfers');
@@ -466,7 +481,7 @@ export default function App() {
     }
   }
 
-  async function handleRemoveTransfer(item: UnifiedTransfer) {
+  async function handleRemoveTransfer(item: UnifiedTransfer, deleteFiles = false) {
     if (!isTauri) return;
     if (item.kind === 'http') {
       const norm = normalizeStatus(item.status);
@@ -477,17 +492,49 @@ export default function App() {
       }
       await refreshDownloads();
     } else {
-      await invoke('delete_torrent', { id: item.raw.id, deleteFiles: false });
+      await invoke('delete_torrent', { id: item.raw.id, deleteFiles });
       await refreshTorrents();
     }
     if (selectedKey === item.key) setSelectedKey(null);
   }
 
+  async function handlePauseAll() {
+    if (!isTauri) return;
+    await invoke('pause_all_transfers');
+    await refreshDownloads();
+    await refreshTorrents();
+  }
+
+  async function handleResumeAll() {
+    if (!isTauri) return;
+    await invoke('resume_all_transfers');
+    await refreshDownloads();
+    await refreshTorrents();
+  }
+
+  async function handleClearCompleted() {
+    if (!isTauri) return;
+    await invoke('clear_completed_downloads');
+    await refreshDownloads();
+  }
+
   async function handleSaveSettings() {
     setErrorMsg(null);
+    const cleaned: AppSettings = {
+      ...settings,
+      maxConcurrentDownloads: Math.max(1, Math.min(10, Number(settings.maxConcurrentDownloads) || 3)),
+      defaultConnections: Math.max(1, Math.min(32, Number(settings.defaultConnections) || 16)),
+      globalSpeedLimitBps: Math.max(0, Number(settings.globalSpeedLimitBps) || 0),
+      proxyUrl: settings.proxyUrl?.trim() ? settings.proxyUrl.trim() : undefined,
+    };
+    if (cleaned.proxyUrl && !/^(https?|socks5h?):\/\//i.test(cleaned.proxyUrl)) {
+      setErrorMsg('Proxy URL must start with http://, https://, socks5://, or socks5h://');
+      return;
+    }
+    setSettings(cleaned);
     try {
       if (isTauri) {
-        await invoke('save_settings', { settings });
+        await invoke('save_settings', { settings: cleaned });
       }
       setSavedNotice(true);
       setTimeout(() => setSavedNotice(false), 2000);
@@ -655,6 +702,30 @@ export default function App() {
           >
             ✕ Remove
           </button>
+          <button
+            type="button"
+            onClick={handlePauseAll}
+            className="rounded-md border border-neutral-700 bg-neutral-800/80 px-2 py-1 text-xs text-neutral-300 hover:bg-neutral-700"
+            title="Pause all transfers"
+          >
+            ⏸ All
+          </button>
+          <button
+            type="button"
+            onClick={handleResumeAll}
+            className="rounded-md border border-neutral-700 bg-neutral-800/80 px-2 py-1 text-xs text-neutral-300 hover:bg-neutral-700"
+            title="Resume all paused/failed"
+          >
+            ▶ All
+          </button>
+          <button
+            type="button"
+            onClick={handleClearCompleted}
+            className="rounded-md border border-neutral-700 bg-neutral-800/80 px-2 py-1 text-xs text-neutral-400 hover:bg-neutral-700"
+            title="Clear completed/cancelled HTTP downloads"
+          >
+            Clear Done
+          </button>
           {view === 'transfers' && (
             <input
               type="text"
@@ -793,6 +864,36 @@ export default function App() {
             {/* Dense Transfer Table (Desktop) + Touch Cards (Mobile) */}
             <div className="min-h-0 flex-1 overflow-auto">
               <div className="flex flex-col gap-2 p-2.5 md:hidden">
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Search downloads..."
+                    className="min-w-0 flex-1 rounded-md border border-neutral-800 bg-neutral-900 px-2.5 py-1.5 text-xs text-neutral-100 outline-none focus:border-emerald-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={handlePauseAll}
+                    className="rounded-md border border-neutral-800 bg-neutral-900 px-2 py-1.5 text-[11px] text-amber-300"
+                  >
+                    ⏸ All
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleResumeAll}
+                    className="rounded-md border border-neutral-800 bg-neutral-900 px-2 py-1.5 text-[11px] text-emerald-300"
+                  >
+                    ▶ All
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleClearCompleted}
+                    className="rounded-md border border-neutral-800 bg-neutral-900 px-2 py-1.5 text-[11px] text-neutral-400"
+                  >
+                    Clear
+                  </button>
+                </div>
                 {filteredTransfers.length === 0 ? (
                   <div className="rounded-lg border border-dashed border-neutral-800 px-4 py-12 text-center text-xs text-neutral-500">
                     No transfers match this filter. Paste a URL, magnet link, or `.torrent` above.
@@ -838,6 +939,9 @@ export default function App() {
                                 {formatBytes(item.downloadedBytes)} /{' '}
                                 {item.totalBytes ? formatBytes(item.totalBytes) : 'Unknown'}
                               </span>
+                              {item.kind === 'torrent' && (
+                                <span className="text-purple-300/80">{item.meta}</span>
+                              )}
                             </div>
                           </div>
                           <div className="text-right text-[11px] font-semibold text-emerald-400">
@@ -864,6 +968,12 @@ export default function App() {
                           </span>
                         </div>
 
+                        {item.error && (
+                          <div className="mt-2 rounded bg-rose-500/10 px-2 py-1 text-[10px] text-rose-300 break-words">
+                            {item.error}
+                          </div>
+                        )}
+
                         <div
                           className="mt-2.5 flex justify-end gap-2"
                           onClick={(e) => e.stopPropagation()}
@@ -885,11 +995,19 @@ export default function App() {
                             </button>
                           )}
                           <button
-                            onClick={() => handleRemoveTransfer(item)}
+                            onClick={() => handleRemoveTransfer(item, false)}
                             className="rounded border border-neutral-700 px-2.5 py-1 text-[11px] text-rose-400"
                           >
                             Remove
                           </button>
+                          {item.kind === 'torrent' && (
+                            <button
+                              onClick={() => handleRemoveTransfer(item, true)}
+                              className="rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[11px] text-rose-300"
+                            >
+                              Del+Files
+                            </button>
+                          )}
                         </div>
                       </div>
                     );
@@ -1232,7 +1350,7 @@ export default function App() {
                       disabled={mediaBusy || mediaAnalysis.protection.status !== 'Unencrypted'}
                       className="rounded-lg bg-emerald-600 px-5 py-2 text-sm font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
                     >
-                      Download &amp; Mux (FFmpeg)
+                      Download Stream
                     </button>
                   </div>
                 </div>
@@ -1326,33 +1444,34 @@ export default function App() {
                   </button>
                   <button
                     type="button"
-                    onClick={() =>
-                      browserUrl &&
+                    onClick={() => {
+                      if (!browserUrl) return;
                       setBookmarks((prev) =>
                         prev.includes(browserUrl) ? prev : [...prev, browserUrl]
-                      )
-                    }
+                      );
+                      if (isTauri) {
+                        invoke('add_bookmark', { url: browserUrl, title: browserUrl }).catch(
+                          () => {}
+                        );
+                      }
+                    }}
                     className="rounded-lg border border-neutral-700 bg-neutral-950 px-2.5 py-1 text-neutral-300 hover:bg-neutral-800"
                   >
                     ★ Bookmark
                   </button>
                   <button
                     type="button"
-                    onClick={async () => {
-                      if (!isTauri) return;
-                      try {
-                        await invoke('open_live_browser', {
-                          url: browserUrl.trim() || 'https://www.google.com',
-                          shieldsEnabled,
-                          privateMode,
-                        });
-                      } catch (err) {
-                        setErrorMsg(String(err));
+                    onClick={() => {
+                      const target = browserUrl.trim() || 'https://www.google.com';
+                      if (isTauri) {
+                        invoke('open_external_url', { url: target }).catch((err) =>
+                          setErrorMsg(String(err))
+                        );
                       }
                     }}
-                    className="hidden rounded-lg bg-cyan-600 px-3 py-1 font-semibold text-white hover:bg-cyan-500 md:inline-block"
+                    className="rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-2.5 py-1 text-cyan-300 hover:bg-cyan-500/20"
                   >
-                    🌐 Open Live Window
+                    ↗ Open in Chrome
                   </button>
                 </div>
               )}
@@ -1412,7 +1531,7 @@ export default function App() {
 
               {/* Main Browser Content: Start Page (2nd Search Bar) OR Live Results/Page */}
               {!browseResult ? (
-                <div className="flex flex-1 flex-col items-center justify-center rounded-xl border border-neutral-800 bg-neutral-900/50 px-4 py-10">
+                <div className="flex flex-1 flex-col items-center justify-center rounded-xl border border-neutral-800 bg-neutral-900/50 px-4 py-8 overflow-y-auto">
                   <div className="mb-5 text-3xl font-bold tracking-tight text-neutral-100">
                     Search &amp; Grab
                   </div>
@@ -1433,7 +1552,7 @@ export default function App() {
                       disabled={scanning}
                       className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-emerald-600 text-sm font-bold text-white hover:bg-emerald-500"
                     >
-                      →
+                      {scanning ? '…' : '→'}
                     </button>
                   </form>
                   <div className="mt-6 flex flex-wrap justify-center gap-2 text-xs">
@@ -1454,6 +1573,54 @@ export default function App() {
                       </button>
                     ))}
                   </div>
+                  {bookmarks.length > 0 && (
+                    <div className="mt-6 w-full max-w-md">
+                      <div className="mb-1.5 text-[10px] font-bold tracking-wider text-neutral-500 uppercase">
+                        Bookmarks
+                      </div>
+                      <div className="flex flex-wrap gap-1.5 text-[11px]">
+                        {bookmarks.slice(0, 8).map((bm) => (
+                          <button
+                            key={bm}
+                            type="button"
+                            onClick={() => navigateBrowser(bm)}
+                            className="max-w-[180px] truncate rounded-md border border-neutral-800 bg-neutral-950 px-2.5 py-1 text-neutral-300 hover:border-emerald-500/40"
+                          >
+                            ★ {bm.replace(/^https?:\/\//, '')}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  {history.length > 0 && (
+                    <div className="mt-4 w-full max-w-md">
+                      <div className="mb-1.5 flex items-center justify-between text-[10px] font-bold tracking-wider text-neutral-500 uppercase">
+                        <span>Recent History</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setHistory([]);
+                            if (isTauri) invoke('clear_history').catch(() => {});
+                          }}
+                          className="text-neutral-400 hover:text-neutral-200"
+                        >
+                          Clear
+                        </button>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5 text-[11px]">
+                        {history.slice(0, 6).map((h) => (
+                          <button
+                            key={h}
+                            type="button"
+                            onClick={() => navigateBrowser(h)}
+                            className="max-w-[180px] truncate rounded-md border border-neutral-800 bg-neutral-950 px-2.5 py-1 text-neutral-400 hover:text-neutral-200"
+                          >
+                            {h.replace(/^https?:\/\//, '')}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
               ) : (
                 <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto rounded-xl border border-neutral-800 bg-neutral-900/60 p-3">
@@ -1578,6 +1745,21 @@ export default function App() {
                   className="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-500"
                 >
                   Save Settings
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSettings({
+                      ...settings,
+                      maxConcurrentDownloads: 3,
+                      defaultConnections: 16,
+                      globalSpeedLimitBps: 0,
+                      proxyUrl: '',
+                    })
+                  }
+                  className="rounded-lg border border-neutral-700 bg-neutral-950 px-4 py-2 text-sm text-neutral-300 hover:bg-neutral-800"
+                >
+                  Reset Defaults
                 </button>
                 {savedNotice && <span className="text-sm text-emerald-400">Saved!</span>}
               </div>

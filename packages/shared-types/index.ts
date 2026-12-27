@@ -44,6 +44,8 @@ export interface TorrentProgress {
   downloadedBytes: number;
   totalBytes: number;
   speedBytesPerSecond: number;
+  uploadSpeedBytesPerSecond?: number;
+  peersConnected?: number;
   percentage: number;
   status: string;
   error?: string;

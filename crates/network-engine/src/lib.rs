@@ -22,6 +22,7 @@ pub struct RemoteProbe {
     pub accepts_ranges: bool,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
+    pub suggested_filename: Option<String>,
 }
 
 /// Token-bucket speed limiter supporting dynamic global bandwidth limits (0 = unlimited).
@@ -123,13 +124,19 @@ impl NetworkClient {
             }
         });
 
+        let ua = if cfg!(target_os = "android") {
+            "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
+        } else {
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+        };
+
         let mut builder = Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .read_timeout(Duration::from_secs(30))
             .tcp_nodelay(true)
             .pool_max_idle_per_host(64)
             .redirect(redirect_policy)
-            .user_agent("AdvancedDownloadManager/0.1");
+            .user_agent(ua);
 
         if let Some(p) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
             let proxy = Proxy::all(p).map_err(|e| NetworkError::InvalidProxy(e.to_string()))?;
@@ -142,21 +149,61 @@ impl NetworkClient {
     }
 
     pub async fn get_text(&self, url: &str) -> Result<String, NetworkError> {
-        let resp = self.client.get(url).send().await?;
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(NetworkError::UnexpectedStatus(status));
+        let mut attempt = 0u32;
+        loop {
+            let res = self.client.get(url).send().await;
+            match res {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status.is_success() {
+                        return Ok(resp.text().await?);
+                    }
+                    if is_retryable_status(status) && attempt < 3 {
+                        let wait = parse_retry_after(resp.headers())
+                            .unwrap_or_else(|| backoff_duration(attempt));
+                        attempt += 1;
+                        tokio::time::sleep(wait).await;
+                        continue;
+                    }
+                    return Err(NetworkError::UnexpectedStatus(status));
+                }
+                Err(e) if attempt < 3 => {
+                    attempt += 1;
+                    tokio::time::sleep(backoff_duration(attempt)).await;
+                    let _ = e;
+                }
+                Err(e) => return Err(NetworkError::Http(e)),
+            }
         }
-        Ok(resp.text().await?)
     }
 
     pub async fn get_bytes(&self, url: &str) -> Result<Vec<u8>, NetworkError> {
-        let resp = self.client.get(url).send().await?;
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(NetworkError::UnexpectedStatus(status));
+        let mut attempt = 0u32;
+        loop {
+            let res = self.client.get(url).send().await;
+            match res {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status.is_success() {
+                        return Ok(resp.bytes().await?.to_vec());
+                    }
+                    if is_retryable_status(status) && attempt < 3 {
+                        let wait = parse_retry_after(resp.headers())
+                            .unwrap_or_else(|| backoff_duration(attempt));
+                        attempt += 1;
+                        tokio::time::sleep(wait).await;
+                        continue;
+                    }
+                    return Err(NetworkError::UnexpectedStatus(status));
+                }
+                Err(e) if attempt < 3 => {
+                    attempt += 1;
+                    tokio::time::sleep(backoff_duration(attempt)).await;
+                    let _ = e;
+                }
+                Err(e) => return Err(NetworkError::Http(e)),
+            }
         }
-        Ok(resp.bytes().await?.to_vec())
     }
 
     pub async fn probe(&self, url: &str) -> Result<RemoteProbe, NetworkError> {
@@ -172,6 +219,7 @@ impl NetworkClient {
         let mut accepts_ranges = false;
         let mut etag = None;
         let mut last_modified = None;
+        let mut suggested_filename = None;
 
         let mut head_req = self.client.head(url);
         if let Some(hdrs) = custom_headers {
@@ -196,6 +244,8 @@ impl NetworkClient {
 
                 etag = header_str(headers, header::ETAG);
                 last_modified = header_str(headers, header::LAST_MODIFIED);
+                suggested_filename =
+                    parse_content_disposition(headers.get(header::CONTENT_DISPOSITION));
             }
         }
 
@@ -214,6 +264,10 @@ impl NetworkClient {
             }
             if last_modified.is_none() {
                 last_modified = header_str(headers, header::LAST_MODIFIED);
+            }
+            if suggested_filename.is_none() {
+                suggested_filename =
+                    parse_content_disposition(headers.get(header::CONTENT_DISPOSITION));
             }
 
             if resp.status() == StatusCode::PARTIAL_CONTENT {
@@ -234,6 +288,7 @@ impl NetworkClient {
             accepts_ranges,
             etag,
             last_modified,
+            suggested_filename,
         })
     }
 
@@ -283,6 +338,29 @@ fn parse_content_range_total(val: Option<&header::HeaderValue>) -> Option<u64> {
         return None;
     }
     total_str.trim().parse::<u64>().ok()
+}
+
+fn parse_content_disposition(val: Option<&header::HeaderValue>) -> Option<String> {
+    let s = val?.to_str().ok()?;
+    for part in s.split(';') {
+        let trimmed = part.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("filename*=") {
+            let orig = &trimmed[trimmed.len() - rest.len()..];
+            let name = orig.split("''").nth(1).unwrap_or(orig);
+            let cleaned = name.trim_matches('"').trim();
+            if !cleaned.is_empty() {
+                return Some(cleaned.to_string());
+            }
+        } else if let Some(rest) = lower.strip_prefix("filename=") {
+            let orig = &trimmed[trimmed.len() - rest.len()..];
+            let cleaned = orig.trim_matches('"').trim();
+            if !cleaned.is_empty() {
+                return Some(cleaned.to_string());
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]

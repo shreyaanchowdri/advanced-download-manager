@@ -111,13 +111,117 @@ async fn list_downloads(state: State<'_, AppState>) -> Result<Vec<DownloadProgre
 
 #[tauri::command]
 async fn delete_download(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    let _ = state.engine.cancel_download(&id).await;
     state
         .engine
-        .storage
         .delete_download(&id)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn pause_all_transfers(state: State<'_, AppState>) -> Result<(), String> {
+    let _ = state.engine.pause_all().await;
+    let _ = state.torrents.pause_all().await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn resume_all_transfers(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    if let Ok(list) = state.engine.storage.list_downloads().await {
+        for job in list {
+            if matches!(job.status, DownloadStatus::Paused | DownloadStatus::Failed) {
+                spawn_download_task(app.clone(), Arc::clone(&state.engine), job.id);
+            }
+        }
+    }
+    let _ = state.torrents.resume_all().await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn clear_completed_downloads(state: State<'_, AppState>) -> Result<(), String> {
+    state
+        .engine
+        .clear_completed()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_bookmarks(state: State<'_, AppState>) -> Result<Vec<(String, String)>, String> {
+    state
+        .engine
+        .storage
+        .list_bookmarks()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn add_bookmark(
+    state: State<'_, AppState>,
+    url: String,
+    title: String,
+) -> Result<(), String> {
+    state
+        .engine
+        .storage
+        .add_bookmark(&url, &title)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn remove_bookmark(state: State<'_, AppState>, url: String) -> Result<(), String> {
+    state
+        .engine
+        .storage
+        .remove_bookmark(&url)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_history(state: State<'_, AppState>) -> Result<Vec<(String, String)>, String> {
+    state
+        .engine
+        .storage
+        .list_history()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn clear_history(state: State<'_, AppState>) -> Result<(), String> {
+    state
+        .engine
+        .storage
+        .clear_history()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn open_external_url(url: String) -> Result<(), String> {
+    let parsed = validate_download_url(&url).map_err(|e| e.to_string())?;
+    let u = parsed.to_string();
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", &u])
+            .spawn();
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = std::process::Command::new("am")
+            .args(["start", "-a", "android.intent.action.VIEW", "-d", &u])
+            .spawn();
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "android")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(&u).spawn();
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -193,27 +297,62 @@ async fn download_media(
     let _ = app.emit("download-progress", job.clone());
 
     let storage = state.engine.storage.clone();
+    let engine_ref = Arc::clone(&state.engine);
     let app_bg = app.clone();
     tauri::async_runtime::spawn(async move {
-        match download_and_mux_with_ffmpeg(
-            &video_url,
-            audio_url.as_deref(),
-            &dest,
-            protection_status,
-        )
-        .await
+        #[cfg(target_os = "android")]
         {
-            Ok(()) => {
-                if let Ok(meta) = tokio::fs::metadata(&dest).await {
-                    job.total_bytes = Some(meta.len());
-                    job.downloaded_bytes = meta.len();
+            let _ = audio_url;
+            let client = engine_ref.network_client().await;
+            let mut last_emit = std::time::Instant::now();
+            let start_time = std::time::Instant::now();
+            match download_hls_to_file(&client, &video_url, &dest, |bytes, done, total| {
+                if last_emit.elapsed().as_millis() >= 400 || done == total {
+                    last_emit = std::time::Instant::now();
+                    let secs = start_time.elapsed().as_secs_f64().max(0.2);
+                    job.downloaded_bytes = bytes;
+                    job.speed_bytes_per_second = (bytes as f64 / secs) as u64;
+                    job.percentage = Some((done as f64 / total.max(1) as f64) * 100.0);
+                    let _ = app_bg.emit("download-progress", job.clone());
                 }
-                job.percentage = Some(100.0);
-                job.status = DownloadStatus::Completed;
+            })
+            .await
+            {
+                Ok(total_bytes) => {
+                    job.total_bytes = Some(total_bytes);
+                    job.downloaded_bytes = total_bytes;
+                    job.percentage = Some(100.0);
+                    job.status = DownloadStatus::Completed;
+                }
+                Err(e) => {
+                    job.status = DownloadStatus::Failed;
+                    job.error = Some(e.to_string());
+                }
             }
-            Err(e) => {
-                job.status = DownloadStatus::Failed;
-                job.error = Some(e.to_string());
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = engine_ref;
+            match download_and_mux_with_ffmpeg(
+                &video_url,
+                audio_url.as_deref(),
+                &dest,
+                protection_status,
+            )
+            .await
+            {
+                Ok(()) => {
+                    if let Ok(meta) = tokio::fs::metadata(&dest).await {
+                        job.total_bytes = Some(meta.len());
+                        job.downloaded_bytes = meta.len();
+                    }
+                    job.percentage = Some(100.0);
+                    job.status = DownloadStatus::Completed;
+                }
+                Err(e) => {
+                    job.status = DownloadStatus::Failed;
+                    job.error = Some(e.to_string());
+                }
             }
         }
         let _ = storage.upsert_download(&job).await;
@@ -921,9 +1060,9 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
     if (HOME_URL && !document.getElementById('__adm-status-spacer')) {{
       const sb = document.createElement('div');
       sb.id = '__adm-status-spacer';
-      sb.style.cssText = 'position:fixed;top:0;left:0;right:0;height:34px;background:#0a0a0a;z-index:2147483646;pointer-events:none;';
+      sb.style.cssText = 'position:fixed;top:0;left:0;right:0;height:max(34px, env(safe-area-inset-top, 34px));background:#0a0a0a;z-index:2147483646;pointer-events:none;';
       document.documentElement.appendChild(sb);
-      document.documentElement.style.paddingTop = '34px';
+      document.documentElement.style.paddingTop = 'max(34px, env(safe-area-inset-top, 34px))';
     }}
     const host = document.createElement('div');
     host.id = '__adm-browser-bar-host';
@@ -1248,6 +1387,7 @@ pub fn run() {
 
             let default_dest = download_dir.to_string_lossy().to_string();
             let repo = tauri::async_runtime::block_on(StorageRepository::connect(&db_path))?;
+            let _ = tauri::async_runtime::block_on(repo.reset_interrupted_downloads());
             let mut settings = tauri::async_runtime::block_on(repo.get_settings(&default_dest))?;
             if !probe(Path::new(&settings.default_destination)) {
                 settings.default_destination = default_dest.clone();
@@ -1407,6 +1547,15 @@ pub fn run() {
             cancel_download,
             list_downloads,
             delete_download,
+            pause_all_transfers,
+            resume_all_transfers,
+            clear_completed_downloads,
+            list_bookmarks,
+            add_bookmark,
+            remove_bookmark,
+            list_history,
+            clear_history,
+            open_external_url,
             analyze_media,
             download_media,
             scan_page_media,

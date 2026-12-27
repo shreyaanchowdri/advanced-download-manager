@@ -45,6 +45,13 @@ fn patch_android_manifest() {
         }
     }
 
+    if !content.contains("android:scheme=\"magnet\"") {
+        let intent = "            <intent-filter>\n                <action android:name=\"android.intent.action.VIEW\" />\n                <category android:name=\"android.intent.category.DEFAULT\" />\n                <category android:name=\"android.intent.category.BROWSABLE\" />\n                <data android:scheme=\"magnet\" />\n            </intent-filter>\n";
+        if let Some(pos) = content.find("</activity>") {
+            content.insert_str(pos, intent);
+        }
+    }
+
     let _ = std::fs::write(manifest_path, content);
 }
 
@@ -78,6 +85,7 @@ class DownloadForegroundService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private val channelId = "adm_downloads"
     private val notifId = 1001
+    private var idleTicks = 0
 
     private val ticker = object : Runnable {
         override fun run() {
@@ -89,7 +97,7 @@ class DownloadForegroundService : Service() {
     override fun onCreate() {
         super.onCreate()
         createChannel()
-        val notif = buildNotification("ADM Background Engine", "Ready for downloads")
+        val notif = buildNotification("ADM Background Engine", "Checking transfers...", false)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(notifId, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
@@ -99,6 +107,7 @@ class DownloadForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        idleTicks = 0
         return START_STICKY
     }
 
@@ -143,18 +152,29 @@ class DownloadForegroundService : Service() {
             val active = obj.optInt("active", 0)
             val title = obj.optString("title", "ADM Downloads")
             val text = obj.optString("text", "")
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             if (active > 0) {
+                idleTicks = 0
                 acquireWakeLock()
+                nm.notify(notifId, buildNotification(title, text, true))
             } else {
                 releaseWakeLock()
+                idleTicks += 1
+                if (idleTicks >= 3) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        stopForeground(true)
+                    }
+                    stopSelf()
+                }
             }
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            nm.notify(notifId, buildNotification(title, text))
         } catch (_: Exception) {
         }
     }
 
-    private fun buildNotification(title: String, text: String): Notification {
+    private fun buildNotification(title: String, text: String, ongoing: Boolean): Notification {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -174,7 +194,7 @@ class DownloadForegroundService : Service() {
             .setContentTitle(title)
             .setContentText(text)
             .setSmallIcon(android.R.drawable.stat_sys_download)
-            .setOngoing(true)
+            .setOngoing(ongoing)
             .setContentIntent(pi)
             .build()
     }

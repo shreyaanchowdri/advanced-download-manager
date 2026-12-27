@@ -160,6 +160,9 @@ impl DownloadEngine {
         self.storage.upsert_download(&job).await?;
         if let Some(hdrs) = req.headers {
             if !hdrs.is_empty() {
+                if let Ok(json) = serde_json::to_string(&hdrs) {
+                    let _ = self.storage.save_download_headers(&job.id, &json).await;
+                }
                 self.job_headers.lock().await.insert(job.id.clone(), hdrs);
             }
         }
@@ -197,6 +200,44 @@ impl DownloadEngine {
             job.status = DownloadStatus::Cancelled;
             job.speed_bytes_per_second = 0;
             self.storage.upsert_download(&job).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn delete_download(&self, id: &str) -> Result<(), DownloadError> {
+        let _ = self.cancel_download(id).await;
+        if let Some(job) = self.storage.get_download(id).await? {
+            if let Ok(segs) = self.storage.list_segments(id).await {
+                cleanup_part_files(&job.destination, &segs).await;
+            }
+        }
+        self.job_headers.lock().await.remove(id);
+        self.storage.delete_download(id).await?;
+        Ok(())
+    }
+
+    pub async fn pause_all(&self) -> Result<(), DownloadError> {
+        let list = self.storage.list_downloads().await?;
+        for job in list {
+            if matches!(
+                job.status,
+                DownloadStatus::Queued | DownloadStatus::Connecting | DownloadStatus::Downloading
+            ) {
+                let _ = self.pause_download(&job.id).await;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn clear_completed(&self) -> Result<(), DownloadError> {
+        let list = self.storage.list_downloads().await?;
+        for job in list {
+            if matches!(
+                job.status,
+                DownloadStatus::Completed | DownloadStatus::Cancelled
+            ) {
+                let _ = self.delete_download(&job.id).await;
+            }
         }
         Ok(())
     }
@@ -256,7 +297,7 @@ impl DownloadEngine {
     async fn execute_download_inner(
         &self,
         job: &mut DownloadProgress,
-        ctrl_rx: watch::Receiver<ControlSignal>,
+        mut ctrl_rx: watch::Receiver<ControlSignal>,
         progress_tx: Option<&mpsc::UnboundedSender<DownloadProgress>>,
     ) -> Result<(), DownloadError> {
         job.status = DownloadStatus::Connecting;
@@ -265,10 +306,33 @@ impl DownloadEngine {
         emit_progress_opt(progress_tx, job);
 
         let client = self.network_client().await;
-        let custom_headers = self.job_headers.lock().await.get(&job.id).cloned();
-        let probe = client
-            .probe_with_headers(&job.url, custom_headers.as_ref())
-            .await?;
+        let mut custom_headers = self.job_headers.lock().await.get(&job.id).cloned();
+        if custom_headers.is_none() {
+            if let Ok(Some(json)) = self.storage.get_download_headers(&job.id).await {
+                if let Ok(parsed) = serde_json::from_str::<HashMap<String, String>>(&json) {
+                    custom_headers = Some(parsed);
+                }
+            }
+        }
+
+        let probe = tokio::select! {
+            _ = ctrl_rx.changed() => {
+                let sig = *ctrl_rx.borrow();
+                if sig == ControlSignal::Pause {
+                    job.status = DownloadStatus::Paused;
+                    self.storage.upsert_download(job).await?;
+                    emit_progress_opt(progress_tx, job);
+                    return Ok(());
+                } else if sig == ControlSignal::Cancel {
+                    job.status = DownloadStatus::Cancelled;
+                    self.storage.upsert_download(job).await?;
+                    emit_progress_opt(progress_tx, job);
+                    return Ok(());
+                }
+                client.probe_with_headers(&job.url, custom_headers.as_ref()).await?
+            }
+            res = client.probe_with_headers(&job.url, custom_headers.as_ref()) => res?,
+        };
         let mut segments = self.storage.list_segments(&job.id).await?;
 
         if !segments.is_empty() {
@@ -287,6 +351,21 @@ impl DownloadEngine {
                 ));
             }
         } else {
+            if job.filename == "download.bin" || !job.filename.contains('.') {
+                if let Some(suggested) = probe.suggested_filename.as_deref() {
+                    if let Some(parent) = Path::new(&job.destination).parent() {
+                        if let Ok(new_dest) = safe_destination_path(parent, suggested) {
+                            if !fs::try_exists(&new_dest).await.unwrap_or(false) {
+                                if let Some(name) = new_dest.file_name() {
+                                    job.filename = name.to_string_lossy().to_string();
+                                    job.category = infer_category(&job.filename);
+                                    job.destination = new_dest.to_string_lossy().to_string();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             job.total_bytes = probe.content_length;
             self.storage
                 .set_validators(

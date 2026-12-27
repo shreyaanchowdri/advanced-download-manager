@@ -61,6 +61,9 @@ impl StorageRepository {
         sqlx::query("PRAGMA synchronous = NORMAL;")
             .execute(&pool)
             .await?;
+        sqlx::query("PRAGMA busy_timeout = 5000;")
+            .execute(&pool)
+            .await?;
         if let Err(err) = sqlx::migrate!("./migrations").run(&pool).await {
             if matches!(err, sqlx::migrate::MigrateError::VersionMismatch(_)) {
                 sqlx::query("DROP TABLE IF EXISTS _sqlx_migrations;")
@@ -84,6 +87,9 @@ impl StorageRepository {
             )
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
+                filename = excluded.filename,
+                destination = excluded.destination,
+                connections = excluded.connections,
                 downloaded_bytes = excluded.downloaded_bytes,
                 total_bytes = excluded.total_bytes,
                 status = excluded.status,
@@ -337,6 +343,7 @@ impl StorageRepository {
             VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(info_hash) DO UPDATE SET
                 name = excluded.name,
+                destination = excluded.destination,
                 status = excluded.status
             "#,
         )
@@ -372,6 +379,102 @@ impl StorageRepository {
     pub async fn delete_saved_torrent(&self, info_hash: &str) -> Result<(), StorageError> {
         sqlx::query("DELETE FROM torrents WHERE info_hash = ?")
             .bind(info_hash)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn reset_interrupted_downloads(&self) -> Result<(), StorageError> {
+        sqlx::query(
+            "UPDATE downloads SET status = 'paused', updated_at = ? WHERE status IN ('downloading', 'connecting')",
+        )
+        .bind(chrono_now_ms())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn save_download_headers(
+        &self,
+        download_id: &str,
+        headers_json: &str,
+    ) -> Result<(), StorageError> {
+        sqlx::query(
+            "INSERT INTO download_headers (download_id, headers_json) VALUES (?, ?) ON CONFLICT(download_id) DO UPDATE SET headers_json = excluded.headers_json",
+        )
+        .bind(download_id)
+        .bind(headers_json)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_download_headers(
+        &self,
+        download_id: &str,
+    ) -> Result<Option<String>, StorageError> {
+        let row = sqlx::query("SELECT headers_json FROM download_headers WHERE download_id = ?")
+            .bind(download_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|r| r.get("headers_json")))
+    }
+
+    pub async fn add_bookmark(&self, url: &str, title: &str) -> Result<(), StorageError> {
+        sqlx::query(
+            "INSERT INTO browser_bookmarks (url, title, created_at) VALUES (?, ?, ?) ON CONFLICT(url) DO UPDATE SET title = excluded.title",
+        )
+        .bind(url)
+        .bind(title)
+        .bind(chrono_now_ms())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_bookmarks(&self) -> Result<Vec<(String, String)>, StorageError> {
+        let rows = sqlx::query("SELECT url, title FROM browser_bookmarks ORDER BY created_at DESC")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| (r.get("url"), r.get("title")))
+            .collect())
+    }
+
+    pub async fn remove_bookmark(&self, url: &str) -> Result<(), StorageError> {
+        sqlx::query("DELETE FROM browser_bookmarks WHERE url = ?")
+            .bind(url)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn add_history(&self, url: &str, title: &str) -> Result<(), StorageError> {
+        sqlx::query(
+            "INSERT INTO browser_history (url, title, visited_at) VALUES (?, ?, ?) ON CONFLICT(url) DO UPDATE SET title = excluded.title, visited_at = excluded.visited_at",
+        )
+        .bind(url)
+        .bind(title)
+        .bind(chrono_now_ms())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_history(&self) -> Result<Vec<(String, String)>, StorageError> {
+        let rows =
+            sqlx::query("SELECT url, title FROM browser_history ORDER BY visited_at DESC LIMIT 50")
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| (r.get("url"), r.get("title")))
+            .collect())
+    }
+
+    pub async fn clear_history(&self) -> Result<(), StorageError> {
+        sqlx::query("DELETE FROM browser_history")
             .execute(&self.pool)
             .await?;
         Ok(())

@@ -195,6 +195,8 @@ impl TorrentEngine {
             downloaded_bytes: dl,
             total_bytes: total,
             speed_bytes_per_second: 0,
+            upload_speed_bytes_per_second: 0,
+            peers_connected: 0,
             percentage: pct,
             status: format!("{:?}", stats.state).to_lowercase(),
             error: stats.error,
@@ -221,6 +223,16 @@ impl TorrentEngine {
                         .as_ref()
                         .map(|l| (l.download_speed.mbps * 125_000.0) as u64)
                         .unwrap_or(0);
+                    let upload_bps = stats
+                        .live
+                        .as_ref()
+                        .map(|l| (l.upload_speed.mbps * 125_000.0) as u64)
+                        .unwrap_or(0);
+                    let peers = stats
+                        .live
+                        .as_ref()
+                        .map(|l| l.snapshot.peer_stats.live)
+                        .unwrap_or(0);
                     TorrentProgress {
                         id,
                         name: handle.name().unwrap_or_else(|| "Torrent".into()),
@@ -228,6 +240,8 @@ impl TorrentEngine {
                         downloaded_bytes: dl,
                         total_bytes: total,
                         speed_bytes_per_second: speed_bps,
+                        upload_speed_bytes_per_second: upload_bps,
+                        peers_connected: peers as usize,
                         percentage: pct,
                         status: if stats.finished {
                             "completed".into()
@@ -262,6 +276,28 @@ impl TorrentEngine {
             .unpause(&handle)
             .await
             .map_err(|e| TorrentError::Session(e.to_string()))
+    }
+
+    pub async fn pause_all(&self) -> Result<(), TorrentError> {
+        let Some(session) = self.session.get() else {
+            return Ok(());
+        };
+        let handles: Vec<_> = session.with_torrents(|t| t.map(|(_, h)| h.clone()).collect());
+        for h in handles {
+            let _ = session.pause(&h).await;
+        }
+        Ok(())
+    }
+
+    pub async fn resume_all(&self) -> Result<(), TorrentError> {
+        let Some(session) = self.session.get() else {
+            return Ok(());
+        };
+        let handles: Vec<_> = session.with_torrents(|t| t.map(|(_, h)| h.clone()).collect());
+        for h in handles {
+            let _ = session.unpause(&h).await;
+        }
+        Ok(())
     }
 
     pub async fn delete_torrent(&self, id: usize, delete_files: bool) -> Result<(), TorrentError> {

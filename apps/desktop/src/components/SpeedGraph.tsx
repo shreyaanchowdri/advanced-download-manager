@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useId, useRef, useState } from 'react';
 
 interface SpeedGraphProps {
   currentSpeedBps: number;
@@ -6,18 +6,21 @@ interface SpeedGraphProps {
 }
 
 const MAX_SAMPLES = 60;
+let persistedSamples: number[] = Array(MAX_SAMPLES).fill(0);
 
 export const SpeedGraph = memo(function SpeedGraph({
   currentSpeedBps,
   formatBytes,
 }: SpeedGraphProps) {
-  const [samples, setSamples] = useState<number[]>(() => Array(MAX_SAMPLES).fill(0));
+  const gradId = useId();
+  const [samples, setSamples] = useState<number[]>(() => [...persistedSamples]);
   const latestSpeedRef = useRef(currentSpeedBps);
   latestSpeedRef.current = currentSpeedBps;
 
   useEffect(() => {
     const id = setInterval(() => {
-      setSamples((prev) => [...prev.slice(1), latestSpeedRef.current]);
+      persistedSamples = [...persistedSamples.slice(1), latestSpeedRef.current];
+      setSamples(persistedSamples);
     }, 1000);
     return () => clearInterval(id);
   }, []);
@@ -60,7 +63,7 @@ export const SpeedGraph = memo(function SpeedGraph({
           className="h-full w-full"
         >
           <defs>
-            <linearGradient id="admSpeedGrad" x1="0" y1="0" x2="0" y2="1">
+            <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
               <stop offset="0%" stopColor="#10b981" stopOpacity="0.35" />
               <stop offset="100%" stopColor="#10b981" stopOpacity="0.02" />
             </linearGradient>
@@ -89,7 +92,7 @@ export const SpeedGraph = memo(function SpeedGraph({
               strokeWidth="1"
             />
           ))}
-          <polygon fill="url(#admSpeedGrad)" points={areaPoints} />
+          <polygon fill={`url(#${gradId})`} points={areaPoints} />
           <polyline
             fill="none"
             stroke="#10b981"
