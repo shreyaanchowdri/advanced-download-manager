@@ -150,6 +150,15 @@ impl NetworkClient {
         Ok(resp.text().await?)
     }
 
+    pub async fn get_bytes(&self, url: &str) -> Result<Vec<u8>, NetworkError> {
+        let resp = self.client.get(url).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(NetworkError::UnexpectedStatus(status));
+        }
+        Ok(resp.bytes().await?.to_vec())
+    }
+
     pub async fn probe(&self, url: &str) -> Result<RemoteProbe, NetworkError> {
         self.probe_with_headers(url, None).await
     }

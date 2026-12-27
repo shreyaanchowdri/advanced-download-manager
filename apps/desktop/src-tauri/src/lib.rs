@@ -1,7 +1,7 @@
 use download_engine::DownloadEngine;
 use media_engine::{
-    analyze_media_url, download_and_mux_with_ffmpeg, extract_browse_result, scan_page_links,
-    BrowsePageResult, MediaAnalysis, ProtectionStatus, ScannedLink,
+    analyze_media_url, download_and_mux_with_ffmpeg, download_hls_to_file, extract_browse_result,
+    scan_page_links, BrowsePageResult, MediaAnalysis, MediaKind, ProtectionStatus, ScannedLink,
 };
 use security::{safe_destination_path, validate_download_url};
 use shared_types::{
@@ -536,6 +536,93 @@ async fn start_capture_bridge(app: AppHandle, expected_token: String) -> u16 {
                                             }
                                             return;
                                         }
+                                        if kind == MediaKind::Hls || low.contains(".m3u8") {
+                                            let base_name = name_dl.unwrap_or_else(|| {
+                                                format!(
+                                                    "video_{}.mp4",
+                                                    uuid::Uuid::new_v4()
+                                                        .to_string()
+                                                        .chars()
+                                                        .take(8)
+                                                        .collect::<String>()
+                                                )
+                                            });
+                                            let Ok(dest) = safe_destination_path(
+                                                Path::new(&settings.default_destination),
+                                                &base_name,
+                                            ) else {
+                                                return;
+                                            };
+                                            let final_name = dest
+                                                .file_name()
+                                                .map(|n| n.to_string_lossy().to_string())
+                                                .unwrap_or(base_name);
+                                            let mut job = DownloadProgress {
+                                                id: uuid::Uuid::new_v4().to_string(),
+                                                url: url_dl.clone(),
+                                                filename: final_name.clone(),
+                                                destination: dest.to_string_lossy().to_string(),
+                                                downloaded_bytes: 0,
+                                                total_bytes: None,
+                                                speed_bytes_per_second: 0,
+                                                eta_seconds: None,
+                                                percentage: Some(0.0),
+                                                connections: 6,
+                                                priority: DownloadPriority::Normal,
+                                                category: infer_category(&final_name),
+                                                status: DownloadStatus::Downloading,
+                                                error: None,
+                                            };
+                                            let _ =
+                                                state.engine.storage.upsert_download(&job).await;
+                                            let _ = app_dl.emit("download-progress", job.clone());
+                                            let client = state.engine.network_client().await;
+                                            let app_prog = app_dl.clone();
+                                            let storage_prog = state.engine.storage.clone();
+                                            let mut last_emit = std::time::Instant::now();
+                                            let start_time = std::time::Instant::now();
+                                            let res = download_hls_to_file(
+                                                &client,
+                                                &url_dl,
+                                                &dest,
+                                                |bytes, done, total| {
+                                                    if last_emit.elapsed().as_millis() >= 400
+                                                        || done == total
+                                                    {
+                                                        last_emit = std::time::Instant::now();
+                                                        let secs = start_time
+                                                            .elapsed()
+                                                            .as_secs_f64()
+                                                            .max(0.2);
+                                                        job.downloaded_bytes = bytes;
+                                                        job.speed_bytes_per_second =
+                                                            (bytes as f64 / secs) as u64;
+                                                        job.percentage = Some(
+                                                            (done as f64 / total.max(1) as f64)
+                                                                * 100.0,
+                                                        );
+                                                        let _ = app_prog
+                                                            .emit("download-progress", job.clone());
+                                                    }
+                                                },
+                                            )
+                                            .await;
+                                            match res {
+                                                Ok(total_bytes) => {
+                                                    job.downloaded_bytes = total_bytes;
+                                                    job.total_bytes = Some(total_bytes);
+                                                    job.percentage = Some(100.0);
+                                                    job.status = DownloadStatus::Completed;
+                                                }
+                                                Err(e) => {
+                                                    job.status = DownloadStatus::Failed;
+                                                    job.error = Some(e.to_string());
+                                                }
+                                            }
+                                            let _ = storage_prog.upsert_download(&job).await;
+                                            let _ = app_prog.emit("download-progress", job);
+                                            return;
+                                        }
                                         state.engine.set_global_speed_limit(
                                             settings.global_speed_limit_bps,
                                         );
@@ -572,11 +659,55 @@ async fn start_capture_bridge(app: AppHandle, expected_token: String) -> u16 {
                                         let client = state.engine.network_client().await;
                                         if let Ok(html) = client.get_text(&frame_url).await {
                                             for found in scan_page_links(&html, &frame_url) {
+                                                if found.kind == MediaKind::Torrent {
+                                                    continue;
+                                                }
+                                                if matches!(
+                                                    found.kind,
+                                                    MediaKind::Hls | MediaKind::Dash
+                                                ) {
+                                                    if let Ok(analysis) =
+                                                        analyze_media_url(&found.url, &client).await
+                                                    {
+                                                        for q in analysis.qualities {
+                                                            push_captured_item(
+                                                                &items_fr,
+                                                                &app_fr,
+                                                                ScannedLink {
+                                                                    url: q.url,
+                                                                    kind: found.kind,
+                                                                },
+                                                            )
+                                                            .await;
+                                                        }
+                                                    }
+                                                }
                                                 push_captured_item(&items_fr, &app_fr, found).await;
                                             }
                                         }
                                     });
-                                } else {
+                                } else if kind != MediaKind::Torrent {
+                                    if matches!(kind, MediaKind::Hls | MediaKind::Dash) {
+                                        let app_m = app.clone();
+                                        let items_m = Arc::clone(&items);
+                                        let m_url = target.clone();
+                                        tauri::async_runtime::spawn(async move {
+                                            let state = app_m.state::<AppState>();
+                                            let client = state.engine.network_client().await;
+                                            if let Ok(analysis) =
+                                                analyze_media_url(&m_url, &client).await
+                                            {
+                                                for q in analysis.qualities {
+                                                    push_captured_item(
+                                                        &items_m,
+                                                        &app_m,
+                                                        ScannedLink { url: q.url, kind },
+                                                    )
+                                                    .await;
+                                                }
+                                            }
+                                        });
+                                    }
                                     push_captured_item(
                                         &items,
                                         &app,
@@ -637,9 +768,9 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
   const seen = new Set();
   const seenFrames = new Set();
   const captured = [];
-  const MEDIA_RE = /\.(m3u8|mpd|mp4|webm|mkv|mov|avi|m4v|mp3|m4a|aac|flac|wav|ogg|opus|vtt|srt|ass|ssa|sub|pdf|doc|docx|ppt|pptx|xls|xlsx|epub|txt|csv|zip|rar|7z|tar\.gz|iso|exe|msi|apk|torrent)(\?|$)/i;
+  const MEDIA_RE = /\.(m3u8|mpd|mp4|webm|mkv|mov|avi|m4v|mp3|m4a|aac|flac|wav|ogg|opus|vtt|srt|ass|ssa|sub|pdf|doc|docx|ppt|pptx|xls|xlsx|epub|txt|csv|zip|rar|7z|tar\.gz|iso|exe|msi|apk)(\?|$)/i;
   function isMediaUrl(abs) {{
-    if (abs.toLowerCase().startsWith('magnet:?')) return true;
+    if (abs.toLowerCase().startsWith('magnet:?')) return false;
     if (MEDIA_RE.test(abs)) return true;
     const low = abs.toLowerCase();
     return low.includes('/videoplayback') || low.includes('/api/timedtext') || low.includes('mime=video') || low.includes('mime%3dvideo') || low.includes('mime=audio') || low.includes('mime%3daudio') || low.includes('.m3u8') || low.includes('.mpd');

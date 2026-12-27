@@ -2,6 +2,7 @@ use network_engine::NetworkClient;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use thiserror::Error;
+#[cfg(not(target_os = "android"))]
 use tokio::process::Command;
 use url::Url;
 
@@ -736,6 +737,119 @@ pub async fn download_and_mux_with_ffmpeg(
         }
         Ok(())
     }
+}
+
+/// Pure-Rust HLS (.m3u8) segment downloader that works on Android and Desktop without FFmpeg.
+pub async fn download_hls_to_file<F>(
+    client: &NetworkClient,
+    m3u8_url: &str,
+    output_path: &Path,
+    mut on_progress: F,
+) -> Result<u64, MediaError>
+where
+    F: FnMut(u64, usize, usize),
+{
+    use tokio::io::AsyncWriteExt;
+
+    let mut playlist_url = m3u8_url.to_string();
+    let mut text = client
+        .get_text(&playlist_url)
+        .await
+        .map_err(|e| MediaError::Ffmpeg(e.to_string()))?;
+
+    let parsed = parse_hls_manifest(&text, &playlist_url);
+    if matches!(
+        parsed.protection.status,
+        ProtectionStatus::DrmProtectedMedia | ProtectionStatus::EncryptedMedia
+    ) {
+        return Err(MediaError::DrmProtected(
+            "Stream contains encryption/DRM signaling; only unencrypted authorized media is supported."
+                .into(),
+        ));
+    }
+
+    // If this is a master playlist, pick the highest-bandwidth variant automatically.
+    if text.contains("#EXT-X-STREAM-INF") {
+        if let Some(best) = parsed
+            .qualities
+            .iter()
+            .max_by_key(|q| q.bandwidth.unwrap_or(0))
+        {
+            playlist_url = best.url.clone();
+            text = client
+                .get_text(&playlist_url)
+                .await
+                .map_err(|e| MediaError::Ffmpeg(e.to_string()))?;
+        }
+    }
+
+    let mut init_uri: Option<String> = None;
+    let mut segments: Vec<String> = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("#EXT-X-MAP:") {
+            if let Some(uri) = extract_xml_attr(line, "URI") {
+                init_uri = Some(resolve_url(&uri, &playlist_url));
+            }
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        segments.push(resolve_url(line, &playlist_url));
+    }
+
+    if segments.is_empty() {
+        return Err(MediaError::Ffmpeg(
+            "No downloadable media segments found in HLS playlist".into(),
+        ));
+    }
+
+    if let Some(parent) = output_path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let mut file = tokio::fs::File::create(output_path).await?;
+    let mut total_bytes: u64 = 0;
+
+    if let Some(init) = init_uri {
+        let bytes = client
+            .get_bytes(&init)
+            .await
+            .map_err(|e| MediaError::Ffmpeg(e.to_string()))?;
+        total_bytes += bytes.len() as u64;
+        file.write_all(&bytes).await?;
+    }
+
+    let total_segs = segments.len();
+    let mut done_segs = 0usize;
+    for chunk in segments.chunks(6) {
+        let mut set = tokio::task::JoinSet::new();
+        for (idx, seg_url) in chunk.iter().enumerate() {
+            let c = client.clone();
+            let u = seg_url.clone();
+            set.spawn(async move {
+                let b = c.get_bytes(&u).await;
+                (idx, b)
+            });
+        }
+        let mut ordered: Vec<Option<Vec<u8>>> = vec![None; chunk.len()];
+        while let Some(res) = set.join_next().await {
+            let (idx, data) = res.map_err(|e| MediaError::Ffmpeg(e.to_string()))?;
+            let bytes = data.map_err(|e| MediaError::Ffmpeg(e.to_string()))?;
+            ordered[idx] = Some(bytes);
+        }
+        for bytes in ordered.into_iter().flatten() {
+            total_bytes += bytes.len() as u64;
+            file.write_all(&bytes).await?;
+            done_segs += 1;
+            on_progress(total_bytes, done_segs, total_segs);
+        }
+    }
+    file.flush().await?;
+    Ok(total_bytes)
 }
 
 #[cfg(test)]

@@ -1,5 +1,6 @@
 fn enable_android_localhost_cleartext() {
     let manifest_path = std::path::Path::new("gen/android/app/src/main/AndroidManifest.xml");
+    println!("cargo:rerun-if-changed={}", manifest_path.display());
     let Ok(mut content) = std::fs::read_to_string(manifest_path) else {
         return;
     };
