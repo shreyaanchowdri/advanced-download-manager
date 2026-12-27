@@ -1072,15 +1072,40 @@ pub fn run() {
                 .path()
                 .app_data_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("adm-data"));
-            let download_dir = app
+            let writable_fallback = app
+                .path()
+                .app_external_data_dir()
+                .unwrap_or_else(|_| data_dir.clone())
+                .join("downloads");
+            let mut download_dir = app
                 .path()
                 .download_dir()
-                .unwrap_or_else(|_| data_dir.join("downloads"));
+                .unwrap_or_else(|_| writable_fallback.clone());
+            let probe = |dir: &Path| -> bool {
+                if std::fs::create_dir_all(dir).is_err() {
+                    return false;
+                }
+                let p = dir.join(".adm_write_probe");
+                if std::fs::write(&p, b"ok").is_ok() {
+                    let _ = std::fs::remove_file(&p);
+                    true
+                } else {
+                    false
+                }
+            };
+            if !probe(&download_dir) {
+                let _ = std::fs::create_dir_all(&writable_fallback);
+                download_dir = writable_fallback;
+            }
             let db_path = data_dir.join("adm.db");
 
             let default_dest = download_dir.to_string_lossy().to_string();
             let repo = tauri::async_runtime::block_on(StorageRepository::connect(&db_path))?;
-            let settings = tauri::async_runtime::block_on(repo.get_settings(&default_dest))?;
+            let mut settings = tauri::async_runtime::block_on(repo.get_settings(&default_dest))?;
+            if !probe(Path::new(&settings.default_destination)) {
+                settings.default_destination = default_dest.clone();
+                let _ = tauri::async_runtime::block_on(repo.save_settings(&settings));
+            }
 
             let engine = Arc::new(DownloadEngine::new(repo)?);
             engine.set_global_speed_limit(settings.global_speed_limit_bps);

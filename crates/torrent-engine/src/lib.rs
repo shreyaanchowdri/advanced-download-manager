@@ -12,11 +12,15 @@ use tokio::sync::{OnceCell, RwLock};
 
 const FALLBACK_TRACKERS: &[&str] = &[
     "udp://tracker.opentrackr.org:1337/announce",
+    "http://tracker.opentrackr.org:1337/announce",
+    "https://tracker.tamersunion.org:443/announce",
+    "https://tracker.gbitt.info:443/announce",
+    "http://open.acgnxtracker.com:80/announce",
     "udp://open.stealth.si:80/announce",
     "udp://tracker.torrent.eu.org:451/announce",
     "udp://tracker.bittor.pw:1337/announce",
     "udp://public.popcorn-tracker.org:6969/announce",
-    "https://tracker.tamersunion.org:443/announce",
+    "https://tracker.moeking.me:443/announce",
 ];
 
 #[derive(Debug, Error)]
@@ -92,8 +96,8 @@ impl TorrentEngine {
                 let connect = ConnectionOptions {
                     enable_tcp: true,
                     peer_opts: Some(PeerConnectionOptions {
-                        connect_timeout: Some(Duration::from_secs(5)),
-                        read_write_timeout: Some(Duration::from_secs(10)),
+                        connect_timeout: Some(Duration::from_secs(12)),
+                        read_write_timeout: Some(Duration::from_secs(20)),
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -103,16 +107,14 @@ impl TorrentEngine {
                     .filter_map(|u| url::Url::parse(u).ok())
                     .collect();
                 let opts = SessionOptions {
-                    dht: Some(DhtSessionConfig {
-                        persistence: None,
-                        ..Default::default()
-                    }),
+                    dht: Some(DhtSessionConfig::default()),
                     fastresume: true,
                     listen: Some(listen),
                     connect: Some(connect),
                     trackers,
                     peer_limit: Some(300),
                     concurrent_init_limit: Some(8),
+                    disable_local_service_discovery: cfg!(target_os = "android"),
                     ..Default::default()
                 };
                 Session::new_with_opts(dir, opts)
