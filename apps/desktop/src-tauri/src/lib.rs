@@ -364,11 +364,30 @@ async fn delete_torrent(
         .map_err(|e| e.to_string())
 }
 
+async fn push_captured_item(
+    captured_items: &tokio::sync::Mutex<Vec<ScannedLink>>,
+    app: &AppHandle,
+    item: ScannedLink,
+) {
+    {
+        let mut guard = captured_items.lock().await;
+        if !guard.iter().any(|x| x.url == item.url) {
+            guard.insert(0, item.clone());
+            if guard.len() > 80 {
+                guard.truncate(80);
+            }
+        }
+    }
+    let _ = app.emit("browser-media-captured", item);
+}
+
 async fn start_capture_bridge(app: AppHandle, expected_token: String) -> u16 {
     let Ok(listener) = tokio::net::TcpListener::bind("127.0.0.1:0").await else {
         return 0;
     };
     let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+    let captured_items: Arc<tokio::sync::Mutex<Vec<ScannedLink>>> =
+        Arc::new(tokio::sync::Mutex::new(Vec::new()));
 
     tauri::async_runtime::spawn(async move {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -378,6 +397,7 @@ async fn start_capture_bridge(app: AppHandle, expected_token: String) -> u16 {
             };
             let app = app.clone();
             let token = expected_token.clone();
+            let items = Arc::clone(&captured_items);
             tokio::spawn(async move {
                 let mut buf = [0u8; 8192];
                 let Ok(n) = socket.read(&mut buf).await else {
@@ -395,6 +415,7 @@ async fn start_capture_bridge(app: AppHandle, expected_token: String) -> u16 {
                     let mut custom_name = None;
                     let mut blocked_flag = false;
                     let mut dl_flag = false;
+                    let mut frame_flag = false;
                     for (k, v) in parsed.query_pairs() {
                         if k == "token" {
                             req_token = Some(v.into_owned());
@@ -409,13 +430,27 @@ async fn start_capture_bridge(app: AppHandle, expected_token: String) -> u16 {
                             blocked_flag = true;
                         } else if k == "dl" && v == "1" {
                             dl_flag = true;
+                        } else if k == "frame" && v == "1" {
+                            frame_flag = true;
                         }
                     }
                     if req_token.as_deref() == Some(token.as_str()) {
+                        if parsed.path() == "/list" {
+                            let list = items.lock().await.clone();
+                            let body = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = socket.write_all(resp.as_bytes()).await;
+                            return;
+                        }
                         if blocked_flag {
                             let _ = app.emit("browser-shield-blocked", 1u32);
                         } else if let Some(target) = captured_url {
-                            if validate_download_url(&target).is_ok() {
+                            let is_magnet = target.to_lowercase().starts_with("magnet:?");
+                            if is_magnet || validate_download_url(&target).is_ok() {
                                 let kind = media_engine::classify_url(&target, None);
                                 if dl_flag {
                                     let app_dl = app.clone();
@@ -485,11 +520,26 @@ async fn start_capture_bridge(app: AppHandle, expected_token: String) -> u16 {
                                             );
                                         }
                                     });
+                                } else if frame_flag {
+                                    let app_fr = app.clone();
+                                    let items_fr = Arc::clone(&items);
+                                    let frame_url = target.clone();
+                                    tauri::async_runtime::spawn(async move {
+                                        let state = app_fr.state::<AppState>();
+                                        let client = state.engine.network_client().await;
+                                        if let Ok(html) = client.get_text(&frame_url).await {
+                                            for found in scan_page_links(&html, &frame_url) {
+                                                push_captured_item(&items_fr, &app_fr, found).await;
+                                            }
+                                        }
+                                    });
                                 } else {
-                                    let _ = app.emit(
-                                        "browser-media-captured",
+                                    push_captured_item(
+                                        &items,
+                                        &app,
                                         ScannedLink { url: target, kind },
-                                    );
+                                    )
+                                    .await;
                                 }
                             }
                         }
@@ -522,6 +572,7 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
   if (window.__admInitDone) return;
   window.__admInitDone = true;
   const ENDPOINT = "http://127.0.0.1:{port}/capture?token={token}&url=";
+  const LIST_ENDPOINT = "http://127.0.0.1:{port}/list?token={token}";
   const DL_ENDPOINT = "http://127.0.0.1:{port}/capture?token={token}&dl=1&url=";
   const SHIELD_PING = "http://127.0.0.1:{port}/capture?token={token}&blocked=1";
   const SHIELDS = {shields};
@@ -540,15 +591,21 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
     }};
   }}
   const seen = new Set();
+  const seenFrames = new Set();
   const captured = [];
   const MEDIA_RE = /\.(m3u8|mpd|mp4|webm|mkv|mov|avi|m4v|mp3|m4a|aac|flac|wav|ogg|opus|vtt|srt|ass|ssa|sub|pdf|doc|docx|ppt|pptx|xls|xlsx|epub|txt|csv|zip|rar|7z|tar\.gz|iso|exe|msi|apk|torrent)(\?|$)/i;
   function isMediaUrl(abs) {{
+    if (abs.toLowerCase().startsWith('magnet:?')) return true;
     if (MEDIA_RE.test(abs)) return true;
     const low = abs.toLowerCase();
     return low.includes('/videoplayback') || low.includes('/api/timedtext') || low.includes('mime=video') || low.includes('mime%3dvideo') || low.includes('mime=audio') || low.includes('mime%3daudio') || low.includes('.m3u8') || low.includes('.mpd');
   }}
   function normalizeAndDescribe(abs) {{
     try {{
+      if (abs.toLowerCase().startsWith('magnet:?')) {{
+        const dn = new URL(abs).searchParams.get('dn') || 'Torrent Magnet';
+        return {{ url: abs, key: abs, label: '🧲 ' + dn, filename: '' }};
+      }}
       const u = new URL(abs);
       if (u.pathname.includes('/videoplayback')) {{
         u.searchParams.delete('range');
@@ -579,17 +636,23 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
       return {{ url: abs, key: abs, label: abs, filename: '' }};
     }}
   }}
+  function addCapturedItem(abs) {{
+    if (!isMediaUrl(abs)) return;
+    const info = normalizeAndDescribe(abs);
+    if (seen.has(info.key)) return;
+    seen.add(info.key);
+    captured.unshift(info);
+    return info;
+  }}
   function report(u) {{
     try {{
       if (!u || typeof u !== 'string') return;
-      const abs = new URL(u, location.href).toString();
-      if (!/^https?:\/\//i.test(abs)) return;
-      if (!isMediaUrl(abs)) return;
-      const info = normalizeAndDescribe(abs);
-      if (seen.has(info.key)) return;
-      seen.add(info.key);
-      captured.unshift(info);
-      fetch(ENDPOINT + encodeURIComponent(info.url)).catch(() => {{}});
+      const abs = u.toLowerCase().startsWith('magnet:?') ? u : new URL(u, location.href).toString();
+      if (!/^(https?:\/\/|magnet:\?)/i.test(abs)) return;
+      const info = addCapturedItem(abs);
+      if (info) {{
+        fetch(ENDPOINT + encodeURIComponent(info.url)).catch(() => {{}});
+      }}
     }} catch (_) {{}}
   }}
   const origFetch = window.fetch;
@@ -643,6 +706,15 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
     document.querySelectorAll('video, audio, source, track, a').forEach((el) => {{
       report(el.currentSrc || el.src || el.href);
     }});
+    document.querySelectorAll('iframe[src]').forEach((fr) => {{
+      try {{
+        const abs = new URL(fr.src, location.href).toString();
+        if (/^https?:\/\//i.test(abs) && !seenFrames.has(abs)) {{
+          seenFrames.add(abs);
+          fetch(ENDPOINT + encodeURIComponent(abs) + '&frame=1').catch(() => {{}});
+        }}
+      }} catch (_) {{}}
+    }});
     try {{
       const entries = performance.getEntriesByType('resource');
       entries.forEach((entry) => report(entry.name));
@@ -652,9 +724,27 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
     }} catch (_) {{}}
     scanPlayerData(window.ytInitialPlayerResponse);
   }}
+  function syncFromBridge() {{
+    fetch(LIST_ENDPOINT)
+      .then((r) => r.ok ? r.json() : [])
+      .then((items) => {{
+        if (Array.isArray(items)) {{
+          items.forEach((it) => it && it.url && addCapturedItem(it.url));
+        }}
+      }})
+      .catch(() => {{}});
+  }}
   function mountBar() {{
+    if (window !== window.top) return;
     if (window.__admBarMounted || !document.documentElement) return;
     window.__admBarMounted = true;
+    if (HOME_URL && !document.getElementById('__adm-status-spacer')) {{
+      const sb = document.createElement('div');
+      sb.id = '__adm-status-spacer';
+      sb.style.cssText = 'position:fixed;top:0;left:0;right:0;height:34px;background:#0a0a0a;z-index:2147483646;pointer-events:none;';
+      document.documentElement.appendChild(sb);
+      document.documentElement.style.paddingTop = '34px';
+    }}
     const host = document.createElement('div');
     host.id = '__adm-browser-bar-host';
     host.style.cssText = 'position:fixed;bottom:64px;right:10px;z-index:2147483647;pointer-events:none;';
@@ -742,6 +832,7 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
     }}
     m.onclick = () => {{
       scanDom();
+      syncFromBridge();
       d.classList.toggle('open');
       if (d.classList.contains('open')) renderDrawer();
     }};
@@ -757,11 +848,12 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
     }});
     setInterval(() => {{
       scanDom();
+      syncFromBridge();
       if (document.activeElement !== shadow.activeElement) u.value = location.href;
       m.textContent = '⬇ ' + captured.length;
       if (captured.length > 0) m.classList.add('has');
       if (d.classList.contains('open')) renderDrawer();
-    }}, 900);
+    }}, 1100);
     document.documentElement.appendChild(host);
   }}
   if (document.readyState === 'loading') {{
@@ -830,7 +922,7 @@ async fn open_live_browser(
             })
             .incognito(incognito)
             .inner_size(1160.0, 760.0)
-            .initialization_script(&init_js)
+            .initialization_script_for_all_frames(&init_js)
             .on_navigation(move |nav_url| {
                 let s = nav_url.as_str();
                 if s.starts_with("magnet:?") {
