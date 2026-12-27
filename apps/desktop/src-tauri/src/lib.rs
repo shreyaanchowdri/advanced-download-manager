@@ -392,6 +392,7 @@ async fn start_capture_bridge(app: AppHandle, expected_token: String) -> u16 {
                 if let Ok(parsed) = url::Url::parse(&format!("http://127.0.0.1{path}")) {
                     let mut req_token = None;
                     let mut captured_url = None;
+                    let mut custom_name = None;
                     let mut blocked_flag = false;
                     let mut dl_flag = false;
                     for (k, v) in parsed.query_pairs() {
@@ -399,6 +400,11 @@ async fn start_capture_bridge(app: AppHandle, expected_token: String) -> u16 {
                             req_token = Some(v.into_owned());
                         } else if k == "url" {
                             captured_url = Some(v.into_owned());
+                        } else if k == "name" {
+                            let trimmed = v.trim();
+                            if !trimmed.is_empty() {
+                                custom_name = Some(trimmed.to_string());
+                            }
                         } else if k == "blocked" && v == "1" {
                             blocked_flag = true;
                         } else if k == "dl" && v == "1" {
@@ -412,10 +418,73 @@ async fn start_capture_bridge(app: AppHandle, expected_token: String) -> u16 {
                             if validate_download_url(&target).is_ok() {
                                 let kind = media_engine::classify_url(&target, None);
                                 if dl_flag {
-                                    let _ = app.emit(
-                                        "browser-download-requested",
-                                        ScannedLink { url: target, kind },
-                                    );
+                                    let app_dl = app.clone();
+                                    let url_dl = target.clone();
+                                    let name_dl = custom_name.clone();
+                                    tauri::async_runtime::spawn(async move {
+                                        let state = app_dl.state::<AppState>();
+                                        let Ok(settings) = state
+                                            .engine
+                                            .storage
+                                            .get_settings(&state.default_dest)
+                                            .await
+                                        else {
+                                            return;
+                                        };
+                                        let low = url_dl.to_lowercase();
+                                        if low.starts_with("magnet:?")
+                                            || low.ends_with(".torrent")
+                                            || low.contains(".torrent?")
+                                        {
+                                            if let Ok(progress) = state
+                                                .torrents
+                                                .add_torrent_to_dir(
+                                                    &url_dl,
+                                                    Some(&settings.default_destination),
+                                                )
+                                                .await
+                                            {
+                                                let _ = state
+                                                    .engine
+                                                    .storage
+                                                    .upsert_saved_torrent(&SavedTorrent {
+                                                        info_hash: progress.info_hash,
+                                                        source: url_dl,
+                                                        name: progress.name,
+                                                        destination: settings.default_destination,
+                                                        status: progress.status,
+                                                    })
+                                                    .await;
+                                            }
+                                            return;
+                                        }
+                                        state.engine.set_global_speed_limit(
+                                            settings.global_speed_limit_bps,
+                                        );
+                                        let req = DownloadRequest {
+                                            url: url_dl,
+                                            filename: name_dl,
+                                            destination: None,
+                                            connections: None,
+                                            priority: None,
+                                            headers: None,
+                                        };
+                                        if let Ok(job) = state
+                                            .engine
+                                            .create_job(
+                                                req,
+                                                &settings.default_destination,
+                                                settings.default_connections,
+                                            )
+                                            .await
+                                        {
+                                            spawn_download_task(
+                                                app_dl.clone(),
+                                                Arc::clone(&state.engine),
+                                                job.id,
+                                            );
+                                        }
+                                    });
                                 } else {
                                     let _ = app.emit(
                                         "browser-media-captured",
@@ -476,18 +545,51 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
   function isMediaUrl(abs) {{
     if (MEDIA_RE.test(abs)) return true;
     const low = abs.toLowerCase();
-    return low.includes('/videoplayback') || low.includes('mime=video') || low.includes('mime%3dvideo') || low.includes('mime=audio') || low.includes('mime%3daudio') || low.includes('.m3u8') || low.includes('.mpd');
+    return low.includes('/videoplayback') || low.includes('/api/timedtext') || low.includes('mime=video') || low.includes('mime%3dvideo') || low.includes('mime=audio') || low.includes('mime%3daudio') || low.includes('.m3u8') || low.includes('.mpd');
+  }}
+  function normalizeAndDescribe(abs) {{
+    try {{
+      const u = new URL(abs);
+      if (u.pathname.includes('/videoplayback')) {{
+        u.searchParams.delete('range');
+        u.searchParams.delete('rn');
+        u.searchParams.delete('rbuf');
+        const mime = (u.searchParams.get('mime') || '').toLowerCase();
+        const itag = u.searchParams.get('itag') || '';
+        const isAud = mime.startsWith('audio/');
+        const ext = mime.includes('webm') ? 'webm' : (isAud ? 'm4a' : 'mp4');
+        const key = 'yt:' + (itag || mime) + ':' + u.pathname;
+        const label = (isAud ? '🔊 Audio' : '🎬 Video') + ' (' + ext.toUpperCase() + (itag ? ' · #' + itag : '') + ')';
+        const filename = (isAud ? 'audio_' : 'video_') + (itag || 'stream') + '.' + ext;
+        return {{ url: u.toString(), key, label, filename }};
+      }}
+      if (u.pathname.includes('/api/timedtext')) {{
+        const lang = u.searchParams.get('lang') || 'sub';
+        return {{ url: abs, key: abs, label: '📝 Subtitle (' + lang + ')', filename: 'subtitle_' + lang + '.vtt' }};
+      }}
+      const tail = u.pathname.split('/').pop() || u.hostname;
+      let icon = '⬇ ';
+      if (/\.(m3u8|mpd|mp4|webm|mkv|mov|avi|m4v)(\?|$)/i.test(abs)) icon = '🎬 ';
+      else if (/\.(mp3|m4a|aac|flac|wav|ogg|opus)(\?|$)/i.test(abs)) icon = '🔊 ';
+      else if (/\.(vtt|srt|ass|ssa|sub)(\?|$)/i.test(abs)) icon = '📝 ';
+      else if (/\.(pdf|doc|docx|ppt|pptx|xls|xlsx|epub)(\?|$)/i.test(abs)) icon = '📄 ';
+      else if (/\.(zip|rar|7z|iso|apk|exe|torrent)(\?|$)/i.test(abs)) icon = '📦 ';
+      return {{ url: abs, key: abs, label: icon + tail, filename: '' }};
+    }} catch (_) {{
+      return {{ url: abs, key: abs, label: abs, filename: '' }};
+    }}
   }}
   function report(u) {{
     try {{
       if (!u || typeof u !== 'string') return;
       const abs = new URL(u, location.href).toString();
-      if (!/^https?:\/\//i.test(abs) || seen.has(abs)) return;
-      if (isMediaUrl(abs)) {{
-        seen.add(abs);
-        captured.unshift(abs);
-        fetch(ENDPOINT + encodeURIComponent(abs)).catch(() => {{}});
-      }}
+      if (!/^https?:\/\//i.test(abs)) return;
+      if (!isMediaUrl(abs)) return;
+      const info = normalizeAndDescribe(abs);
+      if (seen.has(info.key)) return;
+      seen.add(info.key);
+      captured.unshift(info);
+      fetch(ENDPOINT + encodeURIComponent(info.url)).catch(() => {{}});
     }} catch (_) {{}}
   }}
   const origFetch = window.fetch;
@@ -513,44 +615,58 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
     const po = new PerformanceObserver((list) => {{
       list.getEntries().forEach((entry) => report(entry.name));
     }});
-    po.observe({{ entryTypes: ['resource'] }});
+    po.observe({{ type: 'resource', buffered: true }});
   }} catch (_) {{}}
   function scanDom() {{
     document.querySelectorAll('video, audio, source, track, a').forEach((el) => {{
       report(el.currentSrc || el.src || el.href);
     }});
+    try {{
+      performance.getEntriesByType('resource').forEach((entry) => report(entry.name));
+    }} catch (_) {{}}
+    try {{
+      const pr = window.ytInitialPlayerResponse;
+      if (pr && pr.streamingData) {{
+        (pr.streamingData.formats || []).forEach((f) => f && f.url && report(f.url));
+        (pr.streamingData.adaptiveFormats || []).forEach((f) => f && f.url && report(f.url));
+      }}
+      if (pr && pr.captions && pr.captions.playerCaptionsTracklistRenderer) {{
+        (pr.captions.playerCaptionsTracklistRenderer.captionTracks || []).forEach((c) => c && c.baseUrl && report(c.baseUrl));
+      }}
+    }} catch (_) {{}}
   }}
   function mountBar() {{
     if (window.__admBarMounted || !document.documentElement) return;
     window.__admBarMounted = true;
     const host = document.createElement('div');
     host.id = '__adm-browser-bar-host';
-    host.style.cssText = 'position:fixed;top:0;left:0;right:0;height:46px;z-index:2147483647;';
+    host.style.cssText = 'position:fixed;bottom:0;left:0;right:0;z-index:2147483647;';
     const shadow = host.attachShadow({{ mode: 'open' }});
     const admBtn = HOME_URL ? '<button id="adm" style="background:#059669;color:#fff;border-color:#10b981;font-weight:700;" title="Back to ADM">← ADM</button>' : '';
     shadow.innerHTML = `
       <style>
-        .bar {{ display:flex; align-items:center; gap:5px; height:46px; padding:0 8px; background:#0a0a0a; border-bottom:1px solid #262626; font-family:system-ui,sans-serif; box-sizing:border-box; }}
-        button {{ background:#171717; color:#e5e5e5; border:1px solid #333; border-radius:6px; padding:5px 8px; font-size:12px; cursor:pointer; flex-shrink:0; }}
+        .bar {{ display:flex; align-items:center; gap:5px; height:48px; padding:0 8px env(safe-area-inset-bottom, 0px) 8px; background:rgba(10,10,10,0.96); backdrop-filter:blur(8px); border-top:1px solid #262626; font-family:system-ui,sans-serif; box-sizing:border-box; }}
+        button {{ background:#171717; color:#e5e5e5; border:1px solid #333; border-radius:8px; padding:6px 9px; font-size:12px; cursor:pointer; flex-shrink:0; }}
         button:hover {{ background:#262626; }}
-        input {{ flex:1; min-width:0; background:#000; color:#fafafa; border:1px solid #333; border-radius:6px; padding:6px 9px; font-size:12px; outline:none; }}
+        input {{ flex:1; min-width:0; background:#000; color:#fafafa; border:1px solid #333; border-radius:8px; padding:6px 10px; font-size:12px; outline:none; }}
         input:focus {{ border-color:#10b981; }}
-        .media {{ font-size:11px; padding:5px 9px; border-radius:999px; background:#059669; color:#fff; border:none; font-weight:600; white-space:nowrap; cursor:pointer; flex-shrink:0; }}
-        .drawer {{ display:none; position:fixed; top:46px; right:8px; width:420px; max-width:94vw; max-height:60vh; overflow:auto; background:#111; border:1px solid #333; border-radius:10px; padding:10px; box-shadow:0 12px 32px rgba(0,0,0,.75); z-index:2147483647; }}
+        .media {{ font-size:11px; padding:6px 10px; border-radius:999px; background:#262626; color:#d4d4d4; border:1px solid #404040; font-weight:700; white-space:nowrap; cursor:pointer; flex-shrink:0; }}
+        .media.has {{ background:#059669; color:#fff; border-color:#10b981; }}
+        .drawer {{ display:none; position:fixed; bottom:54px; right:8px; left:8px; max-width:440px; margin-left:auto; max-height:55vh; overflow:auto; background:#111; border:1px solid #333; border-radius:12px; padding:10px; box-shadow:0 12px 32px rgba(0,0,0,.85); z-index:2147483647; }}
         .drawer.open {{ display:block; }}
-        .row {{ display:flex; align-items:center; justify-content:space-between; gap:8px; padding:6px 0; border-bottom:1px solid #222; font-size:11px; color:#d4d4d4; }}
+        .row {{ display:flex; align-items:center; justify-content:space-between; gap:8px; padding:7px 0; border-bottom:1px solid #222; font-size:12px; color:#e5e5e5; }}
         .row span {{ overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }}
-        .dl {{ background:#10b981; color:#fff; border:none; border-radius:5px; padding:4px 8px; font-size:11px; font-weight:600; cursor:pointer; flex-shrink:0; }}
+        .dl {{ background:#10b981; color:#fff; border:none; border-radius:6px; padding:5px 10px; font-size:11px; font-weight:700; cursor:pointer; flex-shrink:0; }}
       </style>
+      <div class="drawer" id="d"></div>
       <div class="bar">
         ${{admBtn}}
         <button id="b" title="Back">←</button>
         <button id="f" title="Forward">→</button>
         <button id="r" title="Reload">↻</button>
         <input id="u" type="text" placeholder="Search Google or type URL..." />
-        <button class="media" id="m">⬇ (0)</button>
+        <button class="media" id="m">⬇ 0</button>
       </div>
-      <div class="drawer" id="d"></div>
     `;
     const u = shadow.getElementById('u');
     const m = shadow.getElementById('m');
@@ -562,36 +678,38 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
     shadow.getElementById('b').onclick = () => history.back();
     shadow.getElementById('f').onclick = () => history.forward();
     shadow.getElementById('r').onclick = () => location.reload();
-    function triggerDownload(itemUrl, btn) {{
-      const target = DL_ENDPOINT + encodeURIComponent(itemUrl);
+    function triggerDownload(item, btn) {{
+      let target = DL_ENDPOINT + encodeURIComponent(item.url);
+      if (item.filename) target += '&name=' + encodeURIComponent(item.filename);
       fetch(target).then(() => {{
-        btn.textContent = 'Queued';
+        btn.textContent = 'Queued ✓';
       }}).catch(() => {{
-        btn.textContent = 'Queued';
+        btn.textContent = 'Queued ✓';
         location.href = target;
       }});
     }}
     function renderDrawer() {{
       if (!captured.length) {{
-        d.innerHTML = '<div style="color:#737373;font-size:12px;padding:8px;">Play a video or open a file/subtitle link to capture it here.</div>';
+        d.innerHTML = '<div style="color:#a3a3a3;font-size:12px;padding:8px;">Play a video or open a file/subtitle link to capture it here.</div>';
         return;
       }}
       d.innerHTML = '';
-      captured.slice(0, 40).forEach((itemUrl) => {{
+      captured.slice(0, 40).forEach((item) => {{
         const row = document.createElement('div');
         row.className = 'row';
         const lbl = document.createElement('span');
-        lbl.textContent = itemUrl;
+        lbl.textContent = item.label;
         const btn = document.createElement('button');
         btn.className = 'dl';
         btn.textContent = 'Download';
-        btn.onclick = () => triggerDownload(itemUrl, btn);
+        btn.onclick = () => triggerDownload(item, btn);
         row.appendChild(lbl);
         row.appendChild(btn);
         d.appendChild(row);
       }});
     }}
     m.onclick = () => {{
+      scanDom();
       d.classList.toggle('open');
       if (d.classList.contains('open')) renderDrawer();
     }};
@@ -605,12 +723,14 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
       }}
     }});
     setInterval(() => {{
+      scanDom();
       if (document.activeElement !== shadow.activeElement) u.value = location.href;
-      m.textContent = '⬇ (' + captured.length + ')';
+      m.textContent = '⬇ ' + captured.length;
+      if (captured.length > 0) m.classList.add('has');
       if (d.classList.contains('open')) renderDrawer();
-    }}, 800);
+    }}, 900);
     document.documentElement.appendChild(host);
-    document.documentElement.style.paddingTop = '46px';
+    document.documentElement.style.paddingBottom = '56px';
   }}
   if (document.readyState === 'loading') {{
     window.addEventListener('DOMContentLoaded', () => {{ mountBar(); scanDom(); }});
