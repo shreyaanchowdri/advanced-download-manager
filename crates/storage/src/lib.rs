@@ -61,7 +61,16 @@ impl StorageRepository {
         sqlx::query("PRAGMA synchronous = NORMAL;")
             .execute(&pool)
             .await?;
-        sqlx::migrate!("./migrations").run(&pool).await?;
+        if let Err(err) = sqlx::migrate!("./migrations").run(&pool).await {
+            if matches!(err, sqlx::migrate::MigrateError::VersionMismatch(_)) {
+                sqlx::query("DROP TABLE IF EXISTS _sqlx_migrations;")
+                    .execute(&pool)
+                    .await?;
+                sqlx::migrate!("./migrations").run(&pool).await?;
+            } else {
+                return Err(err.into());
+            }
+        }
         Ok(Self { pool })
     }
 
