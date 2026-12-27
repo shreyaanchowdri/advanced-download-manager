@@ -667,7 +667,7 @@ async fn start_capture_bridge(app: AppHandle, expected_token: String) -> u16 {
                                                     MediaKind::Hls | MediaKind::Dash
                                                 ) {
                                                     if let Ok(analysis) =
-                                                        analyze_media_url(&found.url, &client).await
+                                                        analyze_media_url(&client, &found.url).await
                                                     {
                                                         for q in analysis.qualities {
                                                             push_captured_item(
@@ -695,7 +695,7 @@ async fn start_capture_bridge(app: AppHandle, expected_token: String) -> u16 {
                                             let state = app_m.state::<AppState>();
                                             let client = state.engine.network_client().await;
                                             if let Ok(analysis) =
-                                                analyze_media_url(&m_url, &client).await
+                                                analyze_media_url(&client, &m_url).await
                                             {
                                                 for q in analysis.qualities {
                                                     push_captured_item(
