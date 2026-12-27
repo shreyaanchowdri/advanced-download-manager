@@ -23,6 +23,7 @@ struct AppState {
     capture_token: String,
     adm_home_url: std::sync::Mutex<Option<String>>,
     mobile_shields: std::sync::atomic::AtomicBool,
+    pending_torrents: Arc<tokio::sync::Mutex<Vec<(String, String)>>>,
 }
 
 fn spawn_download_task(app: AppHandle, engine: Arc<DownloadEngine>, id: String) {
@@ -317,11 +318,29 @@ async fn add_torrent(
 
 #[tauri::command]
 async fn list_torrents(state: State<'_, AppState>) -> Result<Vec<TorrentProgress>, String> {
-    state
+    let mut list = state
         .torrents
         .list_torrents()
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let pending = state.pending_torrents.lock().await;
+    for (_, name) in pending.iter() {
+        list.insert(
+            0,
+            TorrentProgress {
+                id: 0,
+                name: name.clone(),
+                info_hash: String::new(),
+                downloaded_bytes: 0,
+                total_bytes: 0,
+                speed_bytes_per_second: 0,
+                percentage: 0.0,
+                status: "initializing".into(),
+                error: None,
+            },
+        );
+    }
+    Ok(list)
 }
 
 #[tauri::command]
@@ -471,25 +490,49 @@ async fn start_capture_bridge(app: AppHandle, expected_token: String) -> u16 {
                                             || low.ends_with(".torrent")
                                             || low.contains(".torrent?")
                                         {
-                                            if let Ok(progress) = state
+                                            let display = name_dl.clone().unwrap_or_else(|| {
+                                                "Fetching torrent metadata...".into()
+                                            });
+                                            {
+                                                let mut pending =
+                                                    state.pending_torrents.lock().await;
+                                                if !pending.iter().any(|(u, _)| u == &url_dl) {
+                                                    pending.push((url_dl.clone(), display));
+                                                }
+                                            }
+                                            let res = state
                                                 .torrents
                                                 .add_torrent_to_dir(
                                                     &url_dl,
                                                     Some(&settings.default_destination),
                                                 )
-                                                .await
+                                                .await;
                                             {
-                                                let _ = state
-                                                    .engine
-                                                    .storage
-                                                    .upsert_saved_torrent(&SavedTorrent {
-                                                        info_hash: progress.info_hash,
-                                                        source: url_dl,
-                                                        name: progress.name,
-                                                        destination: settings.default_destination,
-                                                        status: progress.status,
-                                                    })
-                                                    .await;
+                                                let mut pending =
+                                                    state.pending_torrents.lock().await;
+                                                pending.retain(|(u, _)| u != &url_dl);
+                                            }
+                                            match res {
+                                                Ok(progress) => {
+                                                    let _ = state
+                                                        .engine
+                                                        .storage
+                                                        .upsert_saved_torrent(&SavedTorrent {
+                                                            info_hash: progress.info_hash,
+                                                            source: url_dl.clone(),
+                                                            name: progress.name,
+                                                            destination: settings
+                                                                .default_destination,
+                                                            status: progress.status,
+                                                        })
+                                                        .await;
+                                                    let _ = app_dl
+                                                        .emit("browser-magnet-captured", url_dl);
+                                                }
+                                                Err(e) => {
+                                                    let _ =
+                                                        app_dl.emit("torrent-error", e.to_string());
+                                                }
                                             }
                                             return;
                                         }
@@ -808,11 +851,15 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
     function triggerDownload(item, btn) {{
       let target = DL_ENDPOINT + encodeURIComponent(item.url);
       if (item.filename) target += '&name=' + encodeURIComponent(item.filename);
-      fetch(target).then(() => {{
-        btn.textContent = 'Queued ✓';
+      btn.textContent = 'Queuing...';
+      fetch(target).then((r) => {{
+        if (r.ok || r.status === 204) {{
+          btn.textContent = 'Queued ✓';
+        }} else {{
+          btn.textContent = 'Retry';
+        }}
       }}).catch(() => {{
-        btn.textContent = 'Queued ✓';
-        location.href = target;
+        btn.textContent = 'Retry';
       }});
     }}
     function renderDrawer() {{
@@ -1072,6 +1119,7 @@ pub fn run() {
                 capture_token,
                 adm_home_url: std::sync::Mutex::new(None),
                 mobile_shields: std::sync::atomic::AtomicBool::new(true),
+                pending_torrents: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             });
             Ok(())
         })
