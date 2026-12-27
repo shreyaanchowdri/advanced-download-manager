@@ -879,9 +879,10 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
       }}
     }} catch (_) {{}}
   }}
-  function scanDom() {{
+  function scanDom(includeLinks) {{
     if (IS_CHALLENGE_PAGE) return;
-    document.querySelectorAll('video, audio, source, track, a').forEach((el) => {{
+    const sel = includeLinks ? 'video, audio, source, track, a' : 'video, audio, source, track';
+    document.querySelectorAll(sel).forEach((el) => {{
       report(el.currentSrc || el.src || el.href);
     }});
     document.querySelectorAll('iframe[src]').forEach((fr) => {{
@@ -1013,11 +1014,15 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
         d.appendChild(row);
       }});
     }}
+    let lastCount = -1;
     m.onclick = () => {{
-      scanDom();
+      scanDom(true);
       syncFromBridge();
       d.classList.toggle('open');
-      if (d.classList.contains('open')) renderDrawer();
+      if (d.classList.contains('open')) {{
+        lastCount = captured.length;
+        renderDrawer();
+      }}
     }};
     u.addEventListener('keydown', (e) => {{
       if (e.key === 'Enter') {{
@@ -1030,22 +1035,37 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
       }}
     }});
     setInterval(() => {{
-      scanDom();
+      scanDom(false);
       syncFromBridge();
       if (document.activeElement !== shadow.activeElement) u.value = location.href;
-      m.textContent = '⬇ ' + captured.length;
-      if (captured.length > 0) m.classList.add('has');
-      if (d.classList.contains('open')) renderDrawer();
-    }}, 1100);
+      if (captured.length !== lastCount) {{
+        lastCount = captured.length;
+        m.textContent = '⬇ ' + captured.length;
+        if (captured.length > 0) m.classList.add('has');
+        if (d.classList.contains('open')) renderDrawer();
+      }}
+    }}, 2500);
     document.documentElement.appendChild(host);
   }}
+  let mutTimer = null;
+  function scheduleScan() {{
+    if (mutTimer) return;
+    mutTimer = setTimeout(() => {{
+      mutTimer = null;
+      if (window.requestIdleCallback) {{
+        requestIdleCallback(() => scanDom(false), {{ timeout: 800 }});
+      }} else {{
+        scanDom(false);
+      }}
+    }}, 1500);
+  }}
   if (document.readyState === 'loading') {{
-    window.addEventListener('DOMContentLoaded', () => {{ mountBar(); scanDom(); }});
+    window.addEventListener('DOMContentLoaded', () => {{ mountBar(); scanDom(true); }});
   }} else {{
     mountBar();
-    scanDom();
+    scanDom(true);
   }}
-  new MutationObserver(scanDom).observe(document.documentElement || document, {{ childList: true, subtree: true, attributes: true }});
+  new MutationObserver(scheduleScan).observe(document.documentElement || document, {{ childList: true, subtree: true }});
 }})();"#,
     )
 }
