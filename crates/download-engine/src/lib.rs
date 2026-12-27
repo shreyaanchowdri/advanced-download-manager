@@ -7,13 +7,13 @@ use shared_types::{
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use storage::{SegmentRecord, StorageRepository};
 use thiserror::Error;
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncWriteExt, BufReader, BufWriter};
-use tokio::sync::{mpsc, watch, Mutex, RwLock, Semaphore};
+use tokio::sync::{mpsc, watch, Mutex, Notify, RwLock};
 use uuid::Uuid;
 
 #[derive(Debug, Error)]
@@ -62,7 +62,21 @@ pub struct DownloadEngine {
     pub speed_limiter: SpeedLimiter,
     controls: Arc<Mutex<HashMap<String, watch::Sender<ControlSignal>>>>,
     job_headers: Arc<Mutex<HashMap<String, HashMap<String, String>>>>,
-    concurrency_sem: Arc<RwLock<Arc<Semaphore>>>,
+    max_concurrent: Arc<AtomicUsize>,
+    active_count: Arc<AtomicUsize>,
+    slot_notify: Arc<Notify>,
+}
+
+struct SlotGuard {
+    active_count: Arc<AtomicUsize>,
+    slot_notify: Arc<Notify>,
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        self.active_count.fetch_sub(1, Ordering::AcqRel);
+        self.slot_notify.notify_waiters();
+    }
 }
 
 impl DownloadEngine {
@@ -74,7 +88,9 @@ impl DownloadEngine {
             speed_limiter: SpeedLimiter::new(0),
             controls: Arc::new(Mutex::new(HashMap::new())),
             job_headers: Arc::new(Mutex::new(HashMap::new())),
-            concurrency_sem: Arc::new(RwLock::new(Arc::new(Semaphore::new(3)))),
+            max_concurrent: Arc::new(AtomicUsize::new(3)),
+            active_count: Arc::new(AtomicUsize::new(0)),
+            slot_notify: Arc::new(Notify::new()),
         })
     }
 
@@ -89,8 +105,9 @@ impl DownloadEngine {
     }
 
     pub async fn set_max_concurrent(&self, max: u8) {
-        let permits = (max.max(1)) as usize;
-        *self.concurrency_sem.write().await = Arc::new(Semaphore::new(permits));
+        self.max_concurrent
+            .store((max.max(1)) as usize, Ordering::Release);
+        self.slot_notify.notify_waiters();
     }
 
     pub fn set_global_speed_limit(&self, bps: u64) {
@@ -248,19 +265,16 @@ impl DownloadEngine {
         id: &str,
         progress_tx: Option<mpsc::UnboundedSender<DownloadProgress>>,
     ) -> Result<DownloadProgress, DownloadError> {
-        let sem = self.concurrency_sem.read().await.clone();
-        let _permit = sem
-            .acquire_owned()
-            .await
-            .map_err(|e| DownloadError::Other(e.to_string()))?;
-
         let mut job = self
             .storage
             .get_download(id)
             .await?
             .ok_or_else(|| DownloadError::NotFound(id.to_string()))?;
 
-        if job.status == DownloadStatus::Completed {
+        if matches!(
+            job.status,
+            DownloadStatus::Completed | DownloadStatus::Cancelled
+        ) {
             return Ok(job);
         }
 
@@ -268,9 +282,47 @@ impl DownloadEngine {
         {
             let mut guard = self.controls.lock().await;
             if guard.contains_key(id) {
-                return Ok(job); // already running
+                return Ok(job); // already running or queued in run_download
             }
             guard.insert(id.to_string(), ctrl_tx);
+        }
+
+        // Acquire concurrency slot without deadlocking duplicate run_download calls
+        let _slot_guard = loop {
+            if *ctrl_rx.borrow() != ControlSignal::Running {
+                let mut guard = self.controls.lock().await;
+                guard.remove(id);
+                let latest = self.storage.get_download(id).await?.unwrap_or(job);
+                return Ok(latest);
+            }
+            let max = self.max_concurrent.load(Ordering::Acquire).max(1);
+            let cur = self.active_count.load(Ordering::Acquire);
+            if cur < max
+                && self
+                    .active_count
+                    .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                break SlotGuard {
+                    active_count: Arc::clone(&self.active_count),
+                    slot_notify: Arc::clone(&self.slot_notify),
+                };
+            }
+            self.slot_notify.notified().await;
+        };
+
+        job = self
+            .storage
+            .get_download(id)
+            .await?
+            .ok_or_else(|| DownloadError::NotFound(id.to_string()))?;
+        if matches!(
+            job.status,
+            DownloadStatus::Completed | DownloadStatus::Cancelled
+        ) {
+            let mut guard = self.controls.lock().await;
+            guard.remove(id);
+            return Ok(job);
         }
 
         let result = self
@@ -324,6 +376,8 @@ impl DownloadEngine {
                     emit_progress_opt(progress_tx, job);
                     return Ok(());
                 } else if sig == ControlSignal::Cancel {
+                    let segs = self.storage.list_segments(&job.id).await.unwrap_or_default();
+                    cleanup_part_files(&job.destination, &segs).await;
                     job.status = DownloadStatus::Cancelled;
                     self.storage.upsert_download(job).await?;
                     emit_progress_opt(progress_tx, job);
@@ -355,11 +409,16 @@ impl DownloadEngine {
                 if let Some(suggested) = probe.suggested_filename.as_deref() {
                     if let Some(parent) = Path::new(&job.destination).parent() {
                         if let Ok(new_dest) = safe_destination_path(parent, suggested) {
-                            if !fs::try_exists(&new_dest).await.unwrap_or(false) {
+                            let new_dest_str = new_dest.to_string_lossy().to_string();
+                            let dest_exists = fs::try_exists(&new_dest).await.unwrap_or(false);
+                            let part_exists = fs::try_exists(part_path(&new_dest_str, 0))
+                                .await
+                                .unwrap_or(false);
+                            if !dest_exists && !part_exists {
                                 if let Some(name) = new_dest.file_name() {
                                     job.filename = name.to_string_lossy().to_string();
                                     job.category = infer_category(&job.filename);
-                                    job.destination = new_dest.to_string_lossy().to_string();
+                                    job.destination = new_dest_str;
                                 }
                             }
                         }
@@ -415,8 +474,9 @@ impl DownloadEngine {
             let part = part_path(&job.destination, seg.segment_index);
             if let Ok(meta) = fs::metadata(&part).await {
                 seg.downloaded_bytes = meta.len();
-            } else if !seg.done {
+            } else {
                 seg.downloaded_bytes = 0;
+                seg.done = false;
             }
             initial_total_downloaded += seg.downloaded_bytes;
         }
@@ -617,8 +677,17 @@ async fn download_segment_once(
     total_counter: &Arc<AtomicU64>,
     ctrl_rx: &mut watch::Receiver<ControlSignal>,
 ) -> Result<(), DownloadError> {
+    let ppath = part_path(dest, seg.segment_index);
     if let Some(end) = seg.end_byte {
-        if seg.start_byte + seg.downloaded_bytes > end {
+        let expected_len = end - seg.start_byte + 1;
+        if seg.downloaded_bytes >= expected_len {
+            if seg.downloaded_bytes > expected_len {
+                if let Ok(f) = OpenOptions::new().write(true).open(&ppath).await {
+                    let _ = f.set_len(expected_len).await;
+                }
+                total_counter.fetch_sub(seg.downloaded_bytes - expected_len, Ordering::Relaxed);
+                seg.downloaded_bytes = expected_len;
+            }
             seg.done = true;
             storage
                 .update_segment_progress(download_id, seg.segment_index, seg.downloaded_bytes, true)
@@ -655,7 +724,6 @@ async fn download_segment_once(
         seg.downloaded_bytes = 0;
     }
 
-    let ppath = part_path(dest, seg.segment_index);
     let raw_file = if append {
         OpenOptions::new()
             .create(true)
@@ -702,13 +770,29 @@ async fn download_segment_once(
             chunk_opt = stream.next() => {
                 match chunk_opt {
                     Some(Ok(bytes)) => {
-                        speed_limiter.acquire(bytes.len()).await;
-                        file.write_all(&bytes).await?;
-                        let len = bytes.len() as u64;
+                        let mut slice = &bytes[..];
+                        let mut hit_end = false;
+                        if let Some(end) = seg.end_byte {
+                            let expected_len = end - seg.start_byte + 1;
+                            let remaining = expected_len.saturating_sub(seg.downloaded_bytes);
+                            if remaining == 0 {
+                                break;
+                            }
+                            if (slice.len() as u64) >= remaining {
+                                slice = &slice[..remaining as usize];
+                                hit_end = true;
+                            }
+                        }
+                        speed_limiter.acquire(slice.len()).await;
+                        file.write_all(slice).await?;
+                        let len = slice.len() as u64;
                         seg.downloaded_bytes += len;
                         since_flush += len;
                         total_counter.fetch_add(len, Ordering::Relaxed);
 
+                        if hit_end {
+                            break;
+                        }
                         if since_flush >= 2 * 1024 * 1024 {
                             since_flush = 0;
                             storage
@@ -743,9 +827,13 @@ fn part_path(dest: &str, segment_index: i64) -> PathBuf {
 async fn merge_part_files(dest: &str, segments: &[SegmentRecord]) -> Result<(), std::io::Error> {
     if segments.len() == 1 {
         let single = part_path(dest, segments[0].segment_index);
-        if fs::try_exists(&single).await.unwrap_or(false) {
-            fs::rename(&single, dest).await?;
+        if !fs::try_exists(&single).await.unwrap_or(false) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("missing segment file: {}", single.display()),
+            ));
         }
+        fs::rename(&single, dest).await?;
         return Ok(());
     }
 

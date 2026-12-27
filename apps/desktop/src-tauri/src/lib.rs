@@ -193,6 +193,16 @@ async fn list_history(state: State<'_, AppState>) -> Result<Vec<(String, String)
 }
 
 #[tauri::command]
+async fn add_history(state: State<'_, AppState>, url: String, title: String) -> Result<(), String> {
+    state
+        .engine
+        .storage
+        .add_history(&url, &title)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn clear_history(state: State<'_, AppState>) -> Result<(), String> {
     state
         .engine
@@ -308,6 +318,18 @@ async fn download_media(
             let mut last_emit = std::time::Instant::now();
             let start_time = std::time::Instant::now();
             let lower_v = video_url.to_lowercase();
+            if !lower_v.contains(".mpd") && !lower_v.contains(".m3u8") {
+                let _ = storage.upsert_download(&job).await;
+                let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel();
+                let app_p = app_bg.clone();
+                tokio::spawn(async move {
+                    while let Some(p) = prx.recv().await {
+                        let _ = app_p.emit("download-progress", p);
+                    }
+                });
+                let _ = engine_ref.run_download(&job.id, Some(ptx)).await;
+                return;
+            }
             let res = if lower_v.contains(".mpd") {
                 download_dash_to_file(&client, &video_url, &dest, |bytes, done, total| {
                     if last_emit.elapsed().as_millis() >= 400 || done == total {
@@ -691,7 +713,13 @@ async fn start_capture_bridge(app: AppHandle, expected_token: String) -> u16 {
                                             }
                                             return;
                                         }
-                                        if kind == MediaKind::Hls || low.contains(".m3u8") {
+                                        if kind == MediaKind::Hls
+                                            || kind == MediaKind::Dash
+                                            || low.contains(".m3u8")
+                                            || low.contains(".mpd")
+                                        {
+                                            let is_dash =
+                                                kind == MediaKind::Dash || low.contains(".mpd");
                                             let base_name = name_dl.unwrap_or_else(|| {
                                                 format!(
                                                     "video_{}.mp4",
@@ -736,32 +764,65 @@ async fn start_capture_bridge(app: AppHandle, expected_token: String) -> u16 {
                                             let storage_prog = state.engine.storage.clone();
                                             let mut last_emit = std::time::Instant::now();
                                             let start_time = std::time::Instant::now();
-                                            let res = download_hls_to_file(
-                                                &client,
-                                                &url_dl,
-                                                &dest,
-                                                |bytes, done, total| {
-                                                    if last_emit.elapsed().as_millis() >= 400
-                                                        || done == total
-                                                    {
-                                                        last_emit = std::time::Instant::now();
-                                                        let secs = start_time
-                                                            .elapsed()
-                                                            .as_secs_f64()
-                                                            .max(0.2);
-                                                        job.downloaded_bytes = bytes;
-                                                        job.speed_bytes_per_second =
-                                                            (bytes as f64 / secs) as u64;
-                                                        job.percentage = Some(
-                                                            (done as f64 / total.max(1) as f64)
-                                                                * 100.0,
-                                                        );
-                                                        let _ = app_prog
-                                                            .emit("download-progress", job.clone());
-                                                    }
-                                                },
-                                            )
-                                            .await;
+                                            let res = if is_dash {
+                                                download_dash_to_file(
+                                                    &client,
+                                                    &url_dl,
+                                                    &dest,
+                                                    |bytes, done, total| {
+                                                        if last_emit.elapsed().as_millis() >= 400
+                                                            || done == total
+                                                        {
+                                                            last_emit = std::time::Instant::now();
+                                                            let secs = start_time
+                                                                .elapsed()
+                                                                .as_secs_f64()
+                                                                .max(0.2);
+                                                            job.downloaded_bytes = bytes;
+                                                            job.speed_bytes_per_second =
+                                                                (bytes as f64 / secs) as u64;
+                                                            job.percentage = Some(
+                                                                (done as f64 / total.max(1) as f64)
+                                                                    * 100.0,
+                                                            );
+                                                            let _ = app_prog.emit(
+                                                                "download-progress",
+                                                                job.clone(),
+                                                            );
+                                                        }
+                                                    },
+                                                )
+                                                .await
+                                            } else {
+                                                download_hls_to_file(
+                                                    &client,
+                                                    &url_dl,
+                                                    &dest,
+                                                    |bytes, done, total| {
+                                                        if last_emit.elapsed().as_millis() >= 400
+                                                            || done == total
+                                                        {
+                                                            last_emit = std::time::Instant::now();
+                                                            let secs = start_time
+                                                                .elapsed()
+                                                                .as_secs_f64()
+                                                                .max(0.2);
+                                                            job.downloaded_bytes = bytes;
+                                                            job.speed_bytes_per_second =
+                                                                (bytes as f64 / secs) as u64;
+                                                            job.percentage = Some(
+                                                                (done as f64 / total.max(1) as f64)
+                                                                    * 100.0,
+                                                            );
+                                                            let _ = app_prog.emit(
+                                                                "download-progress",
+                                                                job.clone(),
+                                                            );
+                                                        }
+                                                    },
+                                                )
+                                                .await
+                                            };
                                             match res {
                                                 Ok(total_bytes) => {
                                                     job.downloaded_bytes = total_bytes;
@@ -977,20 +1038,26 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
   function report(u) {{
     try {{
       if (!u || typeof u !== 'string') return;
+      if (u.startsWith("http://127.0.0.1:{port}/")) return;
       const abs = u.toLowerCase().startsWith('magnet:?') ? u : new URL(u, location.href).toString();
+      if (abs.startsWith("http://127.0.0.1:{port}/")) return;
       if (!/^(https?:\/\/|magnet:\?)/i.test(abs)) return;
       const info = addCapturedItem(abs);
       if (info) {{
-        fetch(ENDPOINT + encodeURIComponent(info.url)).catch(() => {{}});
+        origFetchRef(ENDPOINT + encodeURIComponent(info.url)).catch(() => {{}});
       }}
     }} catch (_) {{}}
   }}
+  const origFetchRef = window.fetch.bind(window);
   if (!IS_CHALLENGE_PAGE) {{
     const origFetch = window.fetch;
     window.fetch = function(input, init) {{
       const u = typeof input === 'string' ? input : input?.url;
-      if (SHIELDS && u && isAd(u) && !u.startsWith("http://127.0.0.1:{port}")) {{
-        fetch(SHIELD_PING).catch(() => {{}});
+      if (u && u.startsWith("http://127.0.0.1:{port}/")) {{
+        return origFetch.apply(this, arguments);
+      }}
+      if (SHIELDS && u && isAd(u)) {{
+        origFetchRef(SHIELD_PING).catch(() => {{}});
         return Promise.reject(new Error("Blocked by ADM Shields"));
       }}
       report(u);
@@ -1192,7 +1259,7 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
     setInterval(() => {{
       scanDom(false);
       syncFromBridge();
-      if (document.activeElement !== shadow.activeElement) u.value = location.href;
+      if (shadow.activeElement !== u) u.value = location.href;
       if (captured.length !== lastCount) {{
         lastCount = captured.length;
         m.textContent = '⬇ ' + captured.length;
@@ -1272,6 +1339,8 @@ async fn open_live_browser(
 
         let app_nav = app.clone();
         let torrents = Arc::clone(&state.torrents);
+        let engine_nav = Arc::clone(&state.engine);
+        let def_dest_nav = state.default_dest.clone();
         tauri::WebviewWindowBuilder::new(&app, "adm-browser", tauri::WebviewUrl::External(parsed))
             .title(if incognito {
                 "ADM Live Browser (Private)"
@@ -1285,10 +1354,23 @@ async fn open_live_browser(
                 let s = nav_url.as_str();
                 if s.starts_with("magnet:?") {
                     let t = Arc::clone(&torrents);
+                    let eng = Arc::clone(&engine_nav);
+                    let def_d = def_dest_nav.clone();
                     let u = s.to_string();
                     let a = app_nav.clone();
                     tauri::async_runtime::spawn(async move {
-                        let _ = t.add_torrent(&u).await;
+                        let dest = eng
+                            .storage
+                            .get_settings(&def_d)
+                            .await
+                            .map(|st| st.default_destination)
+                            .unwrap_or(def_d);
+                        if let Ok(tp) = t.add_torrent_to_dir(&u, &dest).await {
+                            let _ = eng
+                                .storage
+                                .upsert_saved_torrent(&tp.info_hash, &u, &tp.name, &dest)
+                                .await;
+                        }
                         let _ = a.emit("browser-magnet-captured", u);
                     });
                     return false;
@@ -1550,7 +1632,10 @@ pub fn run() {
             Ok(())
         })
         .on_page_load(|webview, payload| {
-            if payload.event() != tauri::webview::PageLoadEvent::Finished {
+            if !matches!(
+                payload.event(),
+                tauri::webview::PageLoadEvent::Started | tauri::webview::PageLoadEvent::Finished
+            ) {
                 return;
             }
             if webview.label() != "main" {
@@ -1578,7 +1663,9 @@ pub fn run() {
                 Some(&home_url),
             );
             let _ = webview.eval(&js);
-            let _ = app.emit("browser-navigated", url.to_string());
+            if payload.event() == tauri::webview::PageLoadEvent::Finished {
+                let _ = app.emit("browser-navigated", url.to_string());
+            }
         })
         .invoke_handler(tauri::generate_handler![
             create_download,
@@ -1594,6 +1681,7 @@ pub fn run() {
             add_bookmark,
             remove_bookmark,
             list_history,
+            add_history,
             clear_history,
             open_external_url,
             analyze_media,

@@ -57,18 +57,22 @@ impl SpeedLimiter {
     }
 
     pub async fn acquire(&self, bytes: usize) {
-        let limit = self.limit_bps.load(Ordering::Relaxed);
-        if limit == 0 || bytes == 0 {
+        if bytes == 0 {
             return;
         }
         let needed = bytes as f64;
         loop {
+            let limit = self.limit_bps.load(Ordering::Relaxed);
+            if limit == 0 {
+                return;
+            }
             let sleep_dur = {
                 let mut st = self.state.lock().await;
                 let now = Instant::now();
                 let elapsed = now.duration_since(st.last_refill).as_secs_f64();
                 let rate = limit as f64;
-                st.tokens = (st.tokens + elapsed * rate).min(rate * 1.5);
+                let cap = (rate * 1.5).max(needed);
+                st.tokens = (st.tokens + elapsed * rate).min(cap);
                 st.last_refill = now;
 
                 if st.tokens >= needed {
@@ -250,14 +254,40 @@ impl NetworkClient {
         }
 
         if !accepts_ranges {
-            let mut get_req = self.client.get(url).header(header::RANGE, "bytes=0-0");
-            if let Some(hdrs) = custom_headers {
-                for (k, v) in hdrs {
-                    get_req = get_req.header(k.as_str(), v.as_str());
+            let mut resp_opt = None;
+            for attempt in 0..=3u32 {
+                let mut get_req = self.client.get(url).header(header::RANGE, "bytes=0-0");
+                if let Some(hdrs) = custom_headers {
+                    for (k, v) in hdrs {
+                        get_req = get_req.header(k.as_str(), v.as_str());
+                    }
+                }
+                match get_req.send().await {
+                    Ok(resp) => {
+                        let status = resp.status();
+                        if status.is_success() || status == StatusCode::PARTIAL_CONTENT {
+                            resp_opt = Some(resp);
+                            break;
+                        }
+                        if is_retryable_status(status) && attempt < 3 {
+                            let delay = parse_retry_after(resp.headers())
+                                .unwrap_or_else(|| backoff_duration(attempt));
+                            tokio::time::sleep(delay).await;
+                            continue;
+                        }
+                        return Err(NetworkError::UnexpectedStatus(status));
+                    }
+                    Err(e) if attempt < 3 => {
+                        let _ = e;
+                        tokio::time::sleep(backoff_duration(attempt)).await;
+                    }
+                    Err(e) => return Err(NetworkError::Http(e)),
                 }
             }
-            let resp = get_req.send().await?;
-
+            let resp = resp_opt.ok_or(NetworkError::UnexpectedStatus(
+                StatusCode::SERVICE_UNAVAILABLE,
+            ))?;
+            let status = resp.status();
             let headers = resp.headers();
             if etag.is_none() {
                 etag = header_str(headers, header::ETAG);
@@ -270,12 +300,12 @@ impl NetworkClient {
                     parse_content_disposition(headers.get(header::CONTENT_DISPOSITION));
             }
 
-            if resp.status() == StatusCode::PARTIAL_CONTENT {
+            if status == StatusCode::PARTIAL_CONTENT {
                 if let Some(total) = parse_content_range_total(headers.get(header::CONTENT_RANGE)) {
                     content_length = Some(total);
                     accepts_ranges = true;
                 }
-            } else if resp.status().is_success() && content_length.is_none() {
+            } else if status.is_success() && content_length.is_none() {
                 content_length = headers
                     .get(header::CONTENT_LENGTH)
                     .and_then(|v| v.to_str().ok())

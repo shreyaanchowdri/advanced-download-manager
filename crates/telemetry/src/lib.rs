@@ -12,26 +12,33 @@ pub struct DiagnosticEvent {
 /// Redacts all occurrences of sensitive query tokens, bearer credentials, or cookies from logs.
 pub fn redact_sensitive(input: &str) -> String {
     let mut out = input.to_string();
-    for key in [
-        "token=",
-        "key=",
-        "auth=",
-        "signature=",
-        "Bearer ",
-        "Authorization:",
-        "Cookie:",
-    ] {
+    let rules: &[(&str, &[char])] = &[
+        ("token=", &['&', ' ', '\r', '\n', ';']),
+        ("key=", &['&', ' ', '\r', '\n', ';']),
+        ("auth=", &['&', ' ', '\r', '\n', ';']),
+        ("signature=", &['&', ' ', '\r', '\n', ';']),
+        ("bearer ", &[' ', '\r', '\n', ';', '&']),
+        ("basic ", &[' ', '\r', '\n', ';', '&']),
+        ("authorization:", &['\r', '\n']),
+        ("cookie:", &['\r', '\n']),
+    ];
+    for (key_lower, stops) in rules {
         let mut search_from = 0usize;
-        while let Some(rel_idx) = out[search_from..].find(key) {
+        loop {
+            let lower = out.to_ascii_lowercase();
+            let Some(rel_idx) = lower.get(search_from..).and_then(|s| s.find(key_lower)) else {
+                break;
+            };
             let abs_idx = search_from + rel_idx;
-            let mut val_start = abs_idx + key.len();
-            while out[val_start..].starts_with(' ') || out[val_start..].starts_with('\t') {
+            let mut val_start = abs_idx + key_lower.len();
+            while out
+                .get(val_start..)
+                .is_some_and(|s| s.starts_with(' ') || s.starts_with('\t'))
+            {
                 val_start += 1;
             }
             let rest = &out[val_start..];
-            let val_end_rel = rest
-                .find(&['&', ' ', '\r', '\n', ';'][..])
-                .unwrap_or(rest.len());
+            let val_end_rel = rest.find(*stops).unwrap_or(rest.len());
             let prefix = &out[..val_start];
             let suffix = &rest[val_end_rel..];
             out = format!("{prefix}[REDACTED]{suffix}");

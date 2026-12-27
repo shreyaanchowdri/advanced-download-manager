@@ -1,8 +1,13 @@
 use shared_types::{
     infer_category, AppSettings, DownloadPriority, DownloadProgress, DownloadStatus,
 };
-use sqlx::{sqlite::SqlitePoolOptions, Row, SqlitePool};
+use sqlx::{
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
+    Row, SqlitePool,
+};
 use std::path::Path;
+use std::str::FromStr;
+use std::time::Duration;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -48,32 +53,17 @@ impl StorageRepository {
             let _ = std::fs::create_dir_all(parent);
         }
         let url = format!("sqlite:{}?mode=rwc", db_path.display());
+        let connect_opts = SqliteConnectOptions::from_str(&url)?
+            .create_if_missing(true)
+            .foreign_keys(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
+            .busy_timeout(Duration::from_secs(5));
         let pool = SqlitePoolOptions::new()
             .max_connections(5)
-            .connect(&url)
+            .connect_with(connect_opts)
             .await?;
-        sqlx::query("PRAGMA foreign_keys = ON;")
-            .execute(&pool)
-            .await?;
-        sqlx::query("PRAGMA journal_mode = WAL;")
-            .execute(&pool)
-            .await?;
-        sqlx::query("PRAGMA synchronous = NORMAL;")
-            .execute(&pool)
-            .await?;
-        sqlx::query("PRAGMA busy_timeout = 5000;")
-            .execute(&pool)
-            .await?;
-        if let Err(err) = sqlx::migrate!("./migrations").run(&pool).await {
-            if matches!(err, sqlx::migrate::MigrateError::VersionMismatch(_)) {
-                sqlx::query("DROP TABLE IF EXISTS _sqlx_migrations;")
-                    .execute(&pool)
-                    .await?;
-                sqlx::migrate!("./migrations").run(&pool).await?;
-            } else {
-                return Err(err.into());
-            }
-        }
+        sqlx::migrate!("./migrations").run(&pool).await?;
         Ok(Self { pool })
     }
 
@@ -90,6 +80,7 @@ impl StorageRepository {
                 filename = excluded.filename,
                 destination = excluded.destination,
                 connections = excluded.connections,
+                priority = excluded.priority,
                 downloaded_bytes = excluded.downloaded_bytes,
                 total_bytes = excluded.total_bytes,
                 status = excluded.status,
@@ -521,7 +512,7 @@ fn parse_status(raw: &str) -> DownloadStatus {
     match raw {
         "queued" => DownloadStatus::Queued,
         "connecting" => DownloadStatus::Connecting,
-        "downloading" => DownloadStatus::Paused,
+        "downloading" => DownloadStatus::Downloading,
         "paused" => DownloadStatus::Paused,
         "completed" => DownloadStatus::Completed,
         "failed" => DownloadStatus::Failed,

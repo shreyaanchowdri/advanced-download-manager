@@ -144,8 +144,12 @@ class DownloadForegroundService : Service() {
         }
     }
 
+    private var isForeground = true
+    @Volatile
+    private var isExporting = false
+
     private fun updateNotificationFromStatus() {
-        processMediaStoreQueue()
+        processMediaStoreQueueAsync()
         try {
             val f = File(filesDir, "adm_notify_status.json")
             if (!f.exists()) return
@@ -157,57 +161,75 @@ class DownloadForegroundService : Service() {
             if (active > 0) {
                 idleTicks = 0
                 acquireWakeLock()
-                nm.notify(notifId, buildNotification(title, text, true))
+                val notif = buildNotification(title, text, true)
+                if (!isForeground) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        startForeground(notifId, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                    } else {
+                        startForeground(notifId, notif)
+                    }
+                    isForeground = true
+                } else {
+                    nm.notify(notifId, notif)
+                }
             } else {
                 releaseWakeLock()
                 idleTicks += 1
-                if (idleTicks >= 3) {
+                if (idleTicks >= 3 && isForeground) {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                         stopForeground(STOP_FOREGROUND_REMOVE)
                     } else {
                         @Suppress("DEPRECATION")
                         stopForeground(true)
                     }
-                    stopSelf()
+                    isForeground = false
                 }
             }
         } catch (_: Exception) {
         }
     }
 
-    private fun processMediaStoreQueue() {
-        try {
-            val qFile = File(filesDir, "adm_mediastore_queue.txt")
-            if (!qFile.exists()) return
-            val lines = qFile.readLines().map { it.trim() }.filter { it.isNotEmpty() }
-            qFile.delete()
-            for (path in lines) {
-                val src = File(path)
-                if (!src.exists() || !src.isFile) continue
-                val ext = src.extension.lowercase()
-                val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    val values = ContentValues().apply {
-                        put(MediaStore.Downloads.DISPLAY_NAME, src.name)
-                        put(MediaStore.Downloads.MIME_TYPE, mime)
-                        put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/ADM")
-                        put(MediaStore.Downloads.IS_PENDING, 1)
-                    }
-                    val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                    if (uri != null) {
-                        contentResolver.openOutputStream(uri)?.use { out ->
-                            FileInputStream(src).use { inp -> inp.copyTo(out) }
+    private fun processMediaStoreQueueAsync() {
+        if (isExporting) return
+        val qFile = File(filesDir, "adm_mediastore_queue.txt")
+        if (!qFile.exists()) return
+        val procFile = File(filesDir, "adm_mediastore_queue.processing")
+        if (!procFile.exists() && !qFile.renameTo(procFile)) return
+        isExporting = true
+        Thread {
+            try {
+                val lines = procFile.readLines().map { it.trim() }.filter { it.isNotEmpty() }
+                procFile.delete()
+                for (path in lines) {
+                    val src = File(path)
+                    if (!src.exists() || !src.isFile) continue
+                    val ext = src.extension.lowercase()
+                    val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val values = ContentValues().apply {
+                            put(MediaStore.Downloads.DISPLAY_NAME, src.name)
+                            put(MediaStore.Downloads.MIME_TYPE, mime)
+                            put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/ADM")
+                            put(MediaStore.Downloads.IS_PENDING, 1)
                         }
-                        values.clear()
-                        values.put(MediaStore.Downloads.IS_PENDING, 0)
-                        contentResolver.update(uri, values, null, null)
+                        val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        if (uri != null) {
+                            contentResolver.openOutputStream(uri)?.use { out ->
+                                FileInputStream(src).use { inp -> inp.copyTo(out) }
+                            }
+                            values.clear()
+                            values.put(MediaStore.Downloads.IS_PENDING, 0)
+                            contentResolver.update(uri, values, null, null)
+                        }
+                    } else {
+                        MediaScannerConnection.scanFile(this, arrayOf(src.absolutePath), arrayOf(mime), null)
                     }
-                } else {
-                    MediaScannerConnection.scanFile(this, arrayOf(src.absolutePath), arrayOf(mime), null)
                 }
+            } catch (_: Exception) {
+            } finally {
+                isExporting = false
             }
-        } catch (_: Exception) {
-        }
+        }.start()
     }
 
     private fun buildNotification(title: String, text: String, ongoing: Boolean): Notification {

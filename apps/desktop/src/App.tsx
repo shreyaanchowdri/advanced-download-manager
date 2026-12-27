@@ -238,6 +238,8 @@ export default function App() {
     }
   }, [isTauri]);
 
+  const queueUrlRef = useRef<(rawUrl: string) => Promise<void>>(async () => {});
+
   useEffect(() => {
     if (!isTauri) return;
     refreshDownloads().catch((e) => setErrorMsg(String(e)));
@@ -282,7 +284,7 @@ export default function App() {
         setMediaUrl(item.url);
         setView('media');
       } else {
-        queueUrl(item.url).catch((err) => setErrorMsg(String(err)));
+        queueUrlRef.current(item.url).catch((err) => setErrorMsg(String(err)));
       }
     });
 
@@ -467,61 +469,87 @@ export default function App() {
     }
   }
 
+  queueUrlRef.current = queueUrl;
+
   async function handlePauseTransfer(item: UnifiedTransfer) {
     if (!isTauri) return;
-    if (item.kind === 'http') {
-      await invoke('pause_download', { id: item.raw.id });
-    } else {
-      await invoke('pause_torrent', { id: item.raw.id });
-      await refreshTorrents();
+    try {
+      if (item.kind === 'http') {
+        await invoke('pause_download', { id: item.raw.id });
+      } else {
+        await invoke('pause_torrent', { id: item.raw.id });
+        await refreshTorrents();
+      }
+    } catch (err) {
+      setErrorMsg(String(err));
     }
   }
 
   async function handleResumeTransfer(item: UnifiedTransfer) {
     if (!isTauri) return;
-    if (item.kind === 'http') {
-      await invoke('resume_download', { id: item.raw.id });
-    } else {
-      await invoke('resume_torrent', { id: item.raw.id });
-      await refreshTorrents();
+    try {
+      if (item.kind === 'http') {
+        await invoke('resume_download', { id: item.raw.id });
+      } else {
+        await invoke('resume_torrent', { id: item.raw.id });
+        await refreshTorrents();
+      }
+    } catch (err) {
+      setErrorMsg(String(err));
     }
   }
 
   async function handleRemoveTransfer(item: UnifiedTransfer, deleteFiles = false) {
     if (!isTauri) return;
-    if (item.kind === 'http') {
-      const norm = normalizeStatus(item.status);
-      if (norm === 'downloading' || norm === 'queued') {
-        await invoke('cancel_download', { id: item.raw.id });
+    try {
+      if (item.kind === 'http') {
+        const norm = normalizeStatus(item.status);
+        if (norm === 'downloading' || norm === 'queued') {
+          await invoke('cancel_download', { id: item.raw.id });
+        } else {
+          await invoke('delete_download', { id: item.raw.id });
+        }
+        await refreshDownloads();
       } else {
-        await invoke('delete_download', { id: item.raw.id });
+        await invoke('delete_torrent', { id: item.raw.id, deleteFiles });
+        await refreshTorrents();
       }
-      await refreshDownloads();
-    } else {
-      await invoke('delete_torrent', { id: item.raw.id, deleteFiles });
-      await refreshTorrents();
+      if (selectedKey === item.key) setSelectedKey(null);
+    } catch (err) {
+      setErrorMsg(String(err));
     }
-    if (selectedKey === item.key) setSelectedKey(null);
   }
 
   async function handlePauseAll() {
     if (!isTauri) return;
-    await invoke('pause_all_transfers');
-    await refreshDownloads();
-    await refreshTorrents();
+    try {
+      await invoke('pause_all_transfers');
+      await refreshDownloads();
+      await refreshTorrents();
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
   }
 
   async function handleResumeAll() {
     if (!isTauri) return;
-    await invoke('resume_all_transfers');
-    await refreshDownloads();
-    await refreshTorrents();
+    try {
+      await invoke('resume_all_transfers');
+      await refreshDownloads();
+      await refreshTorrents();
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
   }
 
   async function handleClearCompleted() {
     if (!isTauri) return;
-    await invoke('clear_completed_downloads');
-    await refreshDownloads();
+    try {
+      await invoke('clear_completed_downloads');
+      await refreshDownloads();
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
   }
 
   async function handleSaveSettings() {
@@ -571,11 +599,15 @@ export default function App() {
 
   async function handleDownloadMedia() {
     if (!mediaAnalysis || !isTauri) return;
+    const q = mediaAnalysis.qualities[selectedQualityIdx] || mediaAnalysis.qualities[0];
+    if (!q?.url) {
+      setErrorMsg('No downloadable stream quality found.');
+      return;
+    }
     setErrorMsg(null);
     setMediaBusy(true);
-    setMediaStatusMsg('Queued in Transfers (FFmpeg muxing in background)...');
+    setMediaStatusMsg('Queued in Transfers...');
     try {
-      const q = mediaAnalysis.qualities[selectedQualityIdx] || mediaAnalysis.qualities[0];
       const aud = selectedAudioIdx >= 0 ? mediaAnalysis.audioTracks[selectedAudioIdx] : undefined;
       const savedPath = await invoke<string>('download_media', {
         videoUrl: q.url,
@@ -583,7 +615,7 @@ export default function App() {
         filename: mediaFilename.trim() || 'video.mp4',
         protectionStatus: mediaAnalysis.protection.status,
       });
-      setMediaStatusMsg(`Muxing to ${savedPath}`);
+      setMediaStatusMsg(`Saved to ${savedPath}`);
       setView('transfers');
     } catch (err) {
       setErrorMsg(String(err));
@@ -900,6 +932,45 @@ export default function App() {
                     Clear
                   </button>
                 </div>
+                <div className="flex flex-wrap gap-1 text-[11px]">
+                  {([
+                    ['all', 'All'],
+                    ['http', 'HTTP'],
+                    ['torrent', 'Torrents'],
+                  ] as [EngineFilter, string][]).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setEngineFilter(key)}
+                      className={`rounded-full px-2.5 py-0.5 font-medium ${
+                        engineFilter === key
+                          ? 'bg-emerald-600 text-white'
+                          : 'border border-neutral-800 bg-neutral-900 text-neutral-400'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                  {([
+                    ['all', 'Any Status'],
+                    ['downloading', 'Active'],
+                    ['completed', 'Done'],
+                    ['failed', 'Failed'],
+                  ] as [StatusFilter, string][]).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setStatusFilter(key)}
+                      className={`rounded-full px-2.5 py-0.5 font-medium ${
+                        statusFilter === key && key !== 'all'
+                          ? 'bg-cyan-600 text-white'
+                          : 'border border-neutral-800 bg-neutral-900 text-neutral-400'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
                 {filteredTransfers.length === 0 ? (
                   <div className="rounded-lg border border-dashed border-neutral-800 px-4 py-12 text-center text-xs text-neutral-500">
                     No transfers match this filter. Paste a URL, magnet link, or `.torrent` above.
@@ -1151,6 +1222,35 @@ export default function App() {
                               >
                                 Del
                               </button>
+                              {item.kind === 'torrent' && (
+                                <>
+                                  <button
+                                    onClick={async () => {
+                                      try {
+                                        const files = await invoke<TorrentFileInfo[]>('list_torrent_files', {
+                                          id: item.raw.id,
+                                        });
+                                        setTorrentFilesModal({
+                                          id: item.raw.id,
+                                          name: item.name,
+                                          files,
+                                        });
+                                      } catch (e) {
+                                        setErrorMsg(String(e));
+                                      }
+                                    }}
+                                    className="rounded border border-neutral-700 px-1.5 py-0.5 text-[11px] text-neutral-200 hover:bg-neutral-800"
+                                  >
+                                    Files
+                                  </button>
+                                  <button
+                                    onClick={() => handleRemoveTransfer(item, true)}
+                                    className="rounded border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 text-[11px] text-rose-300 hover:bg-rose-500/20"
+                                  >
+                                    Del+Files
+                                  </button>
+                                </>
+                              )}
                             </div>
                           </td>
                         </tr>
@@ -1324,7 +1424,7 @@ export default function App() {
                     </span>
                   </div>
 
-                  {mediaAnalysis.protection.status !== 'Unencrypted' && (
+                  {mediaAnalysis.protection.status === 'drm_protected_media' && (
                     <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-300">
                       {mediaAnalysis.protection.notes}
                     </div>
@@ -1374,7 +1474,7 @@ export default function App() {
                     </div>
                     <button
                       onClick={handleDownloadMedia}
-                      disabled={mediaBusy || mediaAnalysis.protection.status !== 'Unencrypted'}
+                      disabled={mediaBusy || mediaAnalysis.protection.status === 'drm_protected_media'}
                       className="rounded-lg bg-emerald-600 px-5 py-2 text-sm font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
                     >
                       Download Stream
@@ -1443,6 +1543,66 @@ export default function App() {
                   ⋮
                 </button>
               </form>
+
+              {tabs.length > 1 && (
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 text-xs">
+                  {tabs.map((tab) => {
+                    const active = tab.id === activeTabId;
+                    return (
+                      <div
+                        key={tab.id}
+                        className={`flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1 ${
+                          active
+                            ? 'border-emerald-500/60 bg-emerald-600/15 text-emerald-300'
+                            : 'border-neutral-800 bg-neutral-900 text-neutral-400 hover:text-neutral-200'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveTabId(tab.id);
+                            setBrowserUrl(tab.url);
+                            if (!tab.url) {
+                              setBrowseResult(null);
+                            } else {
+                              navigateBrowser(tab.url);
+                            }
+                          }}
+                          className="max-w-[140px] truncate text-left"
+                        >
+                          {tab.title || 'Start'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTabs((prev) => {
+                              const next = prev.filter((t) => t.id !== tab.id);
+                              if (next.length === 0) {
+                                const fresh = { id: `tab-${Date.now()}`, title: 'Start', url: '' };
+                                setActiveTabId(fresh.id);
+                                setBrowserUrl('');
+                                setBrowseResult(null);
+                                return [fresh];
+                              }
+                              if (active) {
+                                const target = next[next.length - 1];
+                                setActiveTabId(target.id);
+                                setBrowserUrl(target.url);
+                                if (!target.url) setBrowseResult(null);
+                              }
+                              return next;
+                            });
+                          }}
+                          className="ml-1 text-neutral-500 hover:text-rose-400"
+                          title="Close Tab"
+                        >
+                          ×
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
 
               {/* Browser Options Menu (⋮) */}
               {showBrowserMenu && (
@@ -1542,7 +1702,7 @@ export default function App() {
                                 setMediaUrl(l.url);
                                 setView('media');
                               } else {
-                                queueUrl(l.url);
+                                queueUrl(l.url).catch((err) => setErrorMsg(String(err)));
                               }
                             }}
                             className="shrink-0 rounded bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
@@ -1685,7 +1845,7 @@ export default function App() {
                               ) ||
                               item.url.startsWith('magnet:?')
                             ) {
-                              queueUrl(item.url);
+                              queueUrl(item.url).catch((err) => setErrorMsg(String(err)));
                             } else {
                               navigateBrowser(item.url);
                             }

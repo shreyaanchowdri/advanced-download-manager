@@ -257,7 +257,10 @@ impl TorrentEngine {
     }
 
     pub async fn pause_torrent(&self, id: usize) -> Result<(), TorrentError> {
-        let session = self.get_session().await?;
+        let session = self
+            .session
+            .get()
+            .ok_or_else(|| TorrentError::Session(format!("torrent {id} not found")))?;
         let handle = session
             .get(id.into())
             .ok_or_else(|| TorrentError::Session(format!("torrent {id} not found")))?;
@@ -268,7 +271,10 @@ impl TorrentEngine {
     }
 
     pub async fn resume_torrent(&self, id: usize) -> Result<(), TorrentError> {
-        let session = self.get_session().await?;
+        let session = self
+            .session
+            .get()
+            .ok_or_else(|| TorrentError::Session(format!("torrent {id} not found")))?;
         let handle = session
             .get(id.into())
             .ok_or_else(|| TorrentError::Session(format!("torrent {id} not found")))?;
@@ -301,7 +307,10 @@ impl TorrentEngine {
     }
 
     pub async fn delete_torrent(&self, id: usize, delete_files: bool) -> Result<(), TorrentError> {
-        let session = self.get_session().await?;
+        let session = self
+            .session
+            .get()
+            .ok_or_else(|| TorrentError::Session(format!("torrent {id} not found")))?;
         session
             .delete(id.into(), delete_files)
             .await
@@ -312,7 +321,10 @@ impl TorrentEngine {
         &self,
         id: usize,
     ) -> Result<Vec<shared_types::TorrentFileInfo>, TorrentError> {
-        let session = self.get_session().await?;
+        let session = self
+            .session
+            .get()
+            .ok_or_else(|| TorrentError::Session(format!("torrent {id} not found")))?;
         let handle = session
             .get(id.into())
             .ok_or_else(|| TorrentError::Session(format!("torrent {id} not found")))?;
@@ -346,7 +358,10 @@ impl TorrentEngine {
         id: usize,
         indices: Vec<usize>,
     ) -> Result<(), TorrentError> {
-        let session = self.get_session().await?;
+        let session = self
+            .session
+            .get()
+            .ok_or_else(|| TorrentError::Session(format!("torrent {id} not found")))?;
         let handle = session
             .get(id.into())
             .ok_or_else(|| TorrentError::Session(format!("torrent {id} not found")))?;

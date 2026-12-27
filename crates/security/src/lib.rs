@@ -30,7 +30,7 @@ pub fn sanitize_filename(raw: &str) -> String {
             _ => c,
         })
         .collect();
-    let trimmed = cleaned.trim().trim_matches('.');
+    let trimmed = cleaned.trim_matches(|c: char| c.is_whitespace() || c == '.');
     if trimmed.is_empty() {
         "download.bin".to_string()
     } else {
