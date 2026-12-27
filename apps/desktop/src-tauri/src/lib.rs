@@ -612,69 +612,101 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
     return origOpen.apply(this, arguments);
   }};
   try {{
+    if (performance.setResourceTimingBufferSize) performance.setResourceTimingBufferSize(2000);
     const po = new PerformanceObserver((list) => {{
       list.getEntries().forEach((entry) => report(entry.name));
     }});
     po.observe({{ type: 'resource', buffered: true }});
+  }} catch (_) {{}}
+  function scanPlayerData(data) {{
+    try {{
+      if (!data || typeof data !== 'object') return;
+      if (data.streamingData) {{
+        (data.streamingData.formats || []).forEach((f) => f && f.url && report(f.url));
+        (data.streamingData.adaptiveFormats || []).forEach((f) => f && f.url && report(f.url));
+      }}
+      if (data.captions && data.captions.playerCaptionsTracklistRenderer) {{
+        (data.captions.playerCaptionsTracklistRenderer.captionTracks || []).forEach((c) => c && c.baseUrl && report(c.baseUrl));
+      }}
+    }} catch (_) {{}}
+  }}
+  try {{
+    const origJson = Response.prototype.json;
+    Response.prototype.json = function() {{
+      return origJson.apply(this, arguments).then((data) => {{
+        scanPlayerData(data);
+        return data;
+      }});
+    }};
   }} catch (_) {{}}
   function scanDom() {{
     document.querySelectorAll('video, audio, source, track, a').forEach((el) => {{
       report(el.currentSrc || el.src || el.href);
     }});
     try {{
-      performance.getEntriesByType('resource').forEach((entry) => report(entry.name));
-    }} catch (_) {{}}
-    try {{
-      const pr = window.ytInitialPlayerResponse;
-      if (pr && pr.streamingData) {{
-        (pr.streamingData.formats || []).forEach((f) => f && f.url && report(f.url));
-        (pr.streamingData.adaptiveFormats || []).forEach((f) => f && f.url && report(f.url));
-      }}
-      if (pr && pr.captions && pr.captions.playerCaptionsTracklistRenderer) {{
-        (pr.captions.playerCaptionsTracklistRenderer.captionTracks || []).forEach((c) => c && c.baseUrl && report(c.baseUrl));
+      const entries = performance.getEntriesByType('resource');
+      entries.forEach((entry) => report(entry.name));
+      if (entries.length > 150 && performance.clearResourceTimings) {{
+        performance.clearResourceTimings();
       }}
     }} catch (_) {{}}
+    scanPlayerData(window.ytInitialPlayerResponse);
   }}
   function mountBar() {{
     if (window.__admBarMounted || !document.documentElement) return;
     window.__admBarMounted = true;
     const host = document.createElement('div');
     host.id = '__adm-browser-bar-host';
-    host.style.cssText = 'position:fixed;bottom:0;left:0;right:0;z-index:2147483647;';
+    host.style.cssText = 'position:fixed;bottom:64px;right:10px;z-index:2147483647;pointer-events:none;';
     const shadow = host.attachShadow({{ mode: 'open' }});
-    const admBtn = HOME_URL ? '<button id="adm" style="background:#059669;color:#fff;border-color:#10b981;font-weight:700;" title="Back to ADM">← ADM</button>' : '';
+    const admBtn = HOME_URL ? '<button id="adm" class="adm" title="Back to ADM">← ADM</button>' : '';
     shadow.innerHTML = `
       <style>
-        .bar {{ display:flex; align-items:center; gap:5px; height:48px; padding:0 8px env(safe-area-inset-bottom, 0px) 8px; background:rgba(10,10,10,0.96); backdrop-filter:blur(8px); border-top:1px solid #262626; font-family:system-ui,sans-serif; box-sizing:border-box; }}
-        button {{ background:#171717; color:#e5e5e5; border:1px solid #333; border-radius:8px; padding:6px 9px; font-size:12px; cursor:pointer; flex-shrink:0; }}
+        .wrap {{ display:flex; flex-direction:column; align-items:flex-end; gap:8px; font-family:system-ui,sans-serif; pointer-events:none; }}
+        .pill-dock {{ display:flex; align-items:center; gap:6px; padding:5px 7px; border-radius:999px; background:rgba(10,10,10,0.92); backdrop-filter:blur(10px); border:1px solid #333; box-shadow:0 8px 24px rgba(0,0,0,0.65); pointer-events:auto; }}
+        .nav-bar {{ display:none; align-items:center; gap:5px; width:min(94vw, 440px); padding:6px 8px; border-radius:12px; background:rgba(10,10,10,0.96); backdrop-filter:blur(10px); border:1px solid #333; box-shadow:0 10px 28px rgba(0,0,0,0.75); pointer-events:auto; box-sizing:border-box; }}
+        .nav-bar.open {{ display:flex; }}
+        button {{ background:#171717; color:#e5e5e5; border:1px solid #333; border-radius:999px; padding:6px 10px; font-size:12px; cursor:pointer; flex-shrink:0; }}
         button:hover {{ background:#262626; }}
+        .adm {{ background:#059669; color:#fff; border-color:#10b981; font-weight:700; }}
         input {{ flex:1; min-width:0; background:#000; color:#fafafa; border:1px solid #333; border-radius:8px; padding:6px 10px; font-size:12px; outline:none; }}
         input:focus {{ border-color:#10b981; }}
-        .media {{ font-size:11px; padding:6px 10px; border-radius:999px; background:#262626; color:#d4d4d4; border:1px solid #404040; font-weight:700; white-space:nowrap; cursor:pointer; flex-shrink:0; }}
+        .media {{ font-size:12px; padding:6px 11px; border-radius:999px; background:#262626; color:#d4d4d4; border:1px solid #404040; font-weight:700; white-space:nowrap; cursor:pointer; flex-shrink:0; }}
         .media.has {{ background:#059669; color:#fff; border-color:#10b981; }}
-        .drawer {{ display:none; position:fixed; bottom:54px; right:8px; left:8px; max-width:440px; margin-left:auto; max-height:55vh; overflow:auto; background:#111; border:1px solid #333; border-radius:12px; padding:10px; box-shadow:0 12px 32px rgba(0,0,0,.85); z-index:2147483647; }}
+        .drawer {{ display:none; width:min(94vw, 440px); max-height:52vh; overflow:auto; background:#111; border:1px solid #333; border-radius:12px; padding:10px; box-shadow:0 12px 32px rgba(0,0,0,.85); pointer-events:auto; box-sizing:border-box; }}
         .drawer.open {{ display:block; }}
         .row {{ display:flex; align-items:center; justify-content:space-between; gap:8px; padding:7px 0; border-bottom:1px solid #222; font-size:12px; color:#e5e5e5; }}
         .row span {{ overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }}
         .dl {{ background:#10b981; color:#fff; border:none; border-radius:6px; padding:5px 10px; font-size:11px; font-weight:700; cursor:pointer; flex-shrink:0; }}
       </style>
-      <div class="drawer" id="d"></div>
-      <div class="bar">
-        ${{admBtn}}
-        <button id="b" title="Back">←</button>
-        <button id="f" title="Forward">→</button>
-        <button id="r" title="Reload">↻</button>
-        <input id="u" type="text" placeholder="Search Google or type URL..." />
-        <button class="media" id="m">⬇ 0</button>
+      <div class="wrap">
+        <div class="drawer" id="d"></div>
+        <div class="nav-bar" id="nav">
+          <button id="b" title="Back">←</button>
+          <button id="f" title="Forward">→</button>
+          <button id="r" title="Reload">↻</button>
+          <input id="u" type="text" placeholder="Search Google or type URL..." />
+        </div>
+        <div class="pill-dock">
+          ${{admBtn}}
+          <button id="menu" title="Address Bar & Navigation">☰</button>
+          <button class="media" id="m">⬇ 0</button>
+        </div>
       </div>
     `;
     const u = shadow.getElementById('u');
     const m = shadow.getElementById('m');
     const d = shadow.getElementById('d');
+    const nav = shadow.getElementById('nav');
+    const menu = shadow.getElementById('menu');
     u.value = location.href;
     if (HOME_URL) {{
       shadow.getElementById('adm').onclick = () => {{ location.href = HOME_URL; }};
     }}
+    menu.onclick = () => {{
+      nav.classList.toggle('open');
+      if (nav.classList.contains('open')) u.focus();
+    }};
     shadow.getElementById('b').onclick = () => history.back();
     shadow.getElementById('f').onclick = () => history.forward();
     shadow.getElementById('r').onclick = () => location.reload();
@@ -717,6 +749,7 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
       if (e.key === 'Enter') {{
         const v = u.value.trim();
         if (!v) return;
+        nav.classList.remove('open');
         if (/^https?:\/\//i.test(v)) location.href = v;
         else if (/^[^\s]+\.[^\s]{{2,}}$/.test(v)) location.href = 'https://' + v;
         else location.href = 'https://www.google.com/search?q=' + encodeURIComponent(v);
@@ -730,7 +763,6 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
       if (d.classList.contains('open')) renderDrawer();
     }}, 900);
     document.documentElement.appendChild(host);
-    document.documentElement.style.paddingBottom = '56px';
   }}
   if (document.readyState === 'loading') {{
     window.addEventListener('DOMContentLoaded', () => {{ mountBar(); scanDom(); }});
