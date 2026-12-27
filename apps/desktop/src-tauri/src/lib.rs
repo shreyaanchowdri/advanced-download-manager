@@ -584,7 +584,8 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
       return AD_HOSTS.some((d) => h === d || h.endsWith("." + d));
     }} catch (_) {{ return false; }}
   }}
-  if (SHIELDS) {{
+  const IS_CHALLENGE_PAGE = /cloudflare\.com$/i.test(location.hostname) || location.pathname.startsWith('/cdn-cgi/');
+  if (SHIELDS && !IS_CHALLENGE_PAGE) {{
     window.open = function() {{
       fetch(SHIELD_PING).catch(() => {{}});
       return null;
@@ -655,32 +656,43 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
       }}
     }} catch (_) {{}}
   }}
-  const origFetch = window.fetch;
-  window.fetch = function(input, init) {{
-    const u = typeof input === 'string' ? input : input?.url;
-    if (SHIELDS && u && isAd(u) && !u.startsWith("http://127.0.0.1:{port}")) {{
-      fetch(SHIELD_PING).catch(() => {{}});
-      return Promise.reject(new Error("Blocked by ADM Shields"));
-    }}
-    report(u);
-    return origFetch.apply(this, arguments);
-  }};
-  const origOpen = XMLHttpRequest.prototype.open;
-  XMLHttpRequest.prototype.open = function(method, u) {{
-    if (SHIELDS && u && isAd(u)) {{
-      fetch(SHIELD_PING).catch(() => {{}});
-      throw new Error("Blocked by ADM Shields");
-    }}
-    report(u);
-    return origOpen.apply(this, arguments);
-  }};
-  try {{
-    if (performance.setResourceTimingBufferSize) performance.setResourceTimingBufferSize(2000);
-    const po = new PerformanceObserver((list) => {{
-      list.getEntries().forEach((entry) => report(entry.name));
-    }});
-    po.observe({{ type: 'resource', buffered: true }});
-  }} catch (_) {{}}
+  if (!IS_CHALLENGE_PAGE) {{
+    const origFetch = window.fetch;
+    window.fetch = function(input, init) {{
+      const u = typeof input === 'string' ? input : input?.url;
+      if (SHIELDS && u && isAd(u) && !u.startsWith("http://127.0.0.1:{port}")) {{
+        fetch(SHIELD_PING).catch(() => {{}});
+        return Promise.reject(new Error("Blocked by ADM Shields"));
+      }}
+      report(u);
+      return origFetch.apply(this, arguments);
+    }};
+    const origOpen = XMLHttpRequest.prototype.open;
+    XMLHttpRequest.prototype.open = function(method, u) {{
+      if (SHIELDS && u && isAd(u)) {{
+        fetch(SHIELD_PING).catch(() => {{}});
+        throw new Error("Blocked by ADM Shields");
+      }}
+      report(u);
+      return origOpen.apply(this, arguments);
+    }};
+    try {{
+      if (performance.setResourceTimingBufferSize) performance.setResourceTimingBufferSize(2000);
+      const po = new PerformanceObserver((list) => {{
+        list.getEntries().forEach((entry) => report(entry.name));
+      }});
+      po.observe({{ type: 'resource', buffered: true }});
+    }} catch (_) {{}}
+    try {{
+      const origJson = Response.prototype.json;
+      Response.prototype.json = function() {{
+        return origJson.apply(this, arguments).then((data) => {{
+          scanPlayerData(data);
+          return data;
+        }});
+      }};
+    }} catch (_) {{}}
+  }}
   function scanPlayerData(data) {{
     try {{
       if (!data || typeof data !== 'object') return;
@@ -693,23 +705,16 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
       }}
     }} catch (_) {{}}
   }}
-  try {{
-    const origJson = Response.prototype.json;
-    Response.prototype.json = function() {{
-      return origJson.apply(this, arguments).then((data) => {{
-        scanPlayerData(data);
-        return data;
-      }});
-    }};
-  }} catch (_) {{}}
   function scanDom() {{
+    if (IS_CHALLENGE_PAGE) return;
     document.querySelectorAll('video, audio, source, track, a').forEach((el) => {{
       report(el.currentSrc || el.src || el.href);
     }});
     document.querySelectorAll('iframe[src]').forEach((fr) => {{
       try {{
         const abs = new URL(fr.src, location.href).toString();
-        if (/^https?:\/\//i.test(abs) && !seenFrames.has(abs)) {{
+        const low = abs.toLowerCase();
+        if (/^https?:\/\//i.test(abs) && !low.includes('cloudflare.com') && !low.includes('/cdn-cgi/') && !low.includes('recaptcha') && !low.includes('hcaptcha') && !seenFrames.has(abs)) {{
           seenFrames.add(abs);
           fetch(ENDPOINT + encodeURIComponent(abs) + '&frame=1').catch(() => {{}});
         }}
