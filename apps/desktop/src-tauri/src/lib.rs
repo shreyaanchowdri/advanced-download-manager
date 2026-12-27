@@ -21,6 +21,8 @@ struct AppState {
     default_dest: String,
     capture_port: u16,
     capture_token: String,
+    adm_home_url: std::sync::Mutex<Option<String>>,
+    mobile_shields: std::sync::atomic::AtomicBool,
 }
 
 fn spawn_download_task(app: AppHandle, engine: Arc<DownloadEngine>, id: String) {
@@ -434,43 +436,27 @@ async fn start_capture_bridge(app: AppHandle, expected_token: String) -> u16 {
     port
 }
 
-#[tauri::command]
-async fn open_live_browser(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    url: String,
-    shields_enabled: Option<bool>,
-    private_mode: Option<bool>,
-) -> Result<(), String> {
-    let target = resolve_search_or_url(&url, "https://www.google.com/search?q=");
-    let parsed = validate_download_url(&target).map_err(|e| e.to_string())?;
-    let shields = shields_enabled.unwrap_or(true);
-    let incognito = private_mode.unwrap_or(false);
-
-    #[cfg(mobile)]
-    {
-        let _ = (app, state, parsed, shields, incognito);
-        return Err(
-            "Embedded separate WebviewWindow is desktop-only; use Go & Scan on mobile.".into(),
-        );
+fn is_local_app_url(url: &url::Url) -> bool {
+    if url.scheme() == "tauri" {
+        return true;
     }
+    matches!(
+        url.host_str(),
+        Some("tauri.localhost") | Some("localhost") | Some("127.0.0.1")
+    )
+}
 
-    #[cfg(not(mobile))]
-    {
-        if let Some(win) = app.get_webview_window("adm-browser") {
-            let _ = win.navigate(parsed);
-            let _ = win.set_focus();
-            return Ok(());
-        }
-
-        let port = state.capture_port;
-        let token = state.capture_token.clone();
-        let init_js = format!(
-            r#"(function() {{
+fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option<&str>) -> String {
+    let home_json = serde_json::to_string(&home_url).unwrap_or_else(|_| "null".to_string());
+    format!(
+        r#"(function() {{
+  if (window.__admInitDone) return;
+  window.__admInitDone = true;
   const ENDPOINT = "http://127.0.0.1:{port}/capture?token={token}&url=";
   const DL_ENDPOINT = "http://127.0.0.1:{port}/capture?token={token}&dl=1&url=";
   const SHIELD_PING = "http://127.0.0.1:{port}/capture?token={token}&blocked=1";
   const SHIELDS = {shields};
+  const HOME_URL = {home_json};
   const AD_HOSTS = ["doubleclick.net","googlesyndication.com","googleadservices.com","google-analytics.com","adnxs.com","criteo.com","taboola.com","outbrain.com","popads.net","popcash.net","propellerads.com","amazon-adsystem.com","scorecardresearch.com","moatads.com"];
   function isAd(u) {{
     try {{
@@ -487,12 +473,17 @@ async fn open_live_browser(
   const seen = new Set();
   const captured = [];
   const MEDIA_RE = /\.(m3u8|mpd|mp4|webm|mkv|mov|avi|m4v|mp3|m4a|aac|flac|wav|ogg|opus|vtt|srt|ass|ssa|sub|pdf|doc|docx|ppt|pptx|xls|xlsx|epub|txt|csv|zip|rar|7z|tar\.gz|iso|exe|msi|apk|torrent)(\?|$)/i;
+  function isMediaUrl(abs) {{
+    if (MEDIA_RE.test(abs)) return true;
+    const low = abs.toLowerCase();
+    return low.includes('/videoplayback') || low.includes('mime=video') || low.includes('mime%3dvideo') || low.includes('mime=audio') || low.includes('mime%3daudio') || low.includes('.m3u8') || low.includes('.mpd');
+  }}
   function report(u) {{
     try {{
       if (!u || typeof u !== 'string') return;
       const abs = new URL(u, location.href).toString();
       if (!/^https?:\/\//i.test(abs) || seen.has(abs)) return;
-      if (MEDIA_RE.test(abs)) {{
+      if (isMediaUrl(abs)) {{
         seen.add(abs);
         captured.unshift(abs);
         fetch(ENDPOINT + encodeURIComponent(abs)).catch(() => {{}});
@@ -518,6 +509,12 @@ async fn open_live_browser(
     report(u);
     return origOpen.apply(this, arguments);
   }};
+  try {{
+    const po = new PerformanceObserver((list) => {{
+      list.getEntries().forEach((entry) => report(entry.name));
+    }});
+    po.observe({{ entryTypes: ['resource'] }});
+  }} catch (_) {{}}
   function scanDom() {{
     document.querySelectorAll('video, audio, source, track, a').forEach((el) => {{
       report(el.currentSrc || el.src || el.href);
@@ -528,30 +525,30 @@ async fn open_live_browser(
     window.__admBarMounted = true;
     const host = document.createElement('div');
     host.id = '__adm-browser-bar-host';
-    host.style.cssText = 'position:fixed;top:0;left:0;right:0;height:42px;z-index:2147483647;';
+    host.style.cssText = 'position:fixed;top:0;left:0;right:0;height:46px;z-index:2147483647;';
     const shadow = host.attachShadow({{ mode: 'open' }});
+    const admBtn = HOME_URL ? '<button id="adm" style="background:#059669;color:#fff;border-color:#10b981;font-weight:700;" title="Back to ADM">← ADM</button>' : '';
     shadow.innerHTML = `
       <style>
-        .bar {{ display:flex; align-items:center; gap:6px; height:42px; padding:0 10px; background:#0a0a0a; border-bottom:1px solid #262626; font-family:system-ui,sans-serif; box-sizing:border-box; }}
-        button {{ background:#171717; color:#e5e5e5; border:1px solid #333; border-radius:6px; padding:4px 9px; font-size:12px; cursor:pointer; }}
+        .bar {{ display:flex; align-items:center; gap:5px; height:46px; padding:0 8px; background:#0a0a0a; border-bottom:1px solid #262626; font-family:system-ui,sans-serif; box-sizing:border-box; }}
+        button {{ background:#171717; color:#e5e5e5; border:1px solid #333; border-radius:6px; padding:5px 8px; font-size:12px; cursor:pointer; flex-shrink:0; }}
         button:hover {{ background:#262626; }}
-        input {{ flex:1; background:#000; color:#fafafa; border:1px solid #333; border-radius:6px; padding:5px 10px; font-size:12px; outline:none; }}
+        input {{ flex:1; min-width:0; background:#000; color:#fafafa; border:1px solid #333; border-radius:6px; padding:6px 9px; font-size:12px; outline:none; }}
         input:focus {{ border-color:#10b981; }}
-        .pill {{ font-size:11px; padding:3px 8px; border-radius:999px; background:#064e3b; color:#6ee7b7; border:1px solid #047857; white-space:nowrap; }}
-        .media {{ font-size:11px; padding:4px 10px; border-radius:999px; background:#059669; color:#fff; border:none; font-weight:600; white-space:nowrap; cursor:pointer; }}
-        .drawer {{ display:none; position:fixed; top:42px; right:10px; width:420px; max-width:92vw; max-height:60vh; overflow:auto; background:#111; border:1px solid #333; border-radius:10px; padding:10px; box-shadow:0 12px 32px rgba(0,0,0,.6); z-index:2147483647; }}
+        .media {{ font-size:11px; padding:5px 9px; border-radius:999px; background:#059669; color:#fff; border:none; font-weight:600; white-space:nowrap; cursor:pointer; flex-shrink:0; }}
+        .drawer {{ display:none; position:fixed; top:46px; right:8px; width:420px; max-width:94vw; max-height:60vh; overflow:auto; background:#111; border:1px solid #333; border-radius:10px; padding:10px; box-shadow:0 12px 32px rgba(0,0,0,.75); z-index:2147483647; }}
         .drawer.open {{ display:block; }}
         .row {{ display:flex; align-items:center; justify-content:space-between; gap:8px; padding:6px 0; border-bottom:1px solid #222; font-size:11px; color:#d4d4d4; }}
         .row span {{ overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }}
         .dl {{ background:#10b981; color:#fff; border:none; border-radius:5px; padding:4px 8px; font-size:11px; font-weight:600; cursor:pointer; flex-shrink:0; }}
       </style>
       <div class="bar">
+        ${{admBtn}}
         <button id="b" title="Back">←</button>
         <button id="f" title="Forward">→</button>
         <button id="r" title="Reload">↻</button>
         <input id="u" type="text" placeholder="Search Google or type URL..." />
-        <button class="media" id="m">⬇ Captured (0)</button>
-        <span class="pill">${{SHIELDS ? 'Shields ON' : 'Shields OFF'}}</span>
+        <button class="media" id="m">⬇ (0)</button>
       </div>
       <div class="drawer" id="d"></div>
     `;
@@ -559,12 +556,24 @@ async fn open_live_browser(
     const m = shadow.getElementById('m');
     const d = shadow.getElementById('d');
     u.value = location.href;
+    if (HOME_URL) {{
+      shadow.getElementById('adm').onclick = () => {{ location.href = HOME_URL; }};
+    }}
     shadow.getElementById('b').onclick = () => history.back();
     shadow.getElementById('f').onclick = () => history.forward();
     shadow.getElementById('r').onclick = () => location.reload();
+    function triggerDownload(itemUrl, btn) {{
+      const target = DL_ENDPOINT + encodeURIComponent(itemUrl);
+      fetch(target).then(() => {{
+        btn.textContent = 'Queued';
+      }}).catch(() => {{
+        btn.textContent = 'Queued';
+        location.href = target;
+      }});
+    }}
     function renderDrawer() {{
       if (!captured.length) {{
-        d.innerHTML = '<div style="color:#737373;font-size:12px;padding:8px;">No media, subtitles, or files captured on this page yet.</div>';
+        d.innerHTML = '<div style="color:#737373;font-size:12px;padding:8px;">Play a video or open a file/subtitle link to capture it here.</div>';
         return;
       }}
       d.innerHTML = '';
@@ -576,10 +585,7 @@ async fn open_live_browser(
         const btn = document.createElement('button');
         btn.className = 'dl';
         btn.textContent = 'Download';
-        btn.onclick = () => {{
-          fetch(DL_ENDPOINT + encodeURIComponent(itemUrl)).catch(() => {{}});
-          btn.textContent = 'Queued';
-        }};
+        btn.onclick = () => triggerDownload(itemUrl, btn);
         row.appendChild(lbl);
         row.appendChild(btn);
         d.appendChild(row);
@@ -600,16 +606,67 @@ async fn open_live_browser(
     }});
     setInterval(() => {{
       if (document.activeElement !== shadow.activeElement) u.value = location.href;
-      m.textContent = '⬇ Captured (' + captured.length + ')';
+      m.textContent = '⬇ (' + captured.length + ')';
       if (d.classList.contains('open')) renderDrawer();
     }}, 800);
     document.documentElement.appendChild(host);
-    document.documentElement.style.paddingTop = '42px';
+    document.documentElement.style.paddingTop = '46px';
   }}
-  window.addEventListener('DOMContentLoaded', () => {{ mountBar(); scanDom(); }});
+  if (document.readyState === 'loading') {{
+    window.addEventListener('DOMContentLoaded', () => {{ mountBar(); scanDom(); }});
+  }} else {{
+    mountBar();
+    scanDom();
+  }}
   new MutationObserver(scanDom).observe(document.documentElement || document, {{ childList: true, subtree: true, attributes: true }});
 }})();"#,
-        );
+    )
+}
+
+#[tauri::command]
+async fn open_live_browser(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    url: String,
+    shields_enabled: Option<bool>,
+    private_mode: Option<bool>,
+) -> Result<(), String> {
+    let target = resolve_search_or_url(&url, "https://www.google.com/search?q=");
+    let parsed = validate_download_url(&target).map_err(|e| e.to_string())?;
+    let shields = shields_enabled.unwrap_or(true);
+    let incognito = private_mode.unwrap_or(false);
+
+    #[cfg(mobile)]
+    {
+        let _ = incognito;
+        state
+            .mobile_shields
+            .store(shields, std::sync::atomic::Ordering::Relaxed);
+        let Some(win) = app.get_webview_window("main") else {
+            return Err("Main mobile webview is unavailable".into());
+        };
+        if let Ok(current) = win.url() {
+            if is_local_app_url(&current) {
+                if let Ok(mut home) = state.adm_home_url.lock() {
+                    *home = Some(current.to_string());
+                }
+            }
+        }
+        win.navigate(parsed).map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+
+    #[cfg(not(mobile))]
+    {
+        if let Some(win) = app.get_webview_window("adm-browser") {
+            let _ = win.navigate(parsed);
+            let _ = win.set_focus();
+            return Ok(());
+        }
+
+        let port = state.capture_port;
+        let token = state.capture_token.clone();
+        let init_js = build_browser_init_js(port, &token, shields, None);
 
         let app_nav = app.clone();
         let torrents = Arc::clone(&state.torrents);
@@ -764,8 +821,41 @@ pub fn run() {
                 default_dest,
                 capture_port,
                 capture_token,
+                adm_home_url: std::sync::Mutex::new(None),
+                mobile_shields: std::sync::atomic::AtomicBool::new(true),
             });
             Ok(())
+        })
+        .on_page_load(|webview, payload| {
+            if payload.event() != tauri::webview::PageLoadEvent::Finished {
+                return;
+            }
+            if webview.label() != "main" {
+                return;
+            }
+            let url = payload.url();
+            if is_local_app_url(url) || !matches!(url.scheme(), "http" | "https") {
+                return;
+            }
+            let app = webview.app_handle();
+            let state = app.state::<AppState>();
+            let shields = state
+                .mobile_shields
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let home_url = state
+                .adm_home_url
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_else(|| "http://tauri.localhost/".to_string());
+            let js = build_browser_init_js(
+                state.capture_port,
+                &state.capture_token,
+                shields,
+                Some(&home_url),
+            );
+            let _ = webview.eval(&js);
+            let _ = app.emit("browser-navigated", url.to_string());
         })
         .invoke_handler(tauri::generate_handler![
             create_download,

@@ -188,6 +188,18 @@ pub fn classify_url(url: &str, content_type: Option<&str>) -> MediaKind {
     {
         return MediaKind::DirectAudio;
     }
+    if lower_full.contains("/videoplayback")
+        || lower_full.contains("mime=video")
+        || lower_full.contains("mime%3dvideo")
+    {
+        if lower_full.contains("mime=audio") || lower_full.contains("mime%3daudio") {
+            return MediaKind::DirectAudio;
+        }
+        return MediaKind::DirectVideo;
+    }
+    if lower_full.contains("mime=audio") || lower_full.contains("mime%3daudio") {
+        return MediaKind::DirectAudio;
+    }
     MediaKind::Unknown
 }
 

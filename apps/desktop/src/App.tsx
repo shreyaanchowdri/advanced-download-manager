@@ -192,7 +192,7 @@ export default function App() {
     { id: 'tab-1', title: 'New Tab', url: 'https://example.com' },
   ]);
   const [activeTabId, setActiveTabId] = useState('tab-1');
-  const [browserUrl, setBrowserUrl] = useState('https://example.com');
+  const [browserUrl, setBrowserUrl] = useState('');
   const [bookmarks, setBookmarks] = useState<string[]>(['https://example.com']);
   const [history, setHistory] = useState<string[]>([]);
   const [privateMode, setPrivateMode] = useState(false);
@@ -548,27 +548,18 @@ export default function App() {
     setScanning(true);
     setErrorMsg(null);
     try {
-      const res = await invoke<BrowsePageResult>('search_or_browse', { input: query });
-      setBrowseResult(res);
-      setBrowserUrl(res.finalUrl);
-      setScannedLinks((prev) => {
-        const merged = [...res.captured];
-        for (const existing of prev) {
-          if (!merged.some((m) => m.url === existing.url)) {
-            merged.push(existing);
-          }
-        }
-        return merged;
+      await invoke('open_live_browser', {
+        url: query,
+        shieldsEnabled,
+        privateMode,
       });
       setTabs((prev) =>
         prev.map((t) =>
-          t.id === activeTabId
-            ? { ...t, url: res.finalUrl, title: res.title.slice(0, 24) || 'Browser' }
-            : t
+          t.id === activeTabId ? { ...t, url: query, title: query.slice(0, 24) || 'Browser' } : t
         )
       );
       if (!privateMode) {
-        setHistory((prev) => [res.finalUrl, ...prev.filter((h) => h !== res.finalUrl)].slice(0, 20));
+        setHistory((prev) => [query, ...prev.filter((h) => h !== query)].slice(0, 20));
       }
     } catch (err) {
       setErrorMsg(String(err));
@@ -1448,6 +1439,7 @@ export default function App() {
                   <div className="mt-6 flex flex-wrap justify-center gap-2 text-xs">
                     {[
                       ['Google', 'https://www.google.com'],
+                      ['YouTube', 'https://www.youtube.com'],
                       ['Archive.org', 'https://archive.org'],
                       ['Ubuntu ISOs', 'https://releases.ubuntu.com'],
                       ['GitHub', 'https://github.com'],
@@ -1462,21 +1454,6 @@ export default function App() {
                       </button>
                     ))}
                   </div>
-                  {isTauri && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        invoke('open_live_browser', {
-                          url: 'https://www.google.com',
-                          shieldsEnabled,
-                          privateMode,
-                        }).catch((err) => setErrorMsg(String(err)))
-                      }
-                      className="mt-5 hidden rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-4 py-1.5 text-xs font-medium text-cyan-300 hover:bg-cyan-500/20 md:inline-block"
-                    >
-                      🌐 Launch Full Interactive Desktop Browser (Google + Video/Subtitle Sniffer)
-                    </button>
-                  )}
                 </div>
               ) : (
                 <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto rounded-xl border border-neutral-800 bg-neutral-900/60 p-3">
