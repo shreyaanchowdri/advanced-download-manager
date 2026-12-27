@@ -1,0 +1,18 @@
+[package]
+name = "browser-bridge"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "adm-native-host"
+path = "src/main.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+shared-types = { path = "../shared-types" }
+security = { path = "../security" }
+storage = { path = "../storage" }
+download-engine = { path = "../download-engine" }
+tokio.workspace = true

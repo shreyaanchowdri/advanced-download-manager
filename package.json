@@ -1,0 +1,19 @@
+{
+  "name": "advanced-download-manager",
+  "private": true,
+  "version": "0.1.0",
+  "workspaces": [
+    "apps/desktop",
+    "packages/shared-types"
+  ],
+  "scripts": {
+    "dev": "npm --workspace apps/desktop run dev",
+    "build": "npm --workspace apps/desktop run build",
+    "tauri:dev": "npm --workspace apps/desktop run tauri dev",
+    "tauri:build": "npm --workspace apps/desktop run tauri build",
+    "tauri:android:init": "npm --workspace apps/desktop run android:init",
+    "tauri:android:dev": "npm --workspace apps/desktop run android:dev",
+    "tauri:android:build": "npm --workspace apps/desktop run android:build",
+    "test:rust": "cargo test --workspace --exclude desktop-app"
+  }
+}

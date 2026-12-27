@@ -1,0 +1,287 @@
+use librqbit::{
+    AddTorrent, AddTorrentOptions, ConnectionOptions, DhtSessionConfig, ListenerMode,
+    ListenerOptions, PeerConnectionOptions, Session, SessionOptions,
+};
+use shared_types::TorrentProgress;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use thiserror::Error;
+use tokio::sync::{OnceCell, RwLock};
+
+const FALLBACK_TRACKERS: &[&str] = &[
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://tracker.bittor.pw:1337/announce",
+    "udp://public.popcorn-tracker.org:6969/announce",
+    "https://tracker.tamersunion.org:443/announce",
+];
+
+#[derive(Debug, Error)]
+pub enum TorrentError {
+    #[error("invalid torrent or magnet source: {0}")]
+    InvalidSource(String),
+    #[error("torrent session error: {0}")]
+    Session(String),
+}
+
+pub fn normalize_torrent_source(source: &str) -> String {
+    let trimmed = source.trim();
+    if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
+        || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
+    {
+        trimmed[1..trimmed.len() - 1].trim().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn is_magnet_uri(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    lower.starts_with("magnet:?") && lower.contains("xt=")
+}
+
+fn is_http_torrent_url(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    (lower.starts_with("http://") || lower.starts_with("https://"))
+        && (lower.ends_with(".torrent") || lower.contains(".torrent?"))
+}
+
+pub fn validate_torrent_source(source: &str) -> Result<(), TorrentError> {
+    let cleaned = normalize_torrent_source(source);
+    let lower = cleaned.to_ascii_lowercase();
+    if is_magnet_uri(&cleaned) || is_http_torrent_url(&cleaned) || lower.ends_with(".torrent") {
+        return Ok(());
+    }
+    Err(TorrentError::InvalidSource(
+        "Expected a magnet:?... link, https://.../*.torrent URL, or local .torrent file path"
+            .into(),
+    ))
+}
+
+pub struct TorrentEngine {
+    output_dir: Arc<RwLock<PathBuf>>,
+    session: OnceCell<Arc<Session>>,
+}
+
+impl TorrentEngine {
+    pub fn new(output_dir: PathBuf) -> Self {
+        Self {
+            output_dir: Arc::new(RwLock::new(output_dir)),
+            session: OnceCell::new(),
+        }
+    }
+
+    pub async fn set_output_dir(&self, dir: PathBuf) {
+        let _ = tokio::fs::create_dir_all(&dir).await;
+        *self.output_dir.write().await = dir;
+    }
+
+    async fn get_session(&self) -> Result<&Arc<Session>, TorrentError> {
+        self.session
+            .get_or_try_init(|| async {
+                let dir = self.output_dir.read().await.clone();
+                let _ = tokio::fs::create_dir_all(&dir).await;
+                let listen = ListenerOptions {
+                    mode: ListenerMode::TcpAndUtp,
+                    enable_upnp_port_forwarding: !cfg!(target_os = "android"),
+                    ..Default::default()
+                };
+                let connect = ConnectionOptions {
+                    enable_tcp: true,
+                    peer_opts: Some(PeerConnectionOptions {
+                        connect_timeout: Some(Duration::from_secs(5)),
+                        read_write_timeout: Some(Duration::from_secs(10)),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                let trackers: HashSet<url::Url> = FALLBACK_TRACKERS
+                    .iter()
+                    .filter_map(|u| url::Url::parse(u).ok())
+                    .collect();
+                let opts = SessionOptions {
+                    dht: Some(DhtSessionConfig {
+                        persistence: None,
+                        ..Default::default()
+                    }),
+                    fastresume: true,
+                    listen: Some(listen),
+                    connect: Some(connect),
+                    trackers,
+                    peer_limit: Some(300),
+                    concurrent_init_limit: Some(8),
+                    ..Default::default()
+                };
+                Session::new_with_opts(dir, opts)
+                    .await
+                    .map_err(|e| TorrentError::Session(e.to_string()))
+            })
+            .await
+    }
+
+    pub async fn add_torrent(&self, source: &str) -> Result<TorrentProgress, TorrentError> {
+        self.add_torrent_to_dir(source, None).await
+    }
+
+    pub async fn add_torrent_to_dir(
+        &self,
+        source: &str,
+        custom_dir: Option<&str>,
+    ) -> Result<TorrentProgress, TorrentError> {
+        validate_torrent_source(source)?;
+        let session = self.get_session().await?;
+        let cleaned = normalize_torrent_source(source);
+
+        let target_dir = match custom_dir.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(d) => {
+                let p = PathBuf::from(d);
+                let _ = tokio::fs::create_dir_all(&p).await;
+                Some(p.to_string_lossy().to_string())
+            }
+            None => {
+                let p = self.output_dir.read().await.clone();
+                let _ = tokio::fs::create_dir_all(&p).await;
+                Some(p.to_string_lossy().to_string())
+            }
+        };
+
+        let add = if is_magnet_uri(&cleaned) || is_http_torrent_url(&cleaned) {
+            AddTorrent::from_url(cleaned)
+        } else {
+            AddTorrent::from_local_filename(&cleaned)
+                .map_err(|e| TorrentError::InvalidSource(e.to_string()))?
+        };
+
+        let opts = AddTorrentOptions {
+            output_folder: target_dir,
+            overwrite: true,
+            ..Default::default()
+        };
+
+        let resp = tokio::time::timeout(
+            Duration::from_secs(90),
+            session.add_torrent(add, Some(opts)),
+        )
+        .await
+        .map_err(|_| {
+            TorrentError::Session("Timed out after 90s waiting for torrent metadata/peers".into())
+        })?
+        .map_err(|e| TorrentError::Session(e.to_string()))?;
+
+        let handle = resp
+            .into_handle()
+            .ok_or_else(|| TorrentError::Session("torrent handle unavailable".into()))?;
+
+        let stats = handle.stats();
+        let total = stats.total_bytes;
+        let dl = stats.progress_bytes;
+        let pct = if total > 0 {
+            ((dl as f64 / total as f64) * 100.0).min(100.0)
+        } else {
+            0.0
+        };
+
+        Ok(TorrentProgress {
+            id: handle.id(),
+            name: handle
+                .name()
+                .unwrap_or_else(|| "Fetching metadata...".into()),
+            info_hash: handle.info_hash().as_string(),
+            downloaded_bytes: dl,
+            total_bytes: total,
+            speed_bytes_per_second: 0,
+            percentage: pct,
+            status: format!("{:?}", stats.state).to_lowercase(),
+            error: stats.error,
+        })
+    }
+
+    pub async fn list_torrents(&self) -> Result<Vec<TorrentProgress>, TorrentError> {
+        let Some(session) = self.session.get() else {
+            return Ok(vec![]);
+        };
+        let items = session.with_torrents(|torrents| {
+            torrents
+                .map(|(id, handle)| {
+                    let stats = handle.stats();
+                    let total = stats.total_bytes;
+                    let dl = stats.progress_bytes;
+                    let pct = if total > 0 {
+                        ((dl as f64 / total as f64) * 100.0).min(100.0)
+                    } else {
+                        0.0
+                    };
+                    let speed_bps = stats
+                        .live
+                        .as_ref()
+                        .map(|l| (l.download_speed.mbps * 125_000.0) as u64)
+                        .unwrap_or(0);
+                    TorrentProgress {
+                        id,
+                        name: handle.name().unwrap_or_else(|| "Torrent".into()),
+                        info_hash: handle.info_hash().as_string(),
+                        downloaded_bytes: dl,
+                        total_bytes: total,
+                        speed_bytes_per_second: speed_bps,
+                        percentage: pct,
+                        status: if stats.finished {
+                            "completed".into()
+                        } else {
+                            format!("{:?}", stats.state).to_lowercase()
+                        },
+                        error: stats.error,
+                    }
+                })
+                .collect()
+        });
+        Ok(items)
+    }
+
+    pub async fn pause_torrent(&self, id: usize) -> Result<(), TorrentError> {
+        let session = self.get_session().await?;
+        let handle = session
+            .get(id.into())
+            .ok_or_else(|| TorrentError::Session(format!("torrent {id} not found")))?;
+        session
+            .pause(&handle)
+            .await
+            .map_err(|e| TorrentError::Session(e.to_string()))
+    }
+
+    pub async fn resume_torrent(&self, id: usize) -> Result<(), TorrentError> {
+        let session = self.get_session().await?;
+        let handle = session
+            .get(id.into())
+            .ok_or_else(|| TorrentError::Session(format!("torrent {id} not found")))?;
+        session
+            .unpause(&handle)
+            .await
+            .map_err(|e| TorrentError::Session(e.to_string()))
+    }
+
+    pub async fn delete_torrent(&self, id: usize, delete_files: bool) -> Result<(), TorrentError> {
+        let session = self.get_session().await?;
+        session
+            .delete(id.into(), delete_files)
+            .await
+            .map_err(|e| TorrentError::Session(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_magnet_and_torrent_sources() {
+        assert!(validate_torrent_source("magnet:?xt=urn:btih:0123456789abcdef").is_ok());
+        assert!(validate_torrent_source("magnet:?dn=Ubuntu&xt=urn:btih:0123456789abcdef").is_ok());
+        assert!(validate_torrent_source("https://example.com/ubuntu.torrent").is_ok());
+        assert!(validate_torrent_source("\"C:\\Users\\test\\ubuntu.torrent\"").is_ok());
+        assert!(validate_torrent_source("/tmp/ubuntu.torrent").is_ok());
+        assert!(validate_torrent_source("https://example.com/file.zip").is_err());
+    }
+}

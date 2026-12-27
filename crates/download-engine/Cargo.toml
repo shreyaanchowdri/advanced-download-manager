@@ -1,0 +1,15 @@
+[package]
+name = "download-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+shared-types = { path = "../shared-types" }
+network-engine = { path = "../network-engine" }
+security = { path = "../security" }
+storage = { path = "../storage" }
+tokio.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+reqwest.workspace = true
+futures-util = "0.3"

@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "Advanced Download Manager",
+  "version": "0.1.0",
+  "description": "Capture downloads and media links and send them to Advanced Download Manager via Native Messaging.",
+  "permissions": [
+    "downloads",
+    "contextMenus",
+    "nativeMessaging"
+  ],
+  "background": {
+    "service_worker": "../shared/background.js"
+  }
+}

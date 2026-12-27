@@ -1,0 +1,19 @@
+{
+  "manifest_version": 2,
+  "name": "Advanced Download Manager",
+  "version": "0.1.0",
+  "description": "Capture downloads and media links and send them to Advanced Download Manager via Native Messaging.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "adm-extension@adm.local"
+    }
+  },
+  "permissions": [
+    "downloads",
+    "contextMenus",
+    "nativeMessaging"
+  ],
+  "background": {
+    "scripts": ["../shared/background.js"]
+  }
+}

@@ -1,0 +1,132 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DownloadStatus {
+    Queued,
+    Connecting,
+    Downloading,
+    Paused,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl DownloadStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Connecting => "connecting",
+            Self::Downloading => "downloading",
+            Self::Paused => "paused",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DownloadPriority {
+    Low = 0,
+    #[default]
+    Normal = 1,
+    High = 2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DownloadCategory {
+    Video,
+    Audio,
+    Documents,
+    Archives,
+    Other,
+}
+
+pub fn infer_category(filename: &str) -> DownloadCategory {
+    let lower = filename.to_lowercase();
+    if [".mp4", ".mkv", ".webm", ".mov", ".avi", ".flv", ".m4v"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+    {
+        DownloadCategory::Video
+    } else if [".mp3", ".aac", ".m4a", ".flac", ".wav", ".ogg", ".opus"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+    {
+        DownloadCategory::Audio
+    } else if [
+        ".pdf", ".doc", ".docx", ".txt", ".md", ".csv", ".xlsx", ".pptx",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+    {
+        DownloadCategory::Documents
+    } else if [
+        ".zip", ".rar", ".7z", ".tar", ".gz", ".xz", ".iso", ".exe", ".msi", ".apk",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+    {
+        DownloadCategory::Archives
+    } else {
+        DownloadCategory::Other
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadRequest {
+    pub url: String,
+    pub filename: Option<String>,
+    pub destination: Option<String>,
+    pub connections: Option<u8>,
+    pub priority: Option<DownloadPriority>,
+    pub headers: Option<HashMap<String, String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadProgress {
+    pub id: String,
+    pub url: String,
+    pub filename: String,
+    pub destination: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub speed_bytes_per_second: u64,
+    pub eta_seconds: Option<u64>,
+    pub percentage: Option<f64>,
+    pub connections: u8,
+    pub priority: DownloadPriority,
+    pub category: DownloadCategory,
+    pub status: DownloadStatus,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TorrentProgress {
+    pub id: usize,
+    pub name: String,
+    pub info_hash: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub speed_bytes_per_second: u64,
+    pub percentage: f64,
+    pub status: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub default_destination: String,
+    pub max_concurrent_downloads: u8,
+    pub default_connections: u8,
+    pub global_speed_limit_bps: u64,
+    pub proxy_url: Option<String>,
+}

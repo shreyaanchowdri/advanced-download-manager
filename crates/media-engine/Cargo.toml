@@ -1,0 +1,11 @@
+[package]
+name = "media-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true
+network-engine = { path = "../network-engine" }

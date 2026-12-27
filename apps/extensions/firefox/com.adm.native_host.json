@@ -1,0 +1,9 @@
+{
+  "name": "com.adm.native_host",
+  "description": "Advanced Download Manager Native Messaging Host",
+  "path": "C:\\Program Files\\Advanced Download Manager\\adm-native-host.exe",
+  "type": "stdio",
+  "allowed_extensions": [
+    "adm-extension@adm.local"
+  ]
+}

@@ -1,0 +1,14 @@
+[package]
+name = "storage"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+shared-types = { path = "../shared-types" }
+sqlx.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true

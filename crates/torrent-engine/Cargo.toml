@@ -1,0 +1,11 @@
+[package]
+name = "torrent-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+shared-types = { path = "../shared-types" }
+librqbit = { version = "9.1.0", default-features = false, features = ["rust-tls", "http-api-client"] }
+tokio.workspace = true
+thiserror.workspace = true
+url.workspace = true

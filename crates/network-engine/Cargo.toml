@@ -1,0 +1,9 @@
+[package]
+name = "network-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+reqwest.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

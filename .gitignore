@@ -1,0 +1,9 @@
+target/
+node_modules/
+apps/desktop/dist/
+apps/desktop/src-tauri/gen/android/
+*.db
+*.db-shm
+*.db-wal
+*.zip
+.DS_Store
