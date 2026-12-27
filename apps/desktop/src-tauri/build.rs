@@ -1,12 +1,10 @@
-fn enable_android_localhost_cleartext() {
+fn patch_android_manifest() {
     let manifest_path = std::path::Path::new("gen/android/app/src/main/AndroidManifest.xml");
     println!("cargo:rerun-if-changed={}", manifest_path.display());
     let Ok(mut content) = std::fs::read_to_string(manifest_path) else {
         return;
     };
-    if content.contains("android:usesCleartextTraffic=\"true\"") {
-        return;
-    }
+
     if content.contains("android:usesCleartextTraffic=\"${usesCleartextTraffic}\"") {
         content = content.replace(
             "android:usesCleartextTraffic=\"${usesCleartextTraffic}\"",
@@ -17,16 +15,202 @@ fn enable_android_localhost_cleartext() {
             "android:usesCleartextTraffic=\"false\"",
             "android:usesCleartextTraffic=\"true\"",
         );
-    } else if content.contains("<application") {
+    } else if !content.contains("android:usesCleartextTraffic=\"true\"")
+        && content.contains("<application")
+    {
         content = content.replace(
             "<application",
             "<application android:usesCleartextTraffic=\"true\"",
         );
     }
+
+    for perm in [
+        "android.permission.FOREGROUND_SERVICE",
+        "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
+        "android.permission.POST_NOTIFICATIONS",
+        "android.permission.WAKE_LOCK",
+    ] {
+        if !content.contains(perm) {
+            let tag = format!("    <uses-permission android:name=\"{perm}\" />\n");
+            if let Some(pos) = content.find("<application") {
+                content.insert_str(pos, &tag);
+            }
+        }
+    }
+
+    if !content.contains("DownloadForegroundService") {
+        let svc = "        <service android:name=\".DownloadForegroundService\" android:foregroundServiceType=\"dataSync\" android:exported=\"false\" />\n";
+        if let Some(pos) = content.rfind("</application>") {
+            content.insert_str(pos, svc);
+        }
+    }
+
     let _ = std::fs::write(manifest_path, content);
 }
 
+fn write_android_foreground_service() {
+    let java_dir = std::path::Path::new("gen/android/app/src/main/java/com/adm/desktop");
+    if !java_dir.exists() {
+        return;
+    }
+
+    let svc_path = java_dir.join("DownloadForegroundService.kt");
+    let svc_code = r#"package com.adm.desktop
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
+import org.json.JSONObject
+import java.io.File
+
+class DownloadForegroundService : Service() {
+    private val handler = Handler(Looper.getMainLooper())
+    private var wakeLock: PowerManager.WakeLock? = null
+    private val channelId = "adm_downloads"
+    private val notifId = 1001
+
+    private val ticker = object : Runnable {
+        override fun run() {
+            updateNotificationFromStatus()
+            handler.postDelayed(this, 1500)
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        createChannel()
+        val notif = buildNotification("ADM Background Engine", "Ready for downloads")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(notifId, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            startForeground(notifId, notif)
+        }
+        handler.post(ticker)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacks(ticker)
+        releaseWakeLock()
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun createChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val ch = NotificationChannel(channelId, "Active Downloads", NotificationManager.IMPORTANCE_LOW)
+            nm.createNotificationChannel(ch)
+        }
+    }
+
+    private fun acquireWakeLock() {
+        if (wakeLock == null) {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ADM::DownloadWakeLock")
+            wakeLock?.setReferenceCounted(false)
+        }
+        if (wakeLock?.isHeld == false) {
+            wakeLock?.acquire(60 * 60 * 1000L)
+        }
+    }
+
+    private fun releaseWakeLock() {
+        if (wakeLock?.isHeld == true) {
+            wakeLock?.release()
+        }
+    }
+
+    private fun updateNotificationFromStatus() {
+        try {
+            val f = File(filesDir, "adm_notify_status.json")
+            if (!f.exists()) return
+            val obj = JSONObject(f.readText())
+            val active = obj.optInt("active", 0)
+            val title = obj.optString("title", "ADM Downloads")
+            val text = obj.optString("text", "")
+            if (active > 0) {
+                acquireWakeLock()
+            } else {
+                releaseWakeLock()
+            }
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(notifId, buildNotification(title, text))
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun buildNotification(title: String, text: String): Notification {
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pi = PendingIntent.getActivity(
+            this,
+            0,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, channelId)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }
+        return builder
+            .setContentTitle(title)
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setOngoing(true)
+            .setContentIntent(pi)
+            .build()
+    }
+}
+"#;
+    let _ = std::fs::write(&svc_path, svc_code);
+
+    let main_act_path = java_dir.join("MainActivity.kt");
+    if let Ok(mut act) = std::fs::read_to_string(&main_act_path) {
+        if !act.contains("DownloadForegroundService") {
+            let helper = r#"
+  override fun onCreate(savedInstanceState: android.os.Bundle?) {
+    super.onCreate(savedInstanceState)
+    if (android.os.Build.VERSION.SDK_INT >= 33) {
+      if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+        requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 101)
+      }
+    }
+    val svcIntent = android.content.Intent(this, DownloadForegroundService::class.java)
+    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+      startForegroundService(svcIntent)
+    } else {
+      startService(svcIntent)
+    }
+  }
+"#;
+            if let Some(pos) = act.rfind('}') {
+                act.insert_str(pos, helper);
+                let _ = std::fs::write(&main_act_path, act);
+            }
+        }
+    }
+}
+
 fn main() {
-    enable_android_localhost_cleartext();
+    patch_android_manifest();
+    write_android_foreground_service();
     tauri_build::build()
 }

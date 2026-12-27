@@ -615,7 +615,7 @@ async fn download_segment_once(
                         since_flush += len;
                         total_counter.fetch_add(len, Ordering::Relaxed);
 
-                        if since_flush >= 256 * 1024 {
+                        if since_flush >= 2 * 1024 * 1024 {
                             since_flush = 0;
                             storage
                                 .update_segment_progress(download_id, seg.segment_index, seg.downloaded_bytes, false)

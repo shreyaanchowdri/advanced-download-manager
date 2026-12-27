@@ -811,7 +811,8 @@ where
     if let Some(parent) = output_path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
-    let mut file = tokio::fs::File::create(output_path).await?;
+    let raw_file = tokio::fs::File::create(output_path).await?;
+    let mut file = tokio::io::BufWriter::with_capacity(1024 * 1024, raw_file);
     let mut total_bytes: u64 = 0;
 
     if let Some(init) = init_uri {
@@ -825,7 +826,7 @@ where
 
     let total_segs = segments.len();
     let mut done_segs = 0usize;
-    for chunk in segments.chunks(6) {
+    for chunk in segments.chunks(12) {
         let mut set = tokio::task::JoinSet::new();
         for (idx, seg_url) in chunk.iter().enumerate() {
             let c = client.clone();

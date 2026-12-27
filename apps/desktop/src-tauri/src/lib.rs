@@ -1203,11 +1203,7 @@ pub fn run() {
                 .path()
                 .app_data_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("adm-data"));
-            let writable_fallback = app
-                .path()
-                .app_external_data_dir()
-                .unwrap_or_else(|_| data_dir.clone())
-                .join("downloads");
+            let writable_fallback = data_dir.join("downloads");
             let mut download_dir = app
                 .path()
                 .download_dir()
@@ -1266,6 +1262,80 @@ pub fn run() {
                 app.handle().clone(),
                 capture_token.clone(),
             ));
+
+            let engine_notify = Arc::clone(&engine);
+            let torrents_notify = Arc::clone(&torrents);
+            let notify_path = data_dir.join("adm_notify_status.json");
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                    let mut active = 0usize;
+                    let mut total_speed: u64 = 0;
+                    let mut sum_pct: f64 = 0.0;
+                    let mut pct_count: usize = 0;
+                    let mut first_name = String::new();
+                    if let Ok(dls) = engine_notify.storage.list_downloads().await {
+                        for d in dls {
+                            if matches!(
+                                d.status,
+                                DownloadStatus::Downloading
+                                    | DownloadStatus::Connecting
+                                    | DownloadStatus::Queued
+                            ) {
+                                active += 1;
+                                total_speed += d.speed_bytes_per_second;
+                                if let Some(p) = d.percentage {
+                                    sum_pct += p;
+                                    pct_count += 1;
+                                }
+                                if first_name.is_empty() {
+                                    first_name = d.filename;
+                                }
+                            }
+                        }
+                    }
+                    if let Ok(ts) = torrents_notify.list_torrents().await {
+                        for t in ts {
+                            let s = t.status.to_ascii_lowercase();
+                            if s == "live"
+                                || s == "downloading"
+                                || s == "initializing"
+                                || s == "queued"
+                            {
+                                active += 1;
+                                total_speed += t.speed_bytes_per_second;
+                                sum_pct += t.percentage;
+                                pct_count += 1;
+                                if first_name.is_empty() {
+                                    first_name = t.name;
+                                }
+                            }
+                        }
+                    }
+                    let avg_pct = if pct_count > 0 {
+                        (sum_pct / pct_count as f64).round() as u64
+                    } else {
+                        0
+                    };
+                    let speed_mb = total_speed as f64 / (1024.0 * 1024.0);
+                    let payload = serde_json::json!({
+                        "active": active,
+                        "title": if active == 0 {
+                            "ADM Ready".to_string()
+                        } else if active == 1 && !first_name.is_empty() {
+                            first_name
+                        } else {
+                            format!("{active} active downloads")
+                        },
+                        "text": if active == 0 {
+                            "No active downloads".to_string()
+                        } else {
+                            format!("{avg_pct}% • {speed_mb:.2} MB/s")
+                        }
+                    });
+                    let _ = tokio::fs::write(&notify_path, payload.to_string()).await;
+                }
+            });
 
             app.manage(AppState {
                 engine,
