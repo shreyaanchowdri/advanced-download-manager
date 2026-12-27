@@ -428,12 +428,13 @@ impl DownloadEngine {
         emit_progress_opt(progress_tx, job);
 
         let total_counter = Arc::new(AtomicU64::new(initial_total_downloaded));
-        let mut handles = Vec::with_capacity(segments.len());
+        let pending: std::collections::VecDeque<SegmentRecord> =
+            segments.iter().filter(|s| !s.done).cloned().collect();
+        let worker_count = (job.connections as usize).max(1).min(pending.len().max(1));
+        let queue = Arc::new(tokio::sync::Mutex::new(pending));
+        let mut handles = Vec::with_capacity(worker_count);
 
-        for seg in segments.clone() {
-            if seg.done {
-                continue;
-            }
+        for _ in 0..worker_count {
             let network = client.clone();
             let storage = self.storage.clone();
             let speed_limiter = self.speed_limiter.clone();
@@ -442,22 +443,36 @@ impl DownloadEngine {
             let dest = job.destination.clone();
             let hdrs = custom_headers.clone();
             let counter = Arc::clone(&total_counter);
+            let q = Arc::clone(&queue);
             let mut rx = ctrl_rx.clone();
 
             handles.push(tokio::spawn(async move {
-                download_segment(
-                    network,
-                    storage,
-                    speed_limiter,
-                    url,
-                    download_id,
-                    dest,
-                    hdrs,
-                    seg,
-                    counter,
-                    &mut rx,
-                )
-                .await
+                loop {
+                    if *rx.borrow() != ControlSignal::Running {
+                        break;
+                    }
+                    let next_seg = {
+                        let mut guard = q.lock().await;
+                        guard.pop_front()
+                    };
+                    let Some(seg) = next_seg else {
+                        break;
+                    };
+                    download_segment(
+                        network.clone(),
+                        storage.clone(),
+                        speed_limiter.clone(),
+                        url.clone(),
+                        download_id.clone(),
+                        dest.clone(),
+                        hdrs.clone(),
+                        seg,
+                        Arc::clone(&counter),
+                        &mut rx,
+                    )
+                    .await?;
+                }
+                Ok::<(), DownloadError>(())
             }));
         }
 

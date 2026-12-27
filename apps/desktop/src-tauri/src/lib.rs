@@ -1,7 +1,8 @@
 use download_engine::DownloadEngine;
 use media_engine::{
-    analyze_media_url, download_and_mux_with_ffmpeg, download_hls_to_file, extract_browse_result,
-    scan_page_links, BrowsePageResult, MediaAnalysis, MediaKind, ProtectionStatus, ScannedLink,
+    analyze_media_url, download_and_mux_with_ffmpeg, download_dash_to_file, download_hls_to_file,
+    extract_browse_result, scan_page_links, BrowsePageResult, MediaAnalysis, MediaKind,
+    ProtectionStatus, ScannedLink,
 };
 use security::{safe_destination_path, validate_download_url};
 use shared_types::{
@@ -306,18 +307,33 @@ async fn download_media(
             let client = engine_ref.network_client().await;
             let mut last_emit = std::time::Instant::now();
             let start_time = std::time::Instant::now();
-            match download_hls_to_file(&client, &video_url, &dest, |bytes, done, total| {
-                if last_emit.elapsed().as_millis() >= 400 || done == total {
-                    last_emit = std::time::Instant::now();
-                    let secs = start_time.elapsed().as_secs_f64().max(0.2);
-                    job.downloaded_bytes = bytes;
-                    job.speed_bytes_per_second = (bytes as f64 / secs) as u64;
-                    job.percentage = Some((done as f64 / total.max(1) as f64) * 100.0);
-                    let _ = app_bg.emit("download-progress", job.clone());
-                }
-            })
-            .await
-            {
+            let lower_v = video_url.to_lowercase();
+            let res = if lower_v.contains(".mpd") {
+                download_dash_to_file(&client, &video_url, &dest, |bytes, done, total| {
+                    if last_emit.elapsed().as_millis() >= 400 || done == total {
+                        last_emit = std::time::Instant::now();
+                        let secs = start_time.elapsed().as_secs_f64().max(0.2);
+                        job.downloaded_bytes = bytes;
+                        job.speed_bytes_per_second = (bytes as f64 / secs) as u64;
+                        job.percentage = Some((done as f64 / total.max(1) as f64) * 100.0);
+                        let _ = app_bg.emit("download-progress", job.clone());
+                    }
+                })
+                .await
+            } else {
+                download_hls_to_file(&client, &video_url, &dest, |bytes, done, total| {
+                    if last_emit.elapsed().as_millis() >= 400 || done == total {
+                        last_emit = std::time::Instant::now();
+                        let secs = start_time.elapsed().as_secs_f64().max(0.2);
+                        job.downloaded_bytes = bytes;
+                        job.speed_bytes_per_second = (bytes as f64 / secs) as u64;
+                        job.percentage = Some((done as f64 / total.max(1) as f64) * 100.0);
+                        let _ = app_bg.emit("download-progress", job.clone());
+                    }
+                })
+                .await
+            };
+            match res {
                 Ok(total_bytes) => {
                     job.total_bytes = Some(total_bytes);
                     job.downloaded_bytes = total_bytes;
@@ -1426,7 +1442,10 @@ pub fn run() {
             let engine_notify = Arc::clone(&engine);
             let torrents_notify = Arc::clone(&torrents);
             let notify_path = data_dir.join("adm_notify_status.json");
+            let mediastore_queue_path = data_dir.join("adm_mediastore_queue.txt");
             tauri::async_runtime::spawn(async move {
+                let mut known_completed = std::collections::HashSet::<String>::new();
+                let mut seeded_completed = false;
                 loop {
                     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
                     let mut active = 0usize;
@@ -1434,9 +1453,16 @@ pub fn run() {
                     let mut sum_pct: f64 = 0.0;
                     let mut pct_count: usize = 0;
                     let mut first_name = String::new();
+                    let mut newly_completed_paths = Vec::<String>::new();
                     if let Ok(dls) = engine_notify.storage.list_downloads().await {
                         for d in dls {
-                            if matches!(
+                            if d.status == DownloadStatus::Completed {
+                                if !seeded_completed {
+                                    known_completed.insert(d.id.clone());
+                                } else if known_completed.insert(d.id.clone()) {
+                                    newly_completed_paths.push(d.destination.clone());
+                                }
+                            } else if matches!(
                                 d.status,
                                 DownloadStatus::Downloading
                                     | DownloadStatus::Connecting
@@ -1451,6 +1477,20 @@ pub fn run() {
                                 if first_name.is_empty() {
                                     first_name = d.filename;
                                 }
+                            }
+                        }
+                        seeded_completed = true;
+                    }
+                    if cfg!(target_os = "android") && !newly_completed_paths.is_empty() {
+                        if let Ok(mut f) = tokio::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&mediastore_queue_path)
+                            .await
+                        {
+                            use tokio::io::AsyncWriteExt;
+                            for p in newly_completed_paths {
+                                let _ = f.write_all(format!("{p}\n").as_bytes()).await;
                             }
                         }
                     }
@@ -1567,6 +1607,8 @@ pub fn run() {
             pause_torrent,
             resume_torrent,
             delete_torrent,
+            list_torrent_files,
+            set_torrent_selected_files,
             get_settings,
             save_settings
         ])

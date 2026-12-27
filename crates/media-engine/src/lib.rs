@@ -739,7 +739,40 @@ pub async fn download_and_mux_with_ffmpeg(
     }
 }
 
-/// Pure-Rust HLS (.m3u8) segment downloader that works on Android and Desktop without FFmpeg.
+fn parse_hex_iv(raw: &str) -> Option<[u8; 16]> {
+    let hex = raw
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| raw.trim().strip_prefix("0X"))?;
+    if hex.len() > 32 || hex.is_empty() {
+        return None;
+    }
+    let padded = format!("{hex:0>32}");
+    let mut out = [0u8; 16];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&padded[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+fn decrypt_aes128_cbc(data: &[u8], key: &[u8; 16], iv: &[u8; 16]) -> Result<Vec<u8>, MediaError> {
+    use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
+    type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
+    let mut buf = data.to_vec();
+    let plain = Aes128CbcDec::new(key.into(), iv.into())
+        .decrypt_padded_mut::<Pkcs7>(&mut buf)
+        .map_err(|e| MediaError::Ffmpeg(format!("AES-128 segment decryption failed: {e}")))?;
+    Ok(plain.to_vec())
+}
+
+#[derive(Debug, Clone)]
+struct HlsKeySpec {
+    key_uri: String,
+    explicit_iv: Option<[u8; 16]>,
+}
+
+/// Pure-Rust HLS (.m3u8) segment downloader (supports unencrypted and AES-128 clear-key streams)
+/// that works on Android and Desktop without FFmpeg.
 pub async fn download_hls_to_file<F>(
     client: &NetworkClient,
     m3u8_url: &str,
@@ -749,6 +782,7 @@ pub async fn download_hls_to_file<F>(
 where
     F: FnMut(u64, usize, usize),
 {
+    use std::collections::HashMap;
     use tokio::io::AsyncWriteExt;
 
     let mut playlist_url = m3u8_url.to_string();
@@ -760,10 +794,10 @@ where
     let parsed = parse_hls_manifest(&text, &playlist_url);
     if matches!(
         parsed.protection.status,
-        ProtectionStatus::DrmProtectedMedia | ProtectionStatus::EncryptedMedia
+        ProtectionStatus::DrmProtectedMedia
     ) {
         return Err(MediaError::DrmProtected(
-            "Stream contains encryption/DRM signaling; only unencrypted authorized media is supported."
+            "Stream contains DRM protection (Widevine/FairPlay/SAMPLE-AES); cannot download."
                 .into(),
         ));
     }
@@ -783,11 +817,51 @@ where
         }
     }
 
+    let mut media_sequence: u64 = 0;
+    let mut current_key: Option<HlsKeySpec> = None;
     let mut init_uri: Option<String> = None;
-    let mut segments: Vec<String> = Vec::new();
+    let mut segments: Vec<(String, u64, Option<HlsKeySpec>)> = Vec::new();
+    let mut seg_idx: u64 = 0;
+
     for raw in text.lines() {
         let line = raw.trim();
         if line.is_empty() {
+            continue;
+        }
+        if let Some(seq_str) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
+            if let Ok(seq) = seq_str.trim().parse::<u64>() {
+                media_sequence = seq;
+            }
+            continue;
+        }
+        if let Some(key_attrs) = line.strip_prefix("#EXT-X-KEY:") {
+            let method = parse_attr(key_attrs, "METHOD")
+                .or_else(|| {
+                    key_attrs
+                        .split(',')
+                        .find_map(|p| p.trim().strip_prefix("METHOD="))
+                        .map(str::to_string)
+                })
+                .unwrap_or_default()
+                .to_uppercase();
+            if method == "NONE" {
+                current_key = None;
+            } else if method == "AES-128" {
+                let uri = extract_xml_attr(key_attrs, "URI")
+                    .ok_or_else(|| MediaError::Ffmpeg("AES-128 key missing URI".into()))?;
+                let explicit_iv = key_attrs
+                    .split(',')
+                    .find_map(|p| p.trim().strip_prefix("IV="))
+                    .and_then(parse_hex_iv);
+                current_key = Some(HlsKeySpec {
+                    key_uri: resolve_url(&uri, &playlist_url),
+                    explicit_iv,
+                });
+            } else {
+                return Err(MediaError::DrmProtected(format!(
+                    "Unsupported HLS key method '{method}'; DRM/SAMPLE-AES cannot be downloaded."
+                )));
+            }
             continue;
         }
         if line.starts_with("#EXT-X-MAP:") {
@@ -799,7 +873,12 @@ where
         if line.starts_with('#') {
             continue;
         }
-        segments.push(resolve_url(line, &playlist_url));
+        segments.push((
+            resolve_url(line, &playlist_url),
+            media_sequence + seg_idx,
+            current_key.clone(),
+        ));
+        seg_idx += 1;
     }
 
     if segments.is_empty() {
@@ -808,6 +887,264 @@ where
         ));
     }
 
+    // Pre-fetch any unique AES-128 keys referenced by the playlist.
+    let mut key_cache: HashMap<String, [u8; 16]> = HashMap::new();
+    for (_, _, key_spec) in &segments {
+        if let Some(spec) = key_spec {
+            if !key_cache.contains_key(&spec.key_uri) {
+                let key_bytes = client
+                    .get_bytes(&spec.key_uri)
+                    .await
+                    .map_err(|e| MediaError::Ffmpeg(format!("Failed to fetch HLS key: {e}")))?;
+                let key_arr: [u8; 16] = key_bytes.as_slice().try_into().map_err(|_| {
+                    MediaError::Ffmpeg(format!(
+                        "Invalid AES-128 key length ({} bytes, expected 16)",
+                        key_bytes.len()
+                    ))
+                })?;
+                key_cache.insert(spec.key_uri.clone(), key_arr);
+            }
+        }
+    }
+
+    if let Some(parent) = output_path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let raw_file = tokio::fs::File::create(output_path).await?;
+    let mut file = tokio::io::BufWriter::with_capacity(1024 * 1024, raw_file);
+    let mut total_bytes: u64 = 0;
+
+    if let Some(init) = init_uri {
+        let bytes = client
+            .get_bytes(&init)
+            .await
+            .map_err(|e| MediaError::Ffmpeg(e.to_string()))?;
+        total_bytes += bytes.len() as u64;
+        file.write_all(&bytes).await?;
+    }
+
+    let total_segs = segments.len();
+    let mut done_segs = 0usize;
+    for chunk in segments.chunks(12) {
+        let mut set = tokio::task::JoinSet::new();
+        for (idx, (seg_url, seq_num, key_spec)) in chunk.iter().enumerate() {
+            let c = client.clone();
+            let u = seg_url.clone();
+            let seq = *seq_num;
+            let key_and_iv = key_spec.as_ref().and_then(|spec| {
+                key_cache.get(&spec.key_uri).map(|k| {
+                    let iv = spec.explicit_iv.unwrap_or_else(|| {
+                        let mut arr = [0u8; 16];
+                        arr[8..16].copy_from_slice(&seq.to_be_bytes());
+                        arr
+                    });
+                    (*k, iv)
+                })
+            });
+            set.spawn(async move {
+                let res = c
+                    .get_bytes(&u)
+                    .await
+                    .map_err(|e| MediaError::Ffmpeg(e.to_string()));
+                let decrypted = match (res, key_and_iv) {
+                    (Ok(raw), Some((key, iv))) => decrypt_aes128_cbc(&raw, &key, &iv),
+                    (other, _) => other,
+                };
+                (idx, decrypted)
+            });
+        }
+        let mut ordered: Vec<Option<Vec<u8>>> = vec![None; chunk.len()];
+        while let Some(res) = set.join_next().await {
+            let (idx, data) = res.map_err(|e| MediaError::Ffmpeg(e.to_string()))?;
+            ordered[idx] = Some(data?);
+        }
+        for bytes in ordered.into_iter().flatten() {
+            total_bytes += bytes.len() as u64;
+            file.write_all(&bytes).await?;
+            done_segs += 1;
+            on_progress(total_bytes, done_segs, total_segs);
+        }
+    }
+    file.flush().await?;
+    Ok(total_bytes)
+}
+
+fn expand_dash_template(template: &str, rep_id: &str, number: u64, bandwidth: u64) -> String {
+    let mut out = template
+        .replace("$RepresentationID$", rep_id)
+        .replace("$Bandwidth$", &bandwidth.to_string())
+        .replace("$Number$", &number.to_string());
+    // Handle $Number%0Nd$ formatting
+    if let Some(start) = out.find("$Number%0") {
+        if let Some(end_rel) = out[start..].find("d$") {
+            let width_str = &out[start + 9..start + end_rel];
+            if let Ok(width) = width_str.parse::<usize>() {
+                let formatted = format!("{number:0width$}");
+                out.replace_range(start..start + end_rel + 2, &formatted);
+            }
+        }
+    }
+    out
+}
+
+fn extract_dash_segment_urls(
+    mpd_xml: &str,
+    mpd_url: &str,
+) -> Result<(Option<String>, Vec<String>), MediaError> {
+    let mut best_bw: u64 = 0;
+    let mut best_rep_id = String::new();
+    let mut best_rep_body = String::new();
+
+    for chunk in mpd_xml.split("<Representation").skip(1) {
+        let tag_end = chunk.find('>').unwrap_or(chunk.len());
+        let attrs = &chunk[..tag_end];
+        let body = &chunk[tag_end..];
+        let rep_end = body.find("</Representation>").unwrap_or(body.len());
+        let rep_body = &body[..rep_end];
+
+        let mime = extract_xml_attr(attrs, "mimeType")
+            .unwrap_or_default()
+            .to_lowercase();
+        let is_video = mime.starts_with("video")
+            || extract_xml_attr(attrs, "width").is_some()
+            || extract_xml_attr(attrs, "height").is_some();
+        if !is_video && !best_rep_body.is_empty() {
+            continue;
+        }
+        let bw = extract_xml_attr(attrs, "bandwidth")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        if bw >= best_bw || best_rep_body.is_empty() {
+            best_bw = bw;
+            best_rep_id = extract_xml_attr(attrs, "id").unwrap_or_else(|| "0".into());
+            best_rep_body = rep_body.to_string();
+        }
+    }
+
+    // 1. Direct <BaseURL> inside the best <Representation>
+    if let Some(base) = extract_xml_tag(&best_rep_body, "BaseURL") {
+        if !best_rep_body.contains("<SegmentList") && !best_rep_body.contains("<SegmentTemplate") {
+            return Ok((None, vec![resolve_url(&base, mpd_url)]));
+        }
+    }
+
+    // 2. <SegmentList> with <Initialization sourceURL="..."/> and <SegmentURL media="..."/>
+    if best_rep_body.contains("<SegmentList") || mpd_xml.contains("<SegmentList") {
+        let scope = if best_rep_body.contains("<SegmentList") {
+            best_rep_body.as_str()
+        } else {
+            mpd_xml
+        };
+        let init = scope
+            .split("<Initialization")
+            .nth(1)
+            .and_then(|s| extract_xml_attr(s, "sourceURL"))
+            .map(|u| resolve_url(&u, mpd_url));
+        let mut segs = Vec::new();
+        for seg_part in scope.split("<SegmentURL").skip(1) {
+            if let Some(media) = extract_xml_attr(seg_part, "media") {
+                segs.push(resolve_url(&media, mpd_url));
+            }
+        }
+        if !segs.is_empty() {
+            return Ok((init, segs));
+        }
+    }
+
+    // 3. <SegmentTemplate ...>
+    let tmpl_scope = if best_rep_body.contains("<SegmentTemplate") {
+        best_rep_body.as_str()
+    } else {
+        mpd_xml
+    };
+    if let Some(tmpl_part) = tmpl_scope.split("<SegmentTemplate").nth(1) {
+        let tag_end = tmpl_part.find('>').unwrap_or(tmpl_part.len());
+        let attrs = &tmpl_part[..tag_end];
+        let init = extract_xml_attr(attrs, "initialization")
+            .map(|t| resolve_url(&expand_dash_template(&t, &best_rep_id, 0, best_bw), mpd_url));
+        let media_tmpl = extract_xml_attr(attrs, "media").ok_or_else(|| {
+            MediaError::Ffmpeg("DASH SegmentTemplate missing media attribute".into())
+        })?;
+        let start_num = extract_xml_attr(attrs, "startNumber")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(1);
+
+        let mut count: u64 = 0;
+        if let Some(tl) = tmpl_part.split("<SegmentTimeline>").nth(1) {
+            let tl_end = tl.find("</SegmentTimeline>").unwrap_or(tl.len());
+            for s_tag in tl[..tl_end].split("<S ").skip(1) {
+                let repeat = extract_xml_attr(s_tag, "r")
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .unwrap_or(0);
+                count += 1 + repeat.max(0) as u64;
+            }
+        }
+        if count == 0 {
+            let timescale = extract_xml_attr(attrs, "timescale")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(1)
+                .max(1);
+            let seg_dur = extract_xml_attr(attrs, "duration")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            if seg_dur > 0 {
+                // Estimate up to 600 segments if mediaPresentationDuration is absent, or parse PTxxS.
+                let total_secs = mpd_xml
+                    .split("mediaPresentationDuration=\"PT")
+                    .nth(1)
+                    .and_then(|s| s.split('S').next())
+                    .and_then(|s| s.trim().parse::<f64>().ok())
+                    .unwrap_or(60.0);
+                count = ((total_secs * timescale as f64) / seg_dur as f64)
+                    .ceil()
+                    .max(1.0) as u64;
+            }
+        }
+        if count > 0 {
+            let segs = (0..count)
+                .map(|i| {
+                    let expanded =
+                        expand_dash_template(&media_tmpl, &best_rep_id, start_num + i, best_bw);
+                    resolve_url(&expanded, mpd_url)
+                })
+                .collect();
+            return Ok((init, segs));
+        }
+    }
+
+    Err(MediaError::Ffmpeg(
+        "Could not extract downloadable DASH segments from MPD manifest".into(),
+    ))
+}
+
+/// Pure-Rust DASH (.mpd) segment downloader that works on Android and Desktop without FFmpeg.
+pub async fn download_dash_to_file<F>(
+    client: &NetworkClient,
+    mpd_url: &str,
+    output_path: &Path,
+    mut on_progress: F,
+) -> Result<u64, MediaError>
+where
+    F: FnMut(u64, usize, usize),
+{
+    use tokio::io::AsyncWriteExt;
+
+    let text = client
+        .get_text(mpd_url)
+        .await
+        .map_err(|e| MediaError::Ffmpeg(e.to_string()))?;
+    let parsed = parse_dash_mpd(&text, mpd_url);
+    if matches!(
+        parsed.protection.status,
+        ProtectionStatus::DrmProtectedMedia | ProtectionStatus::EncryptedMedia
+    ) {
+        return Err(MediaError::DrmProtected(
+            "DASH stream contains DRM/CENC signaling; only unencrypted authorized media is supported."
+                .into(),
+        ));
+    }
+
+    let (init_uri, segments) = extract_dash_segment_urls(&text, mpd_url)?;
     if let Some(parent) = output_path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }

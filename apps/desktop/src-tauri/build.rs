@@ -145,6 +145,7 @@ class DownloadForegroundService : Service() {
     }
 
     private fun updateNotificationFromStatus() {
+        processMediaStoreQueue()
         try {
             val f = File(filesDir, "adm_notify_status.json")
             if (!f.exists()) return
@@ -168,6 +169,41 @@ class DownloadForegroundService : Service() {
                         stopForeground(true)
                     }
                     stopSelf()
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun processMediaStoreQueue() {
+        try {
+            val qFile = File(filesDir, "adm_mediastore_queue.txt")
+            if (!qFile.exists()) return
+            val lines = qFile.readLines().map { it.trim() }.filter { it.isNotEmpty() }
+            qFile.delete()
+            for (path in lines) {
+                val src = File(path)
+                if (!src.exists() || !src.isFile) continue
+                val ext = src.extension.lowercase()
+                val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, src.name)
+                        put(MediaStore.Downloads.MIME_TYPE, mime)
+                        put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/ADM")
+                        put(MediaStore.Downloads.IS_PENDING, 1)
+                    }
+                    val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    if (uri != null) {
+                        contentResolver.openOutputStream(uri)?.use { out ->
+                            FileInputStream(src).use { inp -> inp.copyTo(out) }
+                        }
+                        values.clear()
+                        values.put(MediaStore.Downloads.IS_PENDING, 0)
+                        contentResolver.update(uri, values, null, null)
+                    }
+                } else {
+                    MediaScannerConnection.scanFile(this, arrayOf(src.absolutePath), arrayOf(mime), null)
                 }
             }
         } catch (_: Exception) {

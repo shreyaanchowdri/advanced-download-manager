@@ -7,6 +7,7 @@ import type {
   DownloadCategory,
   DownloadProgress,
   DownloadRequest,
+  TorrentFileInfo,
   TorrentProgress,
 } from '../../../packages/shared-types';
 
@@ -155,6 +156,11 @@ export default function App() {
   const [downloads, setDownloads] = useState<DownloadProgress[]>([]);
   const [torrents, setTorrents] = useState<TorrentProgress[]>([]);
   const [pendingTorrents, setPendingTorrents] = useState<TorrentProgress[]>([]);
+  const [torrentFilesModal, setTorrentFilesModal] = useState<{
+    id: number;
+    name: string;
+    files: TorrentFileInfo[];
+  } | null>(null);
 
   // qBittorrent-style filters & selection
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
@@ -1001,12 +1007,33 @@ export default function App() {
                             Remove
                           </button>
                           {item.kind === 'torrent' && (
-                            <button
-                              onClick={() => handleRemoveTransfer(item, true)}
-                              className="rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[11px] text-rose-300"
-                            >
-                              Del+Files
-                            </button>
+                            <>
+                              <button
+                                onClick={async () => {
+                                  try {
+                                    const files = await invoke<TorrentFileInfo[]>('list_torrent_files', {
+                                      id: item.raw.id,
+                                    });
+                                    setTorrentFilesModal({
+                                      id: item.raw.id,
+                                      name: item.name,
+                                      files,
+                                    });
+                                  } catch (e) {
+                                    setErrorMsg(String(e));
+                                  }
+                                }}
+                                className="rounded border border-neutral-700 px-2 py-1 text-[11px] text-neutral-200"
+                              >
+                                Files
+                              </button>
+                              <button
+                                onClick={() => handleRemoveTransfer(item, true)}
+                                className="rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[11px] text-rose-300"
+                              >
+                                Del+Files
+                              </button>
+                            </>
                           )}
                         </div>
                       </div>
@@ -1802,6 +1829,117 @@ export default function App() {
           ↓ {formatBytes(totalSpeed)}/s
         </div>
       </footer>
+
+      {torrentFilesModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+          <div className="flex max-h-[85vh] w-full max-w-lg flex-col rounded-xl border border-neutral-800 bg-neutral-900 p-4 shadow-2xl">
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="truncate text-sm font-semibold text-neutral-100">
+                  Torrent Files
+                </div>
+                <div className="truncate text-[11px] text-neutral-400">
+                  {torrentFilesModal.name}
+                </div>
+              </div>
+              <button
+                onClick={() => setTorrentFilesModal(null)}
+                className="rounded border border-neutral-700 px-2 py-1 text-xs text-neutral-300 hover:bg-neutral-800"
+              >
+                Close
+              </button>
+            </div>
+            <div className="mb-2 flex gap-2 text-[11px]">
+              <button
+                onClick={() =>
+                  setTorrentFilesModal((prev) =>
+                    prev
+                      ? { ...prev, files: prev.files.map((f) => ({ ...f, included: true })) }
+                      : null,
+                  )
+                }
+                className="rounded border border-neutral-700 px-2 py-1 text-neutral-200 hover:bg-neutral-800"
+              >
+                Select All
+              </button>
+              <button
+                onClick={() =>
+                  setTorrentFilesModal((prev) =>
+                    prev
+                      ? { ...prev, files: prev.files.map((f) => ({ ...f, included: false })) }
+                      : null,
+                  )
+                }
+                className="rounded border border-neutral-700 px-2 py-1 text-neutral-200 hover:bg-neutral-800"
+              >
+                Deselect All
+              </button>
+            </div>
+            <div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto pr-1">
+              {torrentFilesModal.files.map((f) => (
+                <label
+                  key={f.index}
+                  className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-neutral-800 bg-neutral-950/60 px-2.5 py-2 text-xs hover:border-neutral-700"
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={f.included}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setTorrentFilesModal((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                files: prev.files.map((item) =>
+                                  item.index === f.index
+                                    ? { ...item, included: checked }
+                                    : item,
+                                ),
+                              }
+                            : null,
+                        );
+                      }}
+                      className="h-4 w-4 accent-emerald-500"
+                    />
+                    <span className="truncate text-neutral-200">{f.name}</span>
+                  </div>
+                  <span className="shrink-0 text-[11px] text-neutral-400">
+                    {formatBytes(f.length)}
+                  </span>
+                </label>
+              ))}
+            </div>
+            <div className="mt-3 flex justify-end gap-2">
+              <button
+                onClick={() => setTorrentFilesModal(null)}
+                className="rounded-lg border border-neutral-700 px-3 py-1.5 text-xs text-neutral-300 hover:bg-neutral-800"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={async () => {
+                  try {
+                    const indices = torrentFilesModal.files
+                      .filter((f) => f.included)
+                      .map((f) => f.index);
+                    await invoke('set_torrent_selected_files', {
+                      id: torrentFilesModal.id,
+                      indices,
+                    });
+                    setTorrentFilesModal(null);
+                  } catch (e) {
+                    setErrorMsg(String(e));
+                  }
+                }}
+                className="rounded-lg bg-emerald-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
+              >
+                Apply Selection
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

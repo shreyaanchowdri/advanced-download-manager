@@ -127,6 +127,15 @@ pub struct TorrentProgress {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct TorrentFileInfo {
+    pub index: usize,
+    pub name: String,
+    pub length: u64,
+    pub included: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     pub default_destination: String,
     pub max_concurrent_downloads: u8,

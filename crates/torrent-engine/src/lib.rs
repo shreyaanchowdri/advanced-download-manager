@@ -307,6 +307,55 @@ impl TorrentEngine {
             .await
             .map_err(|e| TorrentError::Session(e.to_string()))
     }
+
+    pub async fn list_torrent_files(
+        &self,
+        id: usize,
+    ) -> Result<Vec<shared_types::TorrentFileInfo>, TorrentError> {
+        let session = self.get_session().await?;
+        let handle = session
+            .get(id.into())
+            .ok_or_else(|| TorrentError::Session(format!("torrent {id} not found")))?;
+        let only_files = handle.only_files();
+        let files = handle
+            .with_metadata(|meta| {
+                meta.info
+                    .iter_file_details()
+                    .enumerate()
+                    .map(|(idx, f)| {
+                        let name = f.filename.to_string();
+                        let included = only_files
+                            .as_ref()
+                            .map(|s| s.contains(&idx))
+                            .unwrap_or(true);
+                        shared_types::TorrentFileInfo {
+                            index: idx,
+                            name,
+                            length: f.len,
+                            included,
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .map_err(|_| TorrentError::Session("Torrent metadata not ready yet".into()))?;
+        Ok(files)
+    }
+
+    pub async fn set_torrent_selected_files(
+        &self,
+        id: usize,
+        indices: Vec<usize>,
+    ) -> Result<(), TorrentError> {
+        let session = self.get_session().await?;
+        let handle = session
+            .get(id.into())
+            .ok_or_else(|| TorrentError::Session(format!("torrent {id} not found")))?;
+        let set: HashSet<usize> = indices.into_iter().collect();
+        session
+            .update_only_files(&handle, &set)
+            .await
+            .map_err(|e| TorrentError::Session(e.to_string()))
+    }
 }
 
 #[cfg(test)]

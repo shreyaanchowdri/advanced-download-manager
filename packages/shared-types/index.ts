@@ -51,6 +51,13 @@ export interface TorrentProgress {
   error?: string;
 }
 
+export interface TorrentFileInfo {
+  index: number;
+  name: string;
+  length: number;
+  included: boolean;
+}
+
 export interface AppSettings {
   defaultDestination: string;
   maxConcurrentDownloads: number;
