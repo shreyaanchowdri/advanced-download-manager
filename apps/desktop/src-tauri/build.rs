@@ -69,16 +69,22 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.MediaScannerConnection
 import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.provider.MediaStore
+import android.webkit.MimeTypeMap
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
 
 class DownloadForegroundService : Service() {
     private val handler = Handler(Looper.getMainLooper())
