@@ -170,7 +170,7 @@ async fn download_media(
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or(filename);
 
-    let mut job = DownloadProgress {
+    let job = DownloadProgress {
         id: uuid::Uuid::new_v4().to_string(),
         url: video_url.clone(),
         filename: final_name.clone(),
@@ -197,31 +197,38 @@ async fn download_media(
 
     let storage = state.engine.storage.clone();
     let app_bg = app.clone();
+    #[cfg(target_os = "android")]
+    let engine = state.engine.clone();
+    let job_for_spawn = job.clone();
+    let video_url_spawn = video_url.clone();
+    let audio_url_spawn = audio_url.clone();
+    let protection_status_spawn = protection_status;
+    let dest_spawn = dest.clone();
     tauri::async_runtime::spawn(async move {
         #[cfg(target_os = "android")]
         {
-            let client = state.engine.network_client().await;
+            let client = engine.network_client().await;
             // Android: download directly without FFmpeg muxing
             let result = async {
                 // Check if it's an HLS stream
-                let low = video_url.to_lowercase();
+                let low = video_url_spawn.to_lowercase();
                 if low.contains(".m3u8") || low.contains("mpegurl") {
-                    use std::path::Path;
                     return download_hls_to_file(
                         &client,
-                        &video_url,
-                        &dest,
+                        &video_url_spawn,
+                        &dest_spawn,
                         |bytes, done, total| {
-                            job.downloaded_bytes = bytes;
-                            job.percentage = Some((done as f64 / total.max(1) as f64) * 100.0);
-                            let _ = app_bg.emit("download-progress", job.clone());
+                            let mut j = job_for_spawn.clone();
+                            j.downloaded_bytes = bytes;
+                            j.percentage = Some((done as f64 / total.max(1) as f64) * 100.0);
+                            let _ = app_bg.emit("download-progress", j);
                         },
                     )
                     .await;
                 }
                 // Direct file download
                 let resp = client
-                    .get_range_with_headers(&video_url, None, None)
+                    .get_range_with_headers(&video_url_spawn, None, None)
                     .await
                     .map_err(|e| media_engine::MediaError::Ffmpeg(e.to_string()))?;
                 if !resp.status().is_success() {
@@ -230,7 +237,7 @@ async fn download_media(
                         resp.status()
                     )));
                 }
-                let mut file = tokio::fs::File::create(&dest)
+                let mut file = tokio::fs::File::create(&dest_spawn)
                     .await
                     .map_err(|e| media_engine::MediaError::Io(e))?;
                 use tokio::io::AsyncWriteExt;
@@ -243,10 +250,11 @@ async fn download_media(
                                 .await
                                 .map_err(|e| media_engine::MediaError::Io(e))?;
                             total += bytes.len() as u64;
-                            job.downloaded_bytes = total;
-                            job.total_bytes = Some(total);
-                            job.percentage = Some(100.0);
-                            let _ = app_bg.emit("download-progress", job.clone());
+                            let mut j = job_for_spawn.clone();
+                            j.downloaded_bytes = total;
+                            j.total_bytes = Some(total);
+                            j.percentage = Some(100.0);
+                            let _ = app_bg.emit("download-progress", j);
                         }
                         Err(e) => {
                             return Err(media_engine::MediaError::Ffmpeg(e.to_string()));
@@ -260,14 +268,20 @@ async fn download_media(
             };
             match result.await {
                 Ok(total_bytes) => {
-                    job.total_bytes = Some(total_bytes);
-                    job.downloaded_bytes = total_bytes;
-                    job.percentage = Some(100.0);
-                    job.status = DownloadStatus::Completed;
+                    let mut j = job_for_spawn.clone();
+                    j.total_bytes = Some(total_bytes);
+                    j.downloaded_bytes = total_bytes;
+                    j.percentage = Some(100.0);
+                    j.status = DownloadStatus::Completed;
+                    let _ = storage.upsert_download(&j).await;
+                    let _ = app_bg.emit("download-progress", j);
                 }
                 Err(e) => {
-                    job.status = DownloadStatus::Failed;
-                    job.error = Some(e.to_string());
+                    let mut j = job_for_spawn.clone();
+                    j.status = DownloadStatus::Failed;
+                    j.error = Some(e.to_string());
+                    let _ = storage.upsert_download(&j).await;
+                    let _ = app_bg.emit("download-progress", j);
                 }
             }
         }
@@ -275,30 +289,33 @@ async fn download_media(
         #[cfg(not(target_os = "android"))]
         {
             match download_and_mux_with_ffmpeg(
-                &video_url,
-                audio_url.as_deref(),
-                &dest,
-                protection_status,
+                &video_url_spawn,
+                audio_url_spawn.as_deref(),
+                &dest_spawn,
+                protection_status_spawn,
             )
             .await
             {
                 Ok(()) => {
-                    if let Ok(meta) = tokio::fs::metadata(&dest).await {
-                        job.total_bytes = Some(meta.len());
-                        job.downloaded_bytes = meta.len();
+                    if let Ok(meta) = tokio::fs::metadata(&dest_spawn).await {
+                        let mut j = job_for_spawn.clone();
+                        j.total_bytes = Some(meta.len());
+                        j.downloaded_bytes = meta.len();
+                        j.percentage = Some(100.0);
+                        j.status = DownloadStatus::Completed;
+                        let _ = storage.upsert_download(&j).await;
+                        let _ = app_bg.emit("download-progress", j);
                     }
-                    job.percentage = Some(100.0);
-                    job.status = DownloadStatus::Completed;
                 }
                 Err(e) => {
-                    job.status = DownloadStatus::Failed;
-                    job.error = Some(e.to_string());
+                    let mut j = job_for_spawn.clone();
+                    j.status = DownloadStatus::Failed;
+                    j.error = Some(e.to_string());
+                    let _ = storage.upsert_download(&j).await;
+                    let _ = app_bg.emit("download-progress", j);
                 }
             }
         }
-
-        let _ = storage.upsert_download(&job).await;
-        let _ = app_bg.emit("download-progress", job);
     });
 
     Ok(dest_str)
