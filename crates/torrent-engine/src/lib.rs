@@ -106,8 +106,15 @@ impl TorrentEngine {
                     .iter()
                     .filter_map(|u| url::Url::parse(u).ok())
                     .collect();
+                // On Android, disable DHT to avoid "error initializing persistent DHT"
+                // caused by storage permission issues or corrupted DHT state files.
+                let dht_config = if cfg!(target_os = "android") {
+                    None
+                } else {
+                    Some(DhtSessionConfig::default())
+                };
                 let opts = SessionOptions {
-                    dht: Some(DhtSessionConfig::default()),
+                    dht: dht_config,
                     fastresume: true,
                     listen: Some(listen),
                     connect: Some(connect),
