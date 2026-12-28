@@ -30,7 +30,7 @@ pub fn redact_sensitive(input: &str) -> String {
             }
             let rest = &out[val_start..];
             let val_end_rel = rest
-                .find(&['&', ' ', '\r', '\n', ';'][..])
+                .find(&['&', '#', '"', '\'', ')', ',', ' ', '\r', '\n', ';'][..])
                 .unwrap_or(rest.len());
             let prefix = &out[..val_start];
             let suffix = &rest[val_end_rel..];

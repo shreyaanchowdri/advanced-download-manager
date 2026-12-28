@@ -10,10 +10,12 @@
   },
   "permissions": [
     "downloads",
+    "tabs",
+    "activeTab",
     "contextMenus",
     "nativeMessaging"
   ],
   "background": {
-    "scripts": ["../shared/background.js"]
+    "scripts": ["background.js"]
   }
 }

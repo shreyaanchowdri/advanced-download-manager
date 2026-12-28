@@ -11,6 +11,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use uuid::Uuid;
 
+fn init_test_env() {
+    std::env::set_var("ADM_ALLOW_LOCALHOST", "1");
+}
+
 async fn spawn_custom_server<F, Fut>(handler: F) -> String
 where
     F: Fn(String, tokio::net::TcpStream) -> Fut + Send + Sync + 'static,
@@ -45,6 +49,7 @@ where
 
 #[tokio::test]
 async fn adv_01_server_returns_200_instead_of_206_on_resume() {
+    init_test_env();
     let tmp_dir = std::env::temp_dir().join(format!("adm-adv01-{}", Uuid::new_v4()));
     fs::create_dir_all(&tmp_dir).await.unwrap();
     let repo = StorageRepository::connect(&tmp_dir.join("test.db"))
@@ -118,6 +123,7 @@ async fn adv_01_server_returns_200_instead_of_206_on_resume() {
 
 #[tokio::test]
 async fn adv_02_truncated_body_fails_integrity_check() {
+    init_test_env();
     let tmp_dir = std::env::temp_dir().join(format!("adm-adv02-{}", Uuid::new_v4()));
     fs::create_dir_all(&tmp_dir).await.unwrap();
     let repo = StorageRepository::connect(&tmp_dir.join("test.db"))
@@ -162,6 +168,7 @@ async fn adv_02_truncated_body_fails_integrity_check() {
 
 #[tokio::test]
 async fn adv_03_unknown_content_length_downloads_cleanly() {
+    init_test_env();
     let tmp_dir = std::env::temp_dir().join(format!("adm-adv03-{}", Uuid::new_v4()));
     fs::create_dir_all(&tmp_dir).await.unwrap();
     let repo = StorageRepository::connect(&tmp_dir.join("test.db"))
@@ -209,6 +216,7 @@ async fn adv_03_unknown_content_length_downloads_cleanly() {
 
 #[tokio::test]
 async fn adv_04_changed_last_modified_rejects_resume() {
+    init_test_env();
     let tmp_dir = std::env::temp_dir().join(format!("adm-adv04-{}", Uuid::new_v4()));
     fs::create_dir_all(&tmp_dir).await.unwrap();
     let repo = StorageRepository::connect(&tmp_dir.join("test.db"))
@@ -268,6 +276,7 @@ async fn adv_04_changed_last_modified_rejects_resume() {
 
 #[tokio::test]
 async fn adv_05_redirect_loop_and_file_scheme_redirect_blocked() {
+    init_test_env();
     let tmp_dir = std::env::temp_dir().join(format!("adm-adv05-{}", Uuid::new_v4()));
     fs::create_dir_all(&tmp_dir).await.unwrap();
     let repo = StorageRepository::connect(&tmp_dir.join("test.db"))
@@ -326,6 +335,7 @@ async fn adv_05_redirect_loop_and_file_scheme_redirect_blocked() {
 
 #[tokio::test]
 async fn adv_06_retries_on_http_500_and_429_and_recovers() {
+    init_test_env();
     let tmp_dir = std::env::temp_dir().join(format!("adm-adv06-{}", Uuid::new_v4()));
     fs::create_dir_all(&tmp_dir).await.unwrap();
     let repo = StorageRepository::connect(&tmp_dir.join("test.db"))
@@ -423,6 +433,7 @@ fn sec_01_fuzzes_urls_and_filenames() {
 
 #[tokio::test]
 async fn perf_01_concurrent_downloads_and_50_queued_sqlite_jobs() {
+    init_test_env();
     let tmp_dir = std::env::temp_dir().join(format!("adm-perf-{}", Uuid::new_v4()));
     fs::create_dir_all(&tmp_dir).await.unwrap();
     let repo = StorageRepository::connect(&tmp_dir.join("test.db"))

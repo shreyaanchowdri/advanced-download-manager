@@ -16,6 +16,10 @@ impl DownloadScheduler {
     }
 
     pub fn enqueue(&mut self, job: DownloadProgress) {
+        // Deduplicate by job.id: don't enqueue the same download twice.
+        if self.queue.iter().any(|j| j.id == job.id) {
+            return;
+        }
         if job.priority == DownloadPriority::High {
             self.queue.push_front(job);
         } else {

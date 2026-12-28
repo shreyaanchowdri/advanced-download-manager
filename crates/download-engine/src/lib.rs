@@ -16,6 +16,56 @@ use tokio::io::{AsyncWriteExt, BufReader, BufWriter};
 use tokio::sync::{mpsc, watch, Mutex, RwLock, Semaphore};
 use uuid::Uuid;
 
+fn infer_extension_from_content_type(content_type: &str) -> Option<&'static str> {
+    let ct = content_type.to_lowercase();
+    if ct.contains("video/mp4") || ct.contains("application/mp4") {
+        return Some(".mp4");
+    }
+    if ct.contains("video/webm") {
+        return Some(".webm");
+    }
+    if ct.contains("video/x-matroska") || ct.contains("video/mkv") {
+        return Some(".mkv");
+    }
+    if ct.contains("video/quicktime") {
+        return Some(".mov");
+    }
+    if ct.contains("video/x-msvideo") {
+        return Some(".avi");
+    }
+    if ct.contains("audio/mpeg") || ct.contains("audio/mp3") {
+        return Some(".mp3");
+    }
+    if ct.contains("audio/mp4") || ct.contains("audio/m4a") {
+        return Some(".m4a");
+    }
+    if ct.contains("audio/aac") {
+        return Some(".aac");
+    }
+    if ct.contains("audio/flac") {
+        return Some(".flac");
+    }
+    if ct.contains("audio/wav") || ct.contains("audio/x-wav") {
+        return Some(".wav");
+    }
+    if ct.contains("audio/ogg") {
+        return Some(".ogg");
+    }
+    if ct.contains("audio/opus") {
+        return Some(".opus");
+    }
+    if ct.contains("application/octet-stream") {
+        return Some(".bin");
+    }
+    if ct.contains("application/zip") {
+        return Some(".zip");
+    }
+    if ct.contains("application/pdf") {
+        return Some(".pdf");
+    }
+    None
+}
+
 #[derive(Debug, Error)]
 pub enum DownloadError {
     #[error("security error: {0}")]
@@ -61,6 +111,7 @@ pub struct DownloadEngine {
     network: Arc<RwLock<NetworkClient>>,
     pub speed_limiter: SpeedLimiter,
     controls: Arc<Mutex<HashMap<String, watch::Sender<ControlSignal>>>>,
+    shutdown: Arc<Mutex<HashMap<String, Arc<tokio::sync::Notify>>>>,
     job_headers: Arc<Mutex<HashMap<String, HashMap<String, String>>>>,
     concurrency_sem: Arc<RwLock<Arc<Semaphore>>>,
 }
@@ -73,6 +124,7 @@ impl DownloadEngine {
             network: Arc::new(RwLock::new(network)),
             speed_limiter: SpeedLimiter::new(0),
             controls: Arc::new(Mutex::new(HashMap::new())),
+            shutdown: Arc::new(Mutex::new(HashMap::new())),
             job_headers: Arc::new(Mutex::new(HashMap::new())),
             concurrency_sem: Arc::new(RwLock::new(Arc::new(Semaphore::new(3)))),
         })
@@ -188,6 +240,11 @@ impl DownloadEngine {
             let guard = self.controls.lock().await;
             if let Some(tx) = guard.get(id) {
                 let _ = tx.send(ControlSignal::Cancel);
+                // Wait for the worker to fully stop before returning, so
+                // callers (e.g. delete_download) won't race with live workers.
+                if let Some(n) = self.shutdown.lock().await.get(id) {
+                    n.notified().await;
+                }
                 return Ok(());
             }
         }
@@ -224,22 +281,32 @@ impl DownloadEngine {
         }
 
         let (ctrl_tx, ctrl_rx) = watch::channel(ControlSignal::Running);
+        let shutdown = Arc::new(tokio::sync::Notify::new());
         {
             let mut guard = self.controls.lock().await;
             if guard.contains_key(id) {
                 return Ok(job); // already running
             }
-            guard.insert(id.to_string(), ctrl_tx);
+            guard.insert(id.to_string(), ctrl_tx.clone());
+        }
+        {
+            let mut guard = self.shutdown.lock().await;
+            guard.insert(id.to_string(), Arc::clone(&shutdown));
         }
 
         let result = self
-            .execute_download_inner(&mut job, ctrl_rx, progress_tx.as_ref())
+            .execute_download_inner(&mut job, ctrl_tx.clone(), ctrl_rx, progress_tx.as_ref())
             .await;
 
         {
             let mut guard = self.controls.lock().await;
             guard.remove(id);
         }
+        {
+            let mut guard = self.shutdown.lock().await;
+            guard.remove(id);
+        }
+        shutdown.notify_waiters();
 
         if let Err(err) = result {
             job.status = DownloadStatus::Failed;
@@ -256,7 +323,8 @@ impl DownloadEngine {
     async fn execute_download_inner(
         &self,
         job: &mut DownloadProgress,
-        ctrl_rx: watch::Receiver<ControlSignal>,
+        ctrl_tx: watch::Sender<ControlSignal>,
+        mut ctrl_rx: watch::Receiver<ControlSignal>,
         progress_tx: Option<&mpsc::UnboundedSender<DownloadProgress>>,
     ) -> Result<(), DownloadError> {
         job.status = DownloadStatus::Connecting;
@@ -269,6 +337,29 @@ impl DownloadEngine {
         let probe = client
             .probe_with_headers(&job.url, custom_headers.as_ref())
             .await?;
+
+        // Infer extension from Content-Type for extensionless URLs (e.g. /videoplayback)
+        if probe.content_type.is_some() {
+            let needs_ext = job.filename == "download.bin" || !job.filename.contains('.');
+            if needs_ext {
+                if let Some(ext) =
+                    infer_extension_from_content_type(probe.content_type.as_deref().unwrap_or(""))
+                {
+                    if !job.filename.ends_with(ext) {
+                        job.filename.push_str(ext);
+                        // Update destination path to match new filename
+                        let dest_dir = std::path::Path::new(&job.destination)
+                            .parent()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_else(|| job.destination.clone());
+                        job.destination = std::path::Path::new(&dest_dir)
+                            .join(&job.filename)
+                            .to_string_lossy()
+                            .to_string();
+                    }
+                }
+            }
+        }
         let mut segments = self.storage.list_segments(&job.id).await?;
 
         if !segments.is_empty() {
@@ -276,15 +367,32 @@ impl DownloadEngine {
             let prev = self.storage.get_validators(&job.id).await?;
             let etag_changed =
                 prev.etag.is_some() && probe.etag.is_some() && prev.etag != probe.etag;
+            let etag_vanished = prev.etag.is_some() && probe.etag.is_none();
             let lm_changed = prev.last_modified.is_some()
                 && probe.last_modified.is_some()
                 && prev.last_modified != probe.last_modified;
+            let lm_vanished = prev.last_modified.is_some() && probe.last_modified.is_none();
 
-            if etag_changed || lm_changed {
+            // If we had validators before but the server no longer provides them,
+            // we cannot safely verify the file hasn't changed.
+            if etag_changed || etag_vanished || lm_changed || lm_vanished {
                 return Err(DownloadError::Other(
                     "Remote file changed (ETag/Last-Modified mismatch); cannot safely resume"
                         .into(),
                 ));
+            }
+
+            // If we have no validators at all, content_length must match what we expect.
+            if prev.etag.is_none() && prev.last_modified.is_none() {
+                if let (Some(prev_total), Some(probe_total)) =
+                    (job.total_bytes, probe.content_length)
+                {
+                    if prev_total != probe_total {
+                        return Err(DownloadError::Other(
+                            "Remote file length changed; cannot safely resume".into(),
+                        ));
+                    }
+                }
             }
         } else {
             job.total_bytes = probe.content_length;
@@ -334,8 +442,20 @@ impl DownloadEngine {
         let mut initial_total_downloaded = 0u64;
         for seg in &mut segments {
             let part = part_path(&job.destination, seg.segment_index);
+            let expected_len = seg
+                .end_byte
+                .map(|e| e.saturating_sub(seg.start_byte).saturating_add(1))
+                .unwrap_or(0);
             if let Ok(meta) = fs::metadata(&part).await {
-                seg.downloaded_bytes = meta.len();
+                let on_disk = meta.len();
+                if seg.done && on_disk < expected_len {
+                    // .part marked done but truncated on disk: re-download it.
+                    seg.done = false;
+                    seg.downloaded_bytes = 0;
+                    let _ = fs::remove_file(&part).await;
+                } else {
+                    seg.downloaded_bytes = on_disk;
+                }
             } else if !seg.done {
                 seg.downloaded_bytes = 0;
             }
@@ -382,34 +502,69 @@ impl DownloadEngine {
             }));
         }
 
-        // Background speed & progress reporter
+        // Background speed & progress reporter (smoothed moving average)
         let mut last_bytes = initial_total_downloaded;
         let mut last_tick = std::time::Instant::now();
         let mut ticker = tokio::time::interval(std::time::Duration::from_millis(250));
+        let mut speed_ema: Option<f64> = None;
         let mut all_done = false;
 
         while !all_done {
-            ticker.tick().await;
-            let cur = total_counter.load(Ordering::Relaxed);
-            let elapsed = last_tick.elapsed().as_secs_f64();
-            if elapsed >= 0.25 {
-                job.speed_bytes_per_second =
-                    ((cur.saturating_sub(last_bytes)) as f64 / elapsed) as u64;
-                last_bytes = cur;
-                last_tick = std::time::Instant::now();
-            }
-            job.downloaded_bytes = cur;
-            job.percentage = calc_percentage(cur, job.total_bytes);
-            job.eta_seconds = calc_eta(cur, job.total_bytes, job.speed_bytes_per_second);
-            emit_progress_opt(progress_tx, job);
+            tokio::select! {
+                _ = ticker.tick() => {
+                    let cur = total_counter.load(Ordering::Relaxed);
+                    let elapsed = last_tick.elapsed().as_secs_f64().max(0.001);
+                    let instant_bps = ((cur.saturating_sub(last_bytes)) as f64 / elapsed) as u64;
+                    last_bytes = cur;
+                    last_tick = std::time::Instant::now();
+                    // Exponential moving average (alpha = 0.3) for smoother speed reporting
+                    speed_ema = Some(match speed_ema {
+                        Some(prev) => 0.3 * instant_bps as f64 + 0.7 * prev,
+                        None => instant_bps as f64,
+                    });
+                    job.speed_bytes_per_second = speed_ema.unwrap_or(0.0) as u64;
+                    job.downloaded_bytes = cur;
+                    job.percentage = calc_percentage(cur, job.total_bytes);
+                    job.eta_seconds = calc_eta(cur, job.total_bytes, job.speed_bytes_per_second);
+                    emit_progress_opt(progress_tx, job);
 
-            if handles.iter().all(|h| h.is_finished()) {
-                all_done = true;
+                    if handles.iter().all(|h| h.is_finished()) {
+                        all_done = true;
+                    }
+                }
+                _ = ctrl_rx.changed() => {
+                    match *ctrl_rx.borrow() {
+                        ControlSignal::Pause | ControlSignal::Cancel => {
+                            all_done = true;
+                        }
+                        ControlSignal::Running => {}
+                    }
+                }
             }
         }
 
+        // Wait for all segments; on first error, cancel the rest.
+        let mut first_error: Option<DownloadError> = None;
         for h in handles {
-            h.await.map_err(|e| DownloadError::Other(e.to_string()))??;
+            match h.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    if first_error.is_none() {
+                        first_error = Some(e);
+                    }
+                    // Signal cancel to remaining workers
+                    let _ = ctrl_tx.send(ControlSignal::Cancel);
+                }
+                Err(e) => {
+                    if first_error.is_none() {
+                        first_error = Some(DownloadError::Other(e.to_string()));
+                    }
+                    let _ = ctrl_tx.send(ControlSignal::Cancel);
+                }
+            }
+        }
+        if let Some(e) = first_error {
+            return Err(e);
         }
 
         let signal = *ctrl_rx.borrow();
@@ -435,19 +590,21 @@ impl DownloadEngine {
             ControlSignal::Running => {}
         }
 
-        // Merge .part files into final destination
+        // Merge .part files into final destination, but verify integrity
+        // BEFORE deleting .part files so we can recover on mismatch.
         let latest_segs = self.storage.list_segments(&job.id).await?;
-        merge_part_files(&job.destination, &latest_segs).await?;
-
-        let meta = fs::metadata(&job.destination).await?;
-        let actual_len = meta.len();
+        let actual_len = merge_part_files(&job.destination, &latest_segs).await?;
         if let Some(expected) = job.total_bytes {
             if expected > 0 && actual_len != expected {
+                // Integrity failed: keep .part files for recovery, report error.
                 return Err(DownloadError::Other(format!(
                     "Integrity check failed: expected {expected} bytes, got {actual_len} bytes"
                 )));
             }
         }
+        // Integrity OK: now clean up .part files.
+        cleanup_part_files(&job.destination, &latest_segs).await;
+
         job.total_bytes = Some(actual_len);
         job.downloaded_bytes = actual_len;
         job.eta_seconds = Some(0);
@@ -502,7 +659,7 @@ async fn download_segment(
             Err(DownloadError::Network(network_engine::NetworkError::Http(_)))
                 if attempt < MAX_RETRIES =>
             {
-                tokio::time::sleep(backoff_duration(attempt)).await;
+                tokio::time::sleep(backoff_duration(attempt + 1)).await;
             }
             Err(e) => return Err(e),
         }
@@ -553,6 +710,27 @@ async fn download_segment_once(
         return Err(DownloadError::Other(
             "Server ignored Range header on multi-part segment".into(),
         ));
+    }
+
+    // Validate Content-Range start byte on 206 responses
+    if status == StatusCode::PARTIAL_CONTENT {
+        if let Some(cr) = resp.headers().get(reqwest::header::CONTENT_RANGE) {
+            if let Ok(cr_str) = cr.to_str() {
+                // Format: "bytes start-end/total" or "bytes start-*/total"
+                if let Some(rest) = cr_str.strip_prefix("bytes ") {
+                    if let Some(dash) = rest.find('-') {
+                        let start_str = &rest[..dash];
+                        if let Ok(cr_start) = start_str.trim().parse::<u64>() {
+                            if cr_start != range_start {
+                                return Err(DownloadError::Other(format!(
+                                    "Content-Range start mismatch: expected {range_start}, got {cr_start}"
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     let append = status == StatusCode::PARTIAL_CONTENT && seg.downloaded_bytes > 0;
@@ -608,7 +786,19 @@ async fn download_segment_once(
             chunk_opt = stream.next() => {
                 match chunk_opt {
                     Some(Ok(bytes)) => {
-                        speed_limiter.acquire(bytes.len()).await;
+                        // Make speed limiting responsive to pause/cancel
+                        tokio::select! {
+                            _ = speed_limiter.acquire(bytes.len()) => {}
+                            _ = ctrl_rx.changed() => {
+                                if *ctrl_rx.borrow() != ControlSignal::Running {
+                                    file.flush().await?;
+                                    storage
+                                        .update_segment_progress(download_id, seg.segment_index, seg.downloaded_bytes, false)
+                                        .await?;
+                                    return Ok(());
+                                }
+                            }
+                        }
                         file.write_all(&bytes).await?;
                         let len = bytes.len() as u64;
                         seg.downloaded_bytes += len;
@@ -636,6 +826,25 @@ async fn download_segment_once(
     }
 
     file.flush().await?;
+    // On premature EOF (stream ended before reaching end_byte), do NOT mark done:
+    // the segment is incomplete and must be re-downloaded on resume.
+    if let Some(end) = seg.end_byte {
+        let expected_end = end + 1;
+        let actual_end = seg.start_byte + seg.downloaded_bytes;
+        if actual_end < expected_end {
+            storage
+                .update_segment_progress(
+                    download_id,
+                    seg.segment_index,
+                    seg.downloaded_bytes,
+                    false,
+                )
+                .await?;
+            return Err(DownloadError::Other(format!(
+                "Premature EOF: expected {expected_end} bytes, got {actual_end} bytes"
+            )));
+        }
+    }
     storage
         .update_segment_progress(download_id, seg.segment_index, seg.downloaded_bytes, true)
         .await?;
@@ -646,13 +855,16 @@ fn part_path(dest: &str, segment_index: i64) -> PathBuf {
     PathBuf::from(format!("{dest}.part{segment_index}"))
 }
 
-async fn merge_part_files(dest: &str, segments: &[SegmentRecord]) -> Result<(), std::io::Error> {
+async fn merge_part_files(dest: &str, segments: &[SegmentRecord]) -> Result<u64, std::io::Error> {
     if segments.len() == 1 {
         let single = part_path(dest, segments[0].segment_index);
         if fs::try_exists(&single).await.unwrap_or(false) {
+            let meta = fs::metadata(&single).await?;
+            let len = meta.len();
             fs::rename(&single, dest).await?;
+            return Ok(len);
         }
-        return Ok(());
+        return Ok(0);
     }
 
     let raw_out = OpenOptions::new()
@@ -662,16 +874,17 @@ async fn merge_part_files(dest: &str, segments: &[SegmentRecord]) -> Result<(), 
         .open(dest)
         .await?;
     let mut out = BufWriter::with_capacity(2 * 1024 * 1024, raw_out);
+    let mut total_len: u64 = 0;
 
     for seg in segments {
         let p = part_path(dest, seg.segment_index);
         let mut inp = BufReader::with_capacity(2 * 1024 * 1024, fs::File::open(&p).await?);
-        tokio::io::copy(&mut inp, &mut out).await?;
+        let n = tokio::io::copy(&mut inp, &mut out).await?;
+        total_len += n;
     }
     out.flush().await?;
 
-    cleanup_part_files(dest, segments).await;
-    Ok(())
+    Ok(total_len)
 }
 
 async fn cleanup_part_files(dest: &str, segments: &[SegmentRecord]) {
@@ -718,6 +931,10 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    fn init_test_env() {
+        std::env::set_var("ADM_ALLOW_LOCALHOST", "1");
+    }
 
     async fn spawn_test_server(
         payload: Arc<Vec<u8>>,
@@ -807,6 +1024,7 @@ mod tests {
 
     #[tokio::test]
     async fn downloads_multipart_and_verifies_bytes() {
+        init_test_env();
         let tmp_dir = std::env::temp_dir().join(format!("adm-dl-{}", Uuid::new_v4()));
         fs::create_dir_all(&tmp_dir).await.unwrap();
         let db_path = tmp_dir.join("test.db");
@@ -848,6 +1066,7 @@ mod tests {
 
     #[tokio::test]
     async fn falls_back_to_single_connection_without_range() {
+        init_test_env();
         let tmp_dir = std::env::temp_dir().join(format!("adm-single-{}", Uuid::new_v4()));
         fs::create_dir_all(&tmp_dir).await.unwrap();
         let db_path = tmp_dir.join("test.db");
@@ -889,6 +1108,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_unsafe_resume_when_etag_changes() {
+        init_test_env();
         let tmp_dir = std::env::temp_dir().join(format!("adm-etag-{}", Uuid::new_v4()));
         fs::create_dir_all(&tmp_dir).await.unwrap();
         let db_path = tmp_dir.join("test.db");

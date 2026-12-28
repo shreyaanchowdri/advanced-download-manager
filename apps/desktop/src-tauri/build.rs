@@ -89,22 +89,23 @@ class DownloadForegroundService : Service() {
     override fun onCreate() {
         super.onCreate()
         createChannel()
+        handler.post(ticker)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val notif = buildNotification("ADM Background Engine", "Ready for downloads")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(notifId, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
             startForeground(notifId, notif)
         }
-        handler.post(ticker)
-    }
-
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         return START_STICKY
     }
 
     override fun onDestroy() {
         handler.removeCallbacks(ticker)
         releaseWakeLock()
+        stopForeground(true)
         super.onDestroy()
     }
 
@@ -197,6 +198,7 @@ class MainActivity : TauriActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
+    handleIntent(intent)
     if (Build.VERSION.SDK_INT >= 33) {
       if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
         requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 101)
@@ -207,6 +209,24 @@ class MainActivity : TauriActivity() {
       startForegroundService(svcIntent)
     } else {
       startService(svcIntent)
+    }
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    handleIntent(intent)
+  }
+
+  private fun handleIntent(intent: Intent?) {
+    val data = intent?.dataString
+    if (data != null && data.startsWith("magnet:")) {
+      val uri = android.net.Uri.parse(data)
+      val tauriIntent = Intent("android.intent.action.VIEW").apply {
+        setData(uri)
+        addCategory("android.intent.category.BROWSABLE")
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+      }
+      sendBroadcast(tauriIntent)
     }
   }
 }

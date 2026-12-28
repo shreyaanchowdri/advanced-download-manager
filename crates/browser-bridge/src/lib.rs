@@ -36,9 +36,17 @@ pub fn read_native_message<R: Read>(
     reader: &mut R,
 ) -> Result<Option<NativeMessageRequest>, BridgeError> {
     let mut len_buf = [0u8; 4];
-    match reader.read_exact(&mut len_buf) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+    match reader.read(&mut len_buf) {
+        Ok(0) => return Ok(None), // clean EOF
+        Ok(n) if n < 4 => {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("truncated length header: got {n} bytes, expected 4"),
+            )
+            .into())
+        }
+        Ok(4) => {}
+        Ok(_) => unreachable!("read exactly 4 bytes into 4-byte buffer"),
         Err(e) => return Err(e.into()),
     }
     let len = u32::from_le_bytes(len_buf);
@@ -57,6 +65,9 @@ pub fn write_native_message<W: Write>(
     resp: &NativeMessageResponse,
 ) -> Result<(), BridgeError> {
     let bytes = serde_json::to_vec(resp)?;
+    if bytes.len() > 1024 * 1024 {
+        return Err(BridgeError::MessageTooLarge(bytes.len() as u32));
+    }
     let len = (bytes.len() as u32).to_le_bytes();
     writer.write_all(&len)?;
     writer.write_all(&bytes)?;

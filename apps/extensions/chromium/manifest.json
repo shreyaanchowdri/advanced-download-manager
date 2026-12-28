@@ -5,10 +5,12 @@
   "description": "Capture downloads and media links and send them to Advanced Download Manager via Native Messaging.",
   "permissions": [
     "downloads",
+    "tabs",
+    "activeTab",
     "contextMenus",
     "nativeMessaging"
   ],
   "background": {
-    "service_worker": "../shared/background.js"
+    "service_worker": "background.js"
   }
 }

@@ -189,7 +189,7 @@ export default function App() {
 
   // Integrated Browser
   const [tabs, setTabs] = useState<BrowserTab[]>([
-    { id: 'tab-1', title: 'New Tab', url: 'https://example.com' },
+    { id: 'tab-1', title: 'New Tab', url: '' },
   ]);
   const [activeTabId, setActiveTabId] = useState('tab-1');
   const [browserUrl, setBrowserUrl] = useState('');
@@ -303,6 +303,11 @@ export default function App() {
       const url = event.payload;
       if (!url) return;
       setBrowserUrl(url);
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.id === activeTabId ? { ...t, url, title: url.slice(0, 24) || 'Browser' } : t
+        )
+      );
       if (!privateMode) {
         setHistory((prev) => [url, ...prev.filter((h) => h !== url)].slice(0, 20));
       }
@@ -310,7 +315,7 @@ export default function App() {
     return () => {
       unlistenNav.then((u) => u());
     };
-  }, [isTauri, privateMode]);
+  }, [isTauri, privateMode, activeTabId]);
 
   const unifiedTransfers = useMemo<UnifiedTransfer[]>(() => {
     const httpItems: UnifiedTransfer[] = downloads.map((d) => ({
@@ -428,9 +433,14 @@ export default function App() {
       priority: 'normal',
     };
     if (isTauri) {
-      const created = await invoke<DownloadProgress>('create_download', { request });
-      setDownloads((prev) => [created, ...prev.filter((d) => d.id !== created.id)]);
-      setSelectedKey(`http:${created.id}`);
+      setAddingTransfer(true);
+      try {
+        const created = await invoke<DownloadProgress>('create_download', { request });
+        setDownloads((prev) => [created, ...prev.filter((d) => d.id !== created.id)]);
+        setSelectedKey(`http:${created.id}`);
+      } finally {
+        setAddingTransfer(false);
+      }
     }
     setView('transfers');
   }
@@ -438,9 +448,10 @@ export default function App() {
   async function handleAddDownload(e: React.FormEvent) {
     e.preventDefault();
     if (!urlInput.trim() || addingTransfer) return;
+    const inputValue = urlInput;
     try {
-      await queueUrl(urlInput);
-      setUrlInput('');
+      await queueUrl(inputValue);
+      setUrlInput((prev) => (prev === inputValue ? '' : prev));
     } catch (err) {
       setErrorMsg(String(err));
     }
@@ -508,6 +519,17 @@ export default function App() {
         setMediaAnalysis(res);
         setSelectedQualityIdx(0);
         setSelectedAudioIdx(res.audioTracks.length > 0 ? 0 : -1);
+        // Suggest a filename based on the media type
+        const kind = res.kind;
+        if (kind === 'DirectAudio' || kind === 'audio') {
+          setMediaFilename('audio.mp4');
+        } else if (kind === 'Subtitle' || kind === 'subtitle') {
+          setMediaFilename('subtitle.vtt');
+        } else if (kind === 'DirectVideo' || kind === 'video') {
+          setMediaFilename('video.mp4');
+        } else {
+          setMediaFilename('video.mp4');
+        }
       }
     } catch (err) {
       setErrorMsg(String(err));
@@ -543,23 +565,38 @@ export default function App() {
   async function navigateBrowser(rawInput: string) {
     const query = rawInput.trim();
     if (!query) return;
+    const tabId = activeTabId; // capture before await to avoid stale closure
     setBrowserUrl(query);
     if (!isTauri) return;
     setScanning(true);
     setErrorMsg(null);
     try {
-      await invoke('open_live_browser', {
-        url: query,
-        shieldsEnabled,
-        privateMode,
-      });
-      setTabs((prev) =>
-        prev.map((t) =>
-          t.id === activeTabId ? { ...t, url: query, title: query.slice(0, 24) || 'Browser' } : t
-        )
-      );
+      if (/^https?:\/\//i.test(query)) {
+        await invoke('open_live_browser', {
+          url: query,
+          shieldsEnabled,
+          privateMode,
+        });
+        setTabs((prev) =>
+          prev.map((t) =>
+            t.id === tabId ? { ...t, url: query, title: query.slice(0, 24) || 'Browser' } : t
+          )
+        );
+      } else {
+        const result = await invoke<BrowsePageResult>('search_or_browse', { input: query });
+        setBrowseResult(result);
+        setTabs((prev) =>
+          prev.map((t) =>
+            t.id === tabId ? { ...t, url: query, title: query.slice(0, 24) || 'Browser' } : t
+          )
+        );
+      }
+      setScannedLinks([]);
       if (!privateMode) {
         setHistory((prev) => [query, ...prev.filter((h) => h !== query)].slice(0, 20));
+        if (isTauri) {
+          invoke('add_history', { url: query }).catch(() => {});
+        }
       }
     } catch (err) {
       setErrorMsg(String(err));
@@ -865,13 +902,13 @@ export default function App() {
                         </div>
 
                         <div
-                          className="mt-2.5 flex justify-end gap-2"
+                          className="mt-2.5 flex flex-wrap justify-end gap-2"
                           onClick={(e) => e.stopPropagation()}
                         >
                           {norm === 'downloading' && (
                             <button
                               onClick={() => handlePauseTransfer(item)}
-                              className="rounded border border-neutral-700 px-2.5 py-1 text-[11px] text-neutral-200"
+                              className="shrink-0 rounded border border-neutral-700 px-2.5 py-1 text-[11px] text-neutral-200"
                             >
                               Pause
                             </button>
@@ -879,14 +916,14 @@ export default function App() {
                           {(norm === 'paused' || norm === 'failed') && (
                             <button
                               onClick={() => handleResumeTransfer(item)}
-                              className="rounded bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white"
+                              className="shrink-0 rounded bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white"
                             >
                               Resume
                             </button>
                           )}
                           <button
                             onClick={() => handleRemoveTransfer(item)}
-                            className="rounded border border-neutral-700 px-2.5 py-1 text-[11px] text-rose-400"
+                            className="shrink-0 rounded border border-neutral-700 px-2.5 py-1 text-[11px] text-rose-400"
                           >
                             Remove
                           </button>
@@ -987,7 +1024,7 @@ export default function App() {
                               {norm === 'downloading' && (
                                 <button
                                   onClick={() => handlePauseTransfer(item)}
-                                  className="rounded border border-neutral-700 px-1.5 py-0.5 text-[11px] hover:bg-neutral-800"
+                                  className="shrink-0 rounded border border-neutral-700 px-1.5 py-0.5 text-[11px] hover:bg-neutral-800"
                                 >
                                   Pause
                                 </button>
@@ -995,14 +1032,14 @@ export default function App() {
                               {(norm === 'paused' || norm === 'failed') && (
                                 <button
                                   onClick={() => handleResumeTransfer(item)}
-                                  className="rounded bg-emerald-600 px-1.5 py-0.5 text-[11px] text-white hover:bg-emerald-500"
+                                  className="shrink-0 rounded bg-emerald-600 px-1.5 py-0.5 text-[11px] text-white hover:bg-emerald-500"
                                 >
                                   Resume
                                 </button>
                               )}
                               <button
                                 onClick={() => handleRemoveTransfer(item)}
-                                className="rounded border border-neutral-700 px-1.5 py-0.5 text-[11px] text-rose-400 hover:bg-neutral-800"
+                                className="shrink-0 rounded border border-neutral-700 px-1.5 py-0.5 text-[11px] text-rose-400 hover:bg-neutral-800"
                               >
                                 Del
                               </button>
@@ -1051,9 +1088,11 @@ export default function App() {
 
               {inspectorOpen && (
                 <div className="h-44 overflow-y-auto p-3">
-                  {inspectorTab === 'speed' && (
-                    <SpeedGraph currentSpeedBps={totalSpeed} formatBytes={formatBytes} />
-                  )}
+                  <SpeedGraph
+                    currentSpeedBps={totalSpeed}
+                    formatBytes={formatBytes}
+                    className={inspectorTab !== 'speed' ? 'hidden' : ''}
+                  />
 
                   {inspectorTab === 'general' && (
                     selectedTransfer ? (
@@ -1299,6 +1338,57 @@ export default function App() {
                 </button>
               </form>
 
+              {/* Tab Switcher */}
+              <div className="flex min-w-0 overflow-x-auto space-x-1 pb-1">
+                {tabs.map((t) => (
+                  <button
+                    key={t.id}
+                    onClick={() => {
+                      setActiveTabId(t.id);
+                      setBrowserUrl(t.url);
+                      setScannedLinks([]);
+                      setBrowseResult(null);
+                      if (!privateMode && t.url) {
+                        invoke('add_history', { url: t.url }).catch(() => {});
+                      }
+                    }}
+                    className={`shrink-0 rounded-lg px-3 py-1.5 text-xs font-medium border transition-colors ${
+                      activeTabId === t.id
+                        ? 'border-emerald-500 bg-emerald-600/20 text-emerald-300'
+                        : 'border-neutral-700 bg-neutral-950/50 text-neutral-400 hover:text-neutral-200'
+                    }`}
+                    title={t.url}
+                  >
+                    <span className="mr-1 truncate">{t.title || 'Tab'}</span>
+                    {tabs.length > 1 && (
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setTabs((prev) => prev.filter((tb) => tb.id !== t.id));
+                          if (activeTabId === t.id) {
+                            const remaining = tabs.filter((tb) => tb.id !== t.id);
+                            if (remaining.length > 0) {
+                              const fallback = remaining[0];
+                              setActiveTabId(fallback.id);
+                              setBrowserUrl(fallback.url);
+                              if (!privateMode && fallback.url) {
+                                invoke('add_history', { url: fallback.url }).catch(() => {});
+                              }
+                            } else {
+                              setActiveTabId('tab-1');
+                              setBrowserUrl('');
+                            }
+                          }
+                        }}
+                        className="ml-1 shrink-0 rounded-md p-1 text-[10px] text-neutral-500 hover:bg-neutral-800 hover:text-neutral-200"
+                      >
+                        ×
+                      </button>
+                    )}
+                  </button>
+                ))}
+              </div>
+
               {/* Browser Options Menu (⋮) */}
               {showBrowserMenu && (
                 <div className="flex flex-wrap items-center gap-2 rounded-xl border border-neutral-800 bg-neutral-900 p-2.5 text-xs">
@@ -1326,12 +1416,13 @@ export default function App() {
                   </button>
                   <button
                     type="button"
-                    onClick={() =>
-                      browserUrl &&
+                    onClick={() => {
+                      const trimmed = browserUrl.trim();
+                      if (!trimmed || !/^https?:\/\//i.test(trimmed)) return;
                       setBookmarks((prev) =>
-                        prev.includes(browserUrl) ? prev : [...prev, browserUrl]
-                      )
-                    }
+                        prev.includes(trimmed) ? prev : [...prev, trimmed]
+                      );
+                    }}
                     className="rounded-lg border border-neutral-700 bg-neutral-950 px-2.5 py-1 text-neutral-300 hover:bg-neutral-800"
                   >
                     ★ Bookmark
@@ -1388,7 +1479,7 @@ export default function App() {
                             <span className="mr-2 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300 uppercase">
                               {l.kind}
                             </span>
-                            <span className="truncate text-neutral-300">{l.url}</span>
+                            <span className="block truncate text-neutral-300">{l.url}</span>
                           </div>
                           <button
                             onClick={() => {
@@ -1412,7 +1503,7 @@ export default function App() {
 
               {/* Main Browser Content: Start Page (2nd Search Bar) OR Live Results/Page */}
               {!browseResult ? (
-                <div className="flex flex-1 flex-col items-center justify-center rounded-xl border border-neutral-800 bg-neutral-900/50 px-4 py-10">
+                <div className="flex flex-1 flex-col items-start justify-start rounded-xl border border-neutral-800 bg-neutral-900/50 px-4 py-10">
                   <div className="mb-5 text-3xl font-bold tracking-tight text-neutral-100">
                     Search &amp; Grab
                   </div>

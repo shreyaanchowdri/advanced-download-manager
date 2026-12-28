@@ -962,6 +962,7 @@ name = "desktop-app"
 version = "0.1.0"
 dependencies = [
  "download-engine",
+ "futures-util",
  "media-engine",
  "security",
  "serde",

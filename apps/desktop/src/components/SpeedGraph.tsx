@@ -3,6 +3,7 @@ import { memo, useEffect, useRef, useState } from 'react';
 interface SpeedGraphProps {
   currentSpeedBps: number;
   formatBytes: (bytes?: number) => string;
+  className?: string;
 }
 
 const MAX_SAMPLES = 60;
@@ -10,14 +11,21 @@ const MAX_SAMPLES = 60;
 export const SpeedGraph = memo(function SpeedGraph({
   currentSpeedBps,
   formatBytes,
+  className,
 }: SpeedGraphProps) {
   const [samples, setSamples] = useState<number[]>(() => Array(MAX_SAMPLES).fill(0));
   const latestSpeedRef = useRef(currentSpeedBps);
   latestSpeedRef.current = currentSpeedBps;
+  const samplesRef = useRef(samples);
 
   useEffect(() => {
+    // Keep samplesRef in sync so the interval always uses the latest array
+    samplesRef.current = samples;
     const id = setInterval(() => {
-      setSamples((prev) => [...prev.slice(1), latestSpeedRef.current]);
+      const prev = samplesRef.current;
+      const next = [...prev.slice(1), latestSpeedRef.current];
+      samplesRef.current = next;
+      setSamples(next);
     }, 1000);
     return () => clearInterval(id);
   }, []);
@@ -40,7 +48,7 @@ export const SpeedGraph = memo(function SpeedGraph({
   const areaPoints = `0,${height} ${linePoints} ${width},${height}`;
 
   return (
-    <div className="flex h-full flex-col gap-2">
+    <div className={`flex h-full flex-col gap-2 ${className || ''}`}>
       <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-neutral-400">
         <div className="flex items-center gap-4">
           <span className="flex items-center gap-1.5 font-medium text-emerald-400">
