@@ -349,6 +349,15 @@ async fn search_or_browse(
     state: State<'_, AppState>,
     input: String,
 ) -> Result<BrowsePageResult, String> {
+    // Magnet URLs are not searchable - return empty result
+    if input.trim().to_lowercase().starts_with("magnet:?") {
+        return Ok(BrowsePageResult {
+            final_url: input.clone(),
+            title: "Magnet Link".to_string(),
+            links: vec![],
+            captured: vec![],
+        });
+    }
     let target = resolve_search_or_url(&input, "https://html.duckduckgo.com/html/?q=");
     validate_download_url(&target).map_err(|e| e.to_string())?;
     let client = state.engine.network_client().await;
@@ -821,6 +830,7 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
   const ENDPOINT = "http://127.0.0.1:{port}/capture?token={token}&url=";
   const LIST_ENDPOINT = "http://127.0.0.1:{port}/list?token={token}";
   const DL_ENDPOINT = "http://127.0.0.1:{port}/capture?token={token}&dl=1&url=";
+  const CLEAR_ENDPOINT = "http://127.0.0.1:{port}/clear?token={token}";
   const SHIELD_PING = "http://127.0.0.1:{port}/capture?token={token}&blocked=1";
   const SHIELDS = {shields};
   const HOME_URL = {home_json};
@@ -841,12 +851,12 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
   const seen = new Set();
   const seenFrames = new Set();
   const captured = [];
-  const MEDIA_RE = /\.(m3u8|mpd|mp4|webm|mkv|mov|avi|m4v|mp3|m4a|aac|flac|wav|ogg|opus|vtt|srt|ass|ssa|sub|pdf|doc|docx|ppt|pptx|xls|xlsx|epub|zip|rar|7z|tar\.gz|iso|exe|msi|apk)(\?|$)/i;
+  const MEDIA_RE = /\.(m3u8|mpd|mp4|webm|mkv|mov|avi|m4v|mp3|m4a|aac|flac|wav|ogg|opus|vtt|srt|ass|ssa|sub|pdf|doc|docx|ppt|pptx|xls|xlsx|epub|zip|rar|7z|tar\.gz|iso|exe|msi|apk|ts|m4s|fmp4|dat|bin|blob|stream|segment|m4b|m4r|spx|amr|wma|ra|3gp|3g2|ogv|ogx|drc|mng|fli|flv|vob|ogm|rm|rmvb|asf|divx|xvid|m2ts|m2t|mts|wtv|dvr-ms|nsv|f4v|f4p|f4a|f4b|mod|tod|webp|avif|heic|heif|jpg|jpeg|png|gif|bmp|svg|ico|tif|tiff)(\?|$)/i;
   function isMediaUrl(abs) {{
     if (abs.toLowerCase().startsWith('magnet:?')) return true;
     if (MEDIA_RE.test(abs)) return true;
     const low = abs.toLowerCase();
-    return low.includes('/videoplayback') || low.includes('/api/timedtext') || low.includes('mime=video') || low.includes('mime%3dvideo') || low.includes('mime=audio') || low.includes('mime%3daudio') || low.includes('.m3u8') || low.includes('.mpd');
+    return low.includes('/videoplayback') || low.includes('/api/timedtext') || low.includes('mime=video') || low.includes('mime%3dvideo') || low.includes('mime=audio') || low.includes('mime%3daudio') || low.includes('.m3u8') || low.includes('.mpd') || low.includes('/manifest') || low.includes('/playback') || low.includes('/stream') || low.includes('/media/') || low.includes('/download') || low.includes('/get?') || low.includes('/file?');
   }}
   function normalizeAndDescribe(abs) {{
     try {{
@@ -887,9 +897,16 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
   function addCapturedItem(abs) {{
     if (!isMediaUrl(abs)) return;
     const info = normalizeAndDescribe(abs);
-    if (seen.has(info.key)) return;
-    seen.add(info.key);
+    // Dedup by URL only (not key) so different quality variants of same video are captured
+    if (seen.has(info.url)) return;
+    seen.add(info.url);
     captured.unshift(info);
+    // Auto-show the pill notification
+    const m = document.getElementById('m');
+    if (m) {{
+      m.textContent = '⬇ ' + captured.length;
+      m.classList.add('has');
+    }}
     return info;
   }}
   function report(u) {{
@@ -903,6 +920,39 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
       }}
     }} catch (_) {{}}
   }}
+  // Hook SPA navigation to capture new page URLs and clear old captures
+  const origPushState = history.pushState;
+  const origReplaceState = history.replaceState;
+  history.pushState = function(...args) {{
+    origPushState.apply(this, arguments);
+    setTimeout(() => {{
+      // Clear old captures on navigation
+      captured.length = 0;
+      seen.clear();
+      fetch(LIST_ENDPOINT).then(() => {{}}).catch(() => {{}});
+      // Report the new URL
+      report(location.href);
+    }}, 100);
+    return origPushState.result;
+  }};
+  history.replaceState = function(...args) {{
+    origReplaceState.apply(this, arguments);
+    report(location.href);
+  }};
+  window.addEventListener('popstate', () => {{
+    captured.length = 0;
+    seen.clear();
+    report(location.href);
+  }});
+  // Hook media element play events to capture when user plays video/audio
+  const origPlay = HTMLMediaElement.prototype.play;
+  HTMLMediaElement.prototype.play = function() {{
+    const p = origPlay.apply(this, arguments);
+    if (this.currentSrc || this.src) {{
+      report(this.currentSrc || this.src);
+    }}
+    return p;
+  }};
   if (!IS_CHALLENGE_PAGE) {{
     const origFetch = window.fetch;
     window.fetch = function(input, init) {{
@@ -997,9 +1047,10 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
   }}
   function scanDom(includeLinks) {{
     if (IS_CHALLENGE_PAGE) return;
-    const sel = includeLinks ? 'video, audio, source, track, a' : 'video, audio, source, track';
+    const sel = includeLinks ? 'video, audio, source, track, a, iframe, embed, object, link[rel="preload"], link[rel="stylesheet"], link[rel="manifest"]' : 'video, audio, source, track, iframe, embed, object, link[rel="preload"]';
     document.querySelectorAll(sel).forEach((el) => {{
-      report(el.currentSrc || el.src || el.href);
+      const src = el.currentSrc || el.src || el.href;
+      if (src) report(src);
     }});
     document.querySelectorAll('iframe[src]').forEach((fr) => {{
       try {{

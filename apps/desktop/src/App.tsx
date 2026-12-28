@@ -255,6 +255,8 @@ export default function App() {
       setScannedLinks((prev) =>
         prev.some((x) => x.url === captured.url) ? prev : [captured, ...prev]
       );
+      // Auto-show captured drawer when new media is captured
+      setShowCapturedDrawer(true);
     });
 
     const unlistenBrowserDl = listen<ScannedLink>('browser-download-requested', (event) => {
@@ -582,6 +584,15 @@ export default function App() {
             t.id === tabId ? { ...t, url: query, title: query.slice(0, 24) || 'Browser' } : t
           )
         );
+      } else if (query.toLowerCase().startsWith('magnet:?')) {
+        // Handle magnet links as torrents
+        await invoke('add_torrent', {
+          source: query,
+          destination: null,
+        });
+        setView('transfers');
+        setEngineFilter('torrent');
+        await refreshTorrents();
       } else {
         const result = await invoke<BrowsePageResult>('search_or_browse', { input: query });
         setBrowseResult(result);
