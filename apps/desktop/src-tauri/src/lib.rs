@@ -201,8 +201,6 @@ async fn download_media(
     let engine = state.engine.clone();
     let job_for_spawn = job.clone();
     let video_url_spawn = video_url.clone();
-    let audio_url_spawn = audio_url.clone();
-    let protection_status_spawn = protection_status;
     let dest_spawn = dest.clone();
     tauri::async_runtime::spawn(async move {
         #[cfg(target_os = "android")]
@@ -288,6 +286,8 @@ async fn download_media(
 
         #[cfg(not(target_os = "android"))]
         {
+            let audio_url_spawn = audio_url.clone();
+            let protection_status_spawn = protection_status;
             match download_and_mux_with_ffmpeg(
                 &video_url_spawn,
                 audio_url_spawn.as_deref(),
