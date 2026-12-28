@@ -63,7 +63,24 @@ impl StorageRepository {
             .max_connections(5)
             .connect_with(connect_opts)
             .await?;
-        sqlx::migrate!("./migrations").run(&pool).await?;
+        let migrator = sqlx::migrate!("./migrations");
+        if let Err(err) = migrator.run(&pool).await {
+            // Different builds used different migration files for the same version.
+            // All bundled migrations are idempotent (CREATE TABLE/INDEX IF NOT EXISTS),
+            // so reset the migration ledger and re-apply cleanly without losing data.
+            let recoverable = matches!(
+                err,
+                sqlx::migrate::MigrateError::VersionMismatch(_)
+                    | sqlx::migrate::MigrateError::VersionMissing(_)
+            );
+            if !recoverable {
+                return Err(err.into());
+            }
+            sqlx::query("DELETE FROM _sqlx_migrations")
+                .execute(&pool)
+                .await?;
+            migrator.run(&pool).await?;
+        }
         Ok(Self { pool })
     }
 

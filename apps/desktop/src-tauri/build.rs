@@ -279,18 +279,40 @@ import androidx.activity.enableEdgeToEdge
 
 class MainActivity : TauriActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
-    enableEdgeToEdge()
     super.onCreate(savedInstanceState)
+    enableEdgeToEdge()
     if (Build.VERSION.SDK_INT >= 33) {
       if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
         requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 101)
       }
     }
     val svcIntent = Intent(this, DownloadForegroundService::class.java)
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-      startForegroundService(svcIntent)
-    } else {
-      startService(svcIntent)
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        startForegroundService(svcIntent)
+      } else {
+        startService(svcIntent)
+      }
+    } catch (_: Exception) {
+      // Ignore: the download engine can still be started later.
+    }
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    handleIntent(intent)
+  }
+
+  private fun handleIntent(intent: Intent?) {
+    val data = intent?.dataString
+    if (data != null && data.startsWith("magnet:")) {
+      val uri = android.net.Uri.parse(data)
+      val tauriIntent = Intent("android.intent.action.VIEW").apply {
+        setData(uri)
+        addCategory("android.intent.category.BROWSABLE")
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+      }
+      sendBroadcast(tauriIntent)
     }
   }
 }
