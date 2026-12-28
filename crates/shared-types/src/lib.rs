@@ -116,9 +116,22 @@ pub struct TorrentProgress {
     pub downloaded_bytes: u64,
     pub total_bytes: u64,
     pub speed_bytes_per_second: u64,
+    #[serde(default)]
+    pub upload_speed_bytes_per_second: u64,
+    #[serde(default)]
+    pub peers_connected: usize,
     pub percentage: f64,
     pub status: String,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TorrentFileInfo {
+    pub index: usize,
+    pub name: String,
+    pub length: u64,
+    pub included: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

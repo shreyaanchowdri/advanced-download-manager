@@ -7,6 +7,7 @@ import type {
   DownloadCategory,
   DownloadProgress,
   DownloadRequest,
+  TorrentFileInfo,
   TorrentProgress,
 } from '../../../packages/shared-types';
 
@@ -155,6 +156,11 @@ export default function App() {
   const [downloads, setDownloads] = useState<DownloadProgress[]>([]);
   const [torrents, setTorrents] = useState<TorrentProgress[]>([]);
   const [pendingTorrents, setPendingTorrents] = useState<TorrentProgress[]>([]);
+  const [torrentFilesModal, setTorrentFilesModal] = useState<{
+    id: number;
+    name: string;
+    files: TorrentFileInfo[];
+  } | null>(null);
 
   // qBittorrent-style filters & selection
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
@@ -189,7 +195,7 @@ export default function App() {
 
   // Integrated Browser
   const [tabs, setTabs] = useState<BrowserTab[]>([
-    { id: 'tab-1', title: 'New Tab', url: '' },
+    { id: 'tab-1', title: 'New Tab', url: 'https://example.com' },
   ]);
   const [activeTabId, setActiveTabId] = useState('tab-1');
   const [browserUrl, setBrowserUrl] = useState('');
@@ -218,16 +224,21 @@ export default function App() {
     if (!isTauri) return;
     const list = await invoke<TorrentProgress[]>('list_torrents');
     const sig = list
-      .map((t) => `${t.id}:${t.status}:${t.downloadedBytes}:${t.totalBytes}:${t.speedBytesPerSecond}:${t.name}`)
+      .map(
+        (t) =>
+          `${t.id}:${t.status}:${t.downloadedBytes}:${t.totalBytes}:${t.speedBytesPerSecond}:${t.uploadSpeedBytesPerSecond ?? 0}:${t.peersConnected ?? 0}:${t.name}`
+      )
       .join('|');
     if (sig !== lastTorrentSigRef.current) {
       lastTorrentSigRef.current = sig;
       setTorrents(list);
-      if (list.length > 0) {
-        setPendingTorrents([]);
+      if (list.some((t) => t.id > 0)) {
+        setPendingTorrents((prev) => (prev.length > 0 && list.every((t) => t.id > 0) ? [] : prev));
       }
     }
   }, [isTauri]);
+
+  const queueUrlRef = useRef<(rawUrl: string) => Promise<void>>(async () => {});
 
   useEffect(() => {
     if (!isTauri) return;
@@ -236,6 +247,16 @@ export default function App() {
     invoke<AppSettings>('get_settings')
       .then(setSettings)
       .catch((e) => setErrorMsg(String(e)));
+    invoke<[string, string][]>('list_bookmarks')
+      .then((rows) => {
+        if (rows.length > 0) setBookmarks(rows.map(([u]) => u));
+      })
+      .catch(() => {});
+    invoke<[string, string][]>('list_history')
+      .then((rows) => {
+        if (rows.length > 0) setHistory(rows.map(([u]) => u));
+      })
+      .catch(() => {});
 
     const unlistenProgress = listen<DownloadProgress>('download-progress', (event) => {
       const updated = event.payload;
@@ -255,7 +276,6 @@ export default function App() {
       setScannedLinks((prev) =>
         prev.some((x) => x.url === captured.url) ? prev : [captured, ...prev]
       );
-      // Auto-show captured drawer when new media is captured
       setShowCapturedDrawer(true);
     });
 
@@ -265,7 +285,7 @@ export default function App() {
         setMediaUrl(item.url);
         setView('media');
       } else {
-        queueUrl(item.url).catch((err) => setErrorMsg(String(err)));
+        queueUrlRef.current(item.url).catch((err) => setErrorMsg(String(err)));
       }
     });
 
@@ -305,19 +325,16 @@ export default function App() {
       const url = event.payload;
       if (!url) return;
       setBrowserUrl(url);
-      setTabs((prev) =>
-        prev.map((t) =>
-          t.id === activeTabId ? { ...t, url, title: url.slice(0, 24) || 'Browser' } : t
-        )
-      );
+      setScannedLinks([]);
       if (!privateMode) {
-        setHistory((prev) => [url, ...prev.filter((h) => h !== url)].slice(0, 20));
+        setHistory((prev) => [url, ...prev.filter((h) => h !== url)].slice(0, 30));
+        invoke('add_history', { url, title: url }).catch(() => {});
       }
     });
     return () => {
       unlistenNav.then((u) => u());
     };
-  }, [isTauri, privateMode, activeTabId]);
+  }, [isTauri, privateMode]);
 
   const unifiedTransfers = useMemo<UnifiedTransfer[]>(() => {
     const httpItems: UnifiedTransfer[] = downloads.map((d) => ({
@@ -354,7 +371,10 @@ export default function App() {
         percentage: t.percentage ?? 0,
         etaSeconds: eta,
         category: 'other',
-        meta: 'BitTorrent',
+        meta:
+          (t.peersConnected ?? 0) > 0 || (t.uploadSpeedBytesPerSecond ?? 0) > 0
+            ? `${t.peersConnected ?? 0} peers • ↑ ${formatBytes(t.uploadSpeedBytesPerSecond ?? 0)}/s`
+            : 'BitTorrent',
         error: t.error,
         raw: t,
       };
@@ -413,12 +433,10 @@ export default function App() {
       setAddingTransfer(true);
       try {
         if (isTauri) {
-          const added = await invoke<TorrentProgress>('add_torrent', {
+          await invoke<TorrentProgress>('add_torrent', {
             source: unquoted,
             destination: dest ?? null,
           });
-          setPendingTorrents((prev) => [added, ...prev]);
-          setSelectedKey(`torrent-pending:0`);
           await refreshTorrents();
         }
         setView('transfers');
@@ -435,14 +453,9 @@ export default function App() {
       priority: 'normal',
     };
     if (isTauri) {
-      setAddingTransfer(true);
-      try {
-        const created = await invoke<DownloadProgress>('create_download', { request });
-        setDownloads((prev) => [created, ...prev.filter((d) => d.id !== created.id)]);
-        setSelectedKey(`http:${created.id}`);
-      } finally {
-        setAddingTransfer(false);
-      }
+      const created = await invoke<DownloadProgress>('create_download', { request });
+      setDownloads((prev) => [created, ...prev.filter((d) => d.id !== created.id)]);
+      setSelectedKey(`http:${created.id}`);
     }
     setView('transfers');
   }
@@ -450,57 +463,114 @@ export default function App() {
   async function handleAddDownload(e: React.FormEvent) {
     e.preventDefault();
     if (!urlInput.trim() || addingTransfer) return;
-    const inputValue = urlInput;
     try {
-      await queueUrl(inputValue);
-      setUrlInput((prev) => (prev === inputValue ? '' : prev));
+      await queueUrl(urlInput);
+      setUrlInput('');
     } catch (err) {
       setErrorMsg(String(err));
     }
   }
 
+  queueUrlRef.current = queueUrl;
+
   async function handlePauseTransfer(item: UnifiedTransfer) {
     if (!isTauri) return;
-    if (item.kind === 'http') {
-      await invoke('pause_download', { id: item.raw.id });
-    } else {
-      await invoke('pause_torrent', { id: item.raw.id });
-      await refreshTorrents();
+    try {
+      if (item.kind === 'http') {
+        await invoke('pause_download', { id: item.raw.id });
+      } else {
+        await invoke('pause_torrent', { id: item.raw.id });
+        await refreshTorrents();
+      }
+    } catch (err) {
+      setErrorMsg(String(err));
     }
   }
 
   async function handleResumeTransfer(item: UnifiedTransfer) {
     if (!isTauri) return;
-    if (item.kind === 'http') {
-      await invoke('resume_download', { id: item.raw.id });
-    } else {
-      await invoke('resume_torrent', { id: item.raw.id });
-      await refreshTorrents();
+    try {
+      if (item.kind === 'http') {
+        await invoke('resume_download', { id: item.raw.id });
+      } else {
+        await invoke('resume_torrent', { id: item.raw.id });
+        await refreshTorrents();
+      }
+    } catch (err) {
+      setErrorMsg(String(err));
     }
   }
 
-  async function handleRemoveTransfer(item: UnifiedTransfer) {
+  async function handleRemoveTransfer(item: UnifiedTransfer, deleteFiles = false) {
     if (!isTauri) return;
-    if (item.kind === 'http') {
-      const norm = normalizeStatus(item.status);
-      if (norm === 'downloading' || norm === 'queued') {
-        await invoke('cancel_download', { id: item.raw.id });
+    try {
+      if (item.kind === 'http') {
+        const norm = normalizeStatus(item.status);
+        if (norm === 'downloading' || norm === 'queued') {
+          await invoke('cancel_download', { id: item.raw.id });
+        } else {
+          await invoke('delete_download', { id: item.raw.id });
+        }
+        await refreshDownloads();
       } else {
-        await invoke('delete_download', { id: item.raw.id });
+        await invoke('delete_torrent', { id: item.raw.id, deleteFiles });
+        await refreshTorrents();
       }
-      await refreshDownloads();
-    } else {
-      await invoke('delete_torrent', { id: item.raw.id, deleteFiles: false });
-      await refreshTorrents();
+      if (selectedKey === item.key) setSelectedKey(null);
+    } catch (err) {
+      setErrorMsg(String(err));
     }
-    if (selectedKey === item.key) setSelectedKey(null);
+  }
+
+  async function handlePauseAll() {
+    if (!isTauri) return;
+    try {
+      await invoke('pause_all_transfers');
+      await refreshDownloads();
+      await refreshTorrents();
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  }
+
+  async function handleResumeAll() {
+    if (!isTauri) return;
+    try {
+      await invoke('resume_all_transfers');
+      await refreshDownloads();
+      await refreshTorrents();
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  }
+
+  async function handleClearCompleted() {
+    if (!isTauri) return;
+    try {
+      await invoke('clear_completed_downloads');
+      await refreshDownloads();
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
   }
 
   async function handleSaveSettings() {
     setErrorMsg(null);
+    const cleaned: AppSettings = {
+      ...settings,
+      maxConcurrentDownloads: Math.max(1, Math.min(10, Number(settings.maxConcurrentDownloads) || 3)),
+      defaultConnections: Math.max(1, Math.min(32, Number(settings.defaultConnections) || 16)),
+      globalSpeedLimitBps: Math.max(0, Number(settings.globalSpeedLimitBps) || 0),
+      proxyUrl: settings.proxyUrl?.trim() ? settings.proxyUrl.trim() : undefined,
+    };
+    if (cleaned.proxyUrl && !/^(https?|socks5h?):\/\//i.test(cleaned.proxyUrl)) {
+      setErrorMsg('Proxy URL must start with http://, https://, socks5://, or socks5h://');
+      return;
+    }
+    setSettings(cleaned);
     try {
       if (isTauri) {
-        await invoke('save_settings', { settings });
+        await invoke('save_settings', { settings: cleaned });
       }
       setSavedNotice(true);
       setTimeout(() => setSavedNotice(false), 2000);
@@ -521,17 +591,6 @@ export default function App() {
         setMediaAnalysis(res);
         setSelectedQualityIdx(0);
         setSelectedAudioIdx(res.audioTracks.length > 0 ? 0 : -1);
-        // Suggest a filename based on the media type
-        const kind = res.kind;
-        if (kind === 'DirectAudio' || kind === 'audio') {
-          setMediaFilename('audio.mp4');
-        } else if (kind === 'Subtitle' || kind === 'subtitle') {
-          setMediaFilename('subtitle.vtt');
-        } else if (kind === 'DirectVideo' || kind === 'video') {
-          setMediaFilename('video.mp4');
-        } else {
-          setMediaFilename('video.mp4');
-        }
       }
     } catch (err) {
       setErrorMsg(String(err));
@@ -542,11 +601,15 @@ export default function App() {
 
   async function handleDownloadMedia() {
     if (!mediaAnalysis || !isTauri) return;
+    const q = mediaAnalysis.qualities[selectedQualityIdx] || mediaAnalysis.qualities[0];
+    if (!q?.url) {
+      setErrorMsg('No downloadable stream quality found.');
+      return;
+    }
     setErrorMsg(null);
     setMediaBusy(true);
-    setMediaStatusMsg('Queued in Transfers (FFmpeg muxing in background)...');
+    setMediaStatusMsg('Queued in Transfers...');
     try {
-      const q = mediaAnalysis.qualities[selectedQualityIdx] || mediaAnalysis.qualities[0];
       const aud = selectedAudioIdx >= 0 ? mediaAnalysis.audioTracks[selectedAudioIdx] : undefined;
       const savedPath = await invoke<string>('download_media', {
         videoUrl: q.url,
@@ -554,7 +617,7 @@ export default function App() {
         filename: mediaFilename.trim() || 'video.mp4',
         protectionStatus: mediaAnalysis.protection.status,
       });
-      setMediaStatusMsg(`Muxing to ${savedPath}`);
+      setMediaStatusMsg(`Saved to ${savedPath}`);
       setView('transfers');
     } catch (err) {
       setErrorMsg(String(err));
@@ -567,47 +630,34 @@ export default function App() {
   async function navigateBrowser(rawInput: string) {
     const query = rawInput.trim();
     if (!query) return;
-    const tabId = activeTabId; // capture before await to avoid stale closure
     setBrowserUrl(query);
     if (!isTauri) return;
     setScanning(true);
     setErrorMsg(null);
     try {
-      if (/^https?:\/\//i.test(query)) {
-        await invoke('open_live_browser', {
-          url: query,
-          shieldsEnabled,
-          privateMode,
-        });
-        setTabs((prev) =>
-          prev.map((t) =>
-            t.id === tabId ? { ...t, url: query, title: query.slice(0, 24) || 'Browser' } : t
-          )
-        );
-      } else if (query.toLowerCase().startsWith('magnet:?')) {
-        // Handle magnet links as torrents
-        await invoke('add_torrent', {
+      // Magnet links are torrents, not web pages: send directly to the torrent engine
+      if (query.toLowerCase().startsWith('magnet:?')) {
+        await invoke<TorrentProgress>('add_torrent', {
           source: query,
-          destination: null,
+          destination: customDest.trim() || null,
         });
         setView('transfers');
         setEngineFilter('torrent');
         await refreshTorrents();
-      } else {
-        const result = await invoke<BrowsePageResult>('search_or_browse', { input: query });
-        setBrowseResult(result);
-        setTabs((prev) =>
-          prev.map((t) =>
-            t.id === tabId ? { ...t, url: query, title: query.slice(0, 24) || 'Browser' } : t
-          )
-        );
+        return;
       }
-      setScannedLinks([]);
+      await invoke('open_live_browser', {
+        url: query,
+        shieldsEnabled,
+        privateMode,
+      });
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.id === activeTabId ? { ...t, url: query, title: query.slice(0, 24) || 'Browser' } : t
+        )
+      );
       if (!privateMode) {
         setHistory((prev) => [query, ...prev.filter((h) => h !== query)].slice(0, 20));
-        if (isTauri) {
-          invoke('add_history', { url: query }).catch(() => {});
-        }
       }
     } catch (err) {
       setErrorMsg(String(err));
@@ -702,6 +752,30 @@ export default function App() {
             title="Remove selected"
           >
             ✕ Remove
+          </button>
+          <button
+            type="button"
+            onClick={handlePauseAll}
+            className="rounded-md border border-neutral-700 bg-neutral-800/80 px-2 py-1 text-xs text-neutral-300 hover:bg-neutral-700"
+            title="Pause all transfers"
+          >
+            ⏸ All
+          </button>
+          <button
+            type="button"
+            onClick={handleResumeAll}
+            className="rounded-md border border-neutral-700 bg-neutral-800/80 px-2 py-1 text-xs text-neutral-300 hover:bg-neutral-700"
+            title="Resume all paused/failed"
+          >
+            ▶ All
+          </button>
+          <button
+            type="button"
+            onClick={handleClearCompleted}
+            className="rounded-md border border-neutral-700 bg-neutral-800/80 px-2 py-1 text-xs text-neutral-400 hover:bg-neutral-700"
+            title="Clear completed/cancelled HTTP downloads"
+          >
+            Clear Done
           </button>
           {view === 'transfers' && (
             <input
@@ -841,6 +915,75 @@ export default function App() {
             {/* Dense Transfer Table (Desktop) + Touch Cards (Mobile) */}
             <div className="min-h-0 flex-1 overflow-auto">
               <div className="flex flex-col gap-2 p-2.5 md:hidden">
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Search downloads..."
+                    className="min-w-0 flex-1 rounded-md border border-neutral-800 bg-neutral-900 px-2.5 py-1.5 text-xs text-neutral-100 outline-none focus:border-emerald-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={handlePauseAll}
+                    className="rounded-md border border-neutral-800 bg-neutral-900 px-2 py-1.5 text-[11px] text-amber-300"
+                  >
+                    ⏸ All
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleResumeAll}
+                    className="rounded-md border border-neutral-800 bg-neutral-900 px-2 py-1.5 text-[11px] text-emerald-300"
+                  >
+                    ▶ All
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleClearCompleted}
+                    className="rounded-md border border-neutral-800 bg-neutral-900 px-2 py-1.5 text-[11px] text-neutral-400"
+                  >
+                    Clear
+                  </button>
+                </div>
+                <div className="flex flex-wrap gap-1 text-[11px]">
+                  {([
+                    ['all', 'All'],
+                    ['http', 'HTTP'],
+                    ['torrent', 'Torrents'],
+                  ] as [EngineFilter, string][]).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setEngineFilter(key)}
+                      className={`rounded-full px-2.5 py-0.5 font-medium ${
+                        engineFilter === key
+                          ? 'bg-emerald-600 text-white'
+                          : 'border border-neutral-800 bg-neutral-900 text-neutral-400'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                  {([
+                    ['all', 'Any Status'],
+                    ['downloading', 'Active'],
+                    ['completed', 'Done'],
+                    ['failed', 'Failed'],
+                  ] as [StatusFilter, string][]).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setStatusFilter(key)}
+                      className={`rounded-full px-2.5 py-0.5 font-medium ${
+                        statusFilter === key && key !== 'all'
+                          ? 'bg-cyan-600 text-white'
+                          : 'border border-neutral-800 bg-neutral-900 text-neutral-400'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
                 {filteredTransfers.length === 0 ? (
                   <div className="rounded-lg border border-dashed border-neutral-800 px-4 py-12 text-center text-xs text-neutral-500">
                     No transfers match this filter. Paste a URL, magnet link, or `.torrent` above.
@@ -886,6 +1029,9 @@ export default function App() {
                                 {formatBytes(item.downloadedBytes)} /{' '}
                                 {item.totalBytes ? formatBytes(item.totalBytes) : 'Unknown'}
                               </span>
+                              {item.kind === 'torrent' && (
+                                <span className="text-purple-300/80">{item.meta}</span>
+                              )}
                             </div>
                           </div>
                           <div className="text-right text-[11px] font-semibold text-emerald-400">
@@ -912,14 +1058,20 @@ export default function App() {
                           </span>
                         </div>
 
+                        {item.error && (
+                          <div className="mt-2 rounded bg-rose-500/10 px-2 py-1 text-[10px] text-rose-300 break-words">
+                            {item.error}
+                          </div>
+                        )}
+
                         <div
-                          className="mt-2.5 flex flex-wrap justify-end gap-2"
+                          className="mt-2.5 flex justify-end gap-2"
                           onClick={(e) => e.stopPropagation()}
                         >
                           {norm === 'downloading' && (
                             <button
                               onClick={() => handlePauseTransfer(item)}
-                              className="shrink-0 rounded border border-neutral-700 px-2.5 py-1 text-[11px] text-neutral-200"
+                              className="rounded border border-neutral-700 px-2.5 py-1 text-[11px] text-neutral-200"
                             >
                               Pause
                             </button>
@@ -927,17 +1079,46 @@ export default function App() {
                           {(norm === 'paused' || norm === 'failed') && (
                             <button
                               onClick={() => handleResumeTransfer(item)}
-                              className="shrink-0 rounded bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white"
+                              className="rounded bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white"
                             >
                               Resume
                             </button>
                           )}
                           <button
-                            onClick={() => handleRemoveTransfer(item)}
-                            className="shrink-0 rounded border border-neutral-700 px-2.5 py-1 text-[11px] text-rose-400"
+                            onClick={() => handleRemoveTransfer(item, false)}
+                            className="rounded border border-neutral-700 px-2.5 py-1 text-[11px] text-rose-400"
                           >
                             Remove
                           </button>
+                          {item.kind === 'torrent' && (
+                            <>
+                              <button
+                                onClick={async () => {
+                                  try {
+                                    const files = await invoke<TorrentFileInfo[]>('list_torrent_files', {
+                                      id: item.raw.id,
+                                    });
+                                    setTorrentFilesModal({
+                                      id: item.raw.id,
+                                      name: item.name,
+                                      files,
+                                    });
+                                  } catch (e) {
+                                    setErrorMsg(String(e));
+                                  }
+                                }}
+                                className="rounded border border-neutral-700 px-2 py-1 text-[11px] text-neutral-200"
+                              >
+                                Files
+                              </button>
+                              <button
+                                onClick={() => handleRemoveTransfer(item, true)}
+                                className="rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[11px] text-rose-300"
+                              >
+                                Del+Files
+                              </button>
+                            </>
+                          )}
                         </div>
                       </div>
                     );
@@ -1035,7 +1216,7 @@ export default function App() {
                               {norm === 'downloading' && (
                                 <button
                                   onClick={() => handlePauseTransfer(item)}
-                                  className="shrink-0 rounded border border-neutral-700 px-1.5 py-0.5 text-[11px] hover:bg-neutral-800"
+                                  className="rounded border border-neutral-700 px-1.5 py-0.5 text-[11px] hover:bg-neutral-800"
                                 >
                                   Pause
                                 </button>
@@ -1043,17 +1224,46 @@ export default function App() {
                               {(norm === 'paused' || norm === 'failed') && (
                                 <button
                                   onClick={() => handleResumeTransfer(item)}
-                                  className="shrink-0 rounded bg-emerald-600 px-1.5 py-0.5 text-[11px] text-white hover:bg-emerald-500"
+                                  className="rounded bg-emerald-600 px-1.5 py-0.5 text-[11px] text-white hover:bg-emerald-500"
                                 >
                                   Resume
                                 </button>
                               )}
                               <button
                                 onClick={() => handleRemoveTransfer(item)}
-                                className="shrink-0 rounded border border-neutral-700 px-1.5 py-0.5 text-[11px] text-rose-400 hover:bg-neutral-800"
+                                className="rounded border border-neutral-700 px-1.5 py-0.5 text-[11px] text-rose-400 hover:bg-neutral-800"
                               >
                                 Del
                               </button>
+                              {item.kind === 'torrent' && (
+                                <>
+                                  <button
+                                    onClick={async () => {
+                                      try {
+                                        const files = await invoke<TorrentFileInfo[]>('list_torrent_files', {
+                                          id: item.raw.id,
+                                        });
+                                        setTorrentFilesModal({
+                                          id: item.raw.id,
+                                          name: item.name,
+                                          files,
+                                        });
+                                      } catch (e) {
+                                        setErrorMsg(String(e));
+                                      }
+                                    }}
+                                    className="rounded border border-neutral-700 px-1.5 py-0.5 text-[11px] text-neutral-200 hover:bg-neutral-800"
+                                  >
+                                    Files
+                                  </button>
+                                  <button
+                                    onClick={() => handleRemoveTransfer(item, true)}
+                                    className="rounded border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 text-[11px] text-rose-300 hover:bg-rose-500/20"
+                                  >
+                                    Del+Files
+                                  </button>
+                                </>
+                              )}
                             </div>
                           </td>
                         </tr>
@@ -1099,11 +1309,9 @@ export default function App() {
 
               {inspectorOpen && (
                 <div className="h-44 overflow-y-auto p-3">
-                  <SpeedGraph
-                    currentSpeedBps={totalSpeed}
-                    formatBytes={formatBytes}
-                    className={inspectorTab !== 'speed' ? 'hidden' : ''}
-                  />
+                  {inspectorTab === 'speed' && (
+                    <SpeedGraph currentSpeedBps={totalSpeed} formatBytes={formatBytes} />
+                  )}
 
                   {inspectorTab === 'general' && (
                     selectedTransfer ? (
@@ -1229,7 +1437,7 @@ export default function App() {
                     </span>
                   </div>
 
-                  {mediaAnalysis.protection.status !== 'Unencrypted' && (
+                  {mediaAnalysis.protection.status === 'drm_protected_media' && (
                     <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-300">
                       {mediaAnalysis.protection.notes}
                     </div>
@@ -1279,10 +1487,10 @@ export default function App() {
                     </div>
                     <button
                       onClick={handleDownloadMedia}
-                      disabled={mediaBusy || mediaAnalysis.protection.status !== 'Unencrypted'}
+                      disabled={mediaBusy || mediaAnalysis.protection.status === 'drm_protected_media'}
                       className="rounded-lg bg-emerald-600 px-5 py-2 text-sm font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
                     >
-                      Download &amp; Mux (FFmpeg)
+                      Download Stream
                     </button>
                   </div>
                 </div>
@@ -1349,56 +1557,65 @@ export default function App() {
                 </button>
               </form>
 
-              {/* Tab Switcher */}
-              <div className="flex min-w-0 overflow-x-auto space-x-1 pb-1">
-                {tabs.map((t) => (
-                  <button
-                    key={t.id}
-                    onClick={() => {
-                      setActiveTabId(t.id);
-                      setBrowserUrl(t.url);
-                      setScannedLinks([]);
-                      setBrowseResult(null);
-                      if (!privateMode && t.url) {
-                        invoke('add_history', { url: t.url }).catch(() => {});
-                      }
-                    }}
-                    className={`shrink-0 rounded-lg px-3 py-1.5 text-xs font-medium border transition-colors ${
-                      activeTabId === t.id
-                        ? 'border-emerald-500 bg-emerald-600/20 text-emerald-300'
-                        : 'border-neutral-700 bg-neutral-950/50 text-neutral-400 hover:text-neutral-200'
-                    }`}
-                    title={t.url}
-                  >
-                    <span className="mr-1 truncate">{t.title || 'Tab'}</span>
-                    {tabs.length > 1 && (
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setTabs((prev) => prev.filter((tb) => tb.id !== t.id));
-                          if (activeTabId === t.id) {
-                            const remaining = tabs.filter((tb) => tb.id !== t.id);
-                            if (remaining.length > 0) {
-                              const fallback = remaining[0];
-                              setActiveTabId(fallback.id);
-                              setBrowserUrl(fallback.url);
-                              if (!privateMode && fallback.url) {
-                                invoke('add_history', { url: fallback.url }).catch(() => {});
-                              }
-                            } else {
-                              setActiveTabId('tab-1');
-                              setBrowserUrl('');
-                            }
-                          }
-                        }}
-                        className="ml-1 shrink-0 rounded-md p-1 text-[10px] text-neutral-500 hover:bg-neutral-800 hover:text-neutral-200"
+              {tabs.length > 1 && (
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 text-xs">
+                  {tabs.map((tab) => {
+                    const active = tab.id === activeTabId;
+                    return (
+                      <div
+                        key={tab.id}
+                        className={`flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1 ${
+                          active
+                            ? 'border-emerald-500/60 bg-emerald-600/15 text-emerald-300'
+                            : 'border-neutral-800 bg-neutral-900 text-neutral-400 hover:text-neutral-200'
+                        }`}
                       >
-                        ×
-                      </button>
-                    )}
-                  </button>
-                ))}
-              </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveTabId(tab.id);
+                            setBrowserUrl(tab.url);
+                            if (!tab.url) {
+                              setBrowseResult(null);
+                            } else {
+                              navigateBrowser(tab.url);
+                            }
+                          }}
+                          className="max-w-[140px] truncate text-left"
+                        >
+                          {tab.title || 'Start'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTabs((prev) => {
+                              const next = prev.filter((t) => t.id !== tab.id);
+                              if (next.length === 0) {
+                                const fresh = { id: `tab-${Date.now()}`, title: 'Start', url: '' };
+                                setActiveTabId(fresh.id);
+                                setBrowserUrl('');
+                                setBrowseResult(null);
+                                return [fresh];
+                              }
+                              if (active) {
+                                const target = next[next.length - 1];
+                                setActiveTabId(target.id);
+                                setBrowserUrl(target.url);
+                                if (!target.url) setBrowseResult(null);
+                              }
+                              return next;
+                            });
+                          }}
+                          className="ml-1 text-neutral-500 hover:text-rose-400"
+                          title="Close Tab"
+                        >
+                          ×
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
 
               {/* Browser Options Menu (⋮) */}
               {showBrowserMenu && (
@@ -1428,11 +1645,15 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => {
-                      const trimmed = browserUrl.trim();
-                      if (!trimmed || !/^https?:\/\//i.test(trimmed)) return;
+                      if (!browserUrl) return;
                       setBookmarks((prev) =>
-                        prev.includes(trimmed) ? prev : [...prev, trimmed]
+                        prev.includes(browserUrl) ? prev : [...prev, browserUrl]
                       );
+                      if (isTauri) {
+                        invoke('add_bookmark', { url: browserUrl, title: browserUrl }).catch(
+                          () => {}
+                        );
+                      }
                     }}
                     className="rounded-lg border border-neutral-700 bg-neutral-950 px-2.5 py-1 text-neutral-300 hover:bg-neutral-800"
                   >
@@ -1440,21 +1661,17 @@ export default function App() {
                   </button>
                   <button
                     type="button"
-                    onClick={async () => {
-                      if (!isTauri) return;
-                      try {
-                        await invoke('open_live_browser', {
-                          url: browserUrl.trim() || 'https://www.google.com',
-                          shieldsEnabled,
-                          privateMode,
-                        });
-                      } catch (err) {
-                        setErrorMsg(String(err));
+                    onClick={() => {
+                      const target = browserUrl.trim() || 'https://www.google.com';
+                      if (isTauri) {
+                        invoke('open_external_url', { url: target }).catch((err) =>
+                          setErrorMsg(String(err))
+                        );
                       }
                     }}
-                    className="hidden rounded-lg bg-cyan-600 px-3 py-1 font-semibold text-white hover:bg-cyan-500 md:inline-block"
+                    className="rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-2.5 py-1 text-cyan-300 hover:bg-cyan-500/20"
                   >
-                    🌐 Open Live Window
+                    ↗ Open in Chrome
                   </button>
                 </div>
               )}
@@ -1490,7 +1707,7 @@ export default function App() {
                             <span className="mr-2 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300 uppercase">
                               {l.kind}
                             </span>
-                            <span className="block truncate text-neutral-300">{l.url}</span>
+                            <span className="truncate text-neutral-300">{l.url}</span>
                           </div>
                           <button
                             onClick={() => {
@@ -1498,7 +1715,7 @@ export default function App() {
                                 setMediaUrl(l.url);
                                 setView('media');
                               } else {
-                                queueUrl(l.url);
+                                queueUrl(l.url).catch((err) => setErrorMsg(String(err)));
                               }
                             }}
                             className="shrink-0 rounded bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
@@ -1514,7 +1731,7 @@ export default function App() {
 
               {/* Main Browser Content: Start Page (2nd Search Bar) OR Live Results/Page */}
               {!browseResult ? (
-                <div className="flex flex-1 flex-col items-start justify-start rounded-xl border border-neutral-800 bg-neutral-900/50 px-4 py-10">
+                <div className="flex flex-1 flex-col items-center justify-center rounded-xl border border-neutral-800 bg-neutral-900/50 px-4 py-8 overflow-y-auto">
                   <div className="mb-5 text-3xl font-bold tracking-tight text-neutral-100">
                     Search &amp; Grab
                   </div>
@@ -1535,7 +1752,7 @@ export default function App() {
                       disabled={scanning}
                       className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-emerald-600 text-sm font-bold text-white hover:bg-emerald-500"
                     >
-                      →
+                      {scanning ? '…' : '→'}
                     </button>
                   </form>
                   <div className="mt-6 flex flex-wrap justify-center gap-2 text-xs">
@@ -1556,6 +1773,54 @@ export default function App() {
                       </button>
                     ))}
                   </div>
+                  {bookmarks.length > 0 && (
+                    <div className="mt-6 w-full max-w-md">
+                      <div className="mb-1.5 text-[10px] font-bold tracking-wider text-neutral-500 uppercase">
+                        Bookmarks
+                      </div>
+                      <div className="flex flex-wrap gap-1.5 text-[11px]">
+                        {bookmarks.slice(0, 8).map((bm) => (
+                          <button
+                            key={bm}
+                            type="button"
+                            onClick={() => navigateBrowser(bm)}
+                            className="max-w-[180px] truncate rounded-md border border-neutral-800 bg-neutral-950 px-2.5 py-1 text-neutral-300 hover:border-emerald-500/40"
+                          >
+                            ★ {bm.replace(/^https?:\/\//, '')}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  {history.length > 0 && (
+                    <div className="mt-4 w-full max-w-md">
+                      <div className="mb-1.5 flex items-center justify-between text-[10px] font-bold tracking-wider text-neutral-500 uppercase">
+                        <span>Recent History</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setHistory([]);
+                            if (isTauri) invoke('clear_history').catch(() => {});
+                          }}
+                          className="text-neutral-400 hover:text-neutral-200"
+                        >
+                          Clear
+                        </button>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5 text-[11px]">
+                        {history.slice(0, 6).map((h) => (
+                          <button
+                            key={h}
+                            type="button"
+                            onClick={() => navigateBrowser(h)}
+                            className="max-w-[180px] truncate rounded-md border border-neutral-800 bg-neutral-950 px-2.5 py-1 text-neutral-400 hover:text-neutral-200"
+                          >
+                            {h.replace(/^https?:\/\//, '')}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
               ) : (
                 <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto rounded-xl border border-neutral-800 bg-neutral-900/60 p-3">
@@ -1593,7 +1858,7 @@ export default function App() {
                               ) ||
                               item.url.startsWith('magnet:?')
                             ) {
-                              queueUrl(item.url);
+                              queueUrl(item.url).catch((err) => setErrorMsg(String(err)));
                             } else {
                               navigateBrowser(item.url);
                             }
@@ -1681,6 +1946,21 @@ export default function App() {
                 >
                   Save Settings
                 </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSettings({
+                      ...settings,
+                      maxConcurrentDownloads: 3,
+                      defaultConnections: 16,
+                      globalSpeedLimitBps: 0,
+                      proxyUrl: '',
+                    })
+                  }
+                  className="rounded-lg border border-neutral-700 bg-neutral-950 px-4 py-2 text-sm text-neutral-300 hover:bg-neutral-800"
+                >
+                  Reset Defaults
+                </button>
                 {savedNotice && <span className="text-sm text-emerald-400">Saved!</span>}
               </div>
             </div>
@@ -1722,6 +2002,117 @@ export default function App() {
           ↓ {formatBytes(totalSpeed)}/s
         </div>
       </footer>
+
+      {torrentFilesModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+          <div className="flex max-h-[85vh] w-full max-w-lg flex-col rounded-xl border border-neutral-800 bg-neutral-900 p-4 shadow-2xl">
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="truncate text-sm font-semibold text-neutral-100">
+                  Torrent Files
+                </div>
+                <div className="truncate text-[11px] text-neutral-400">
+                  {torrentFilesModal.name}
+                </div>
+              </div>
+              <button
+                onClick={() => setTorrentFilesModal(null)}
+                className="rounded border border-neutral-700 px-2 py-1 text-xs text-neutral-300 hover:bg-neutral-800"
+              >
+                Close
+              </button>
+            </div>
+            <div className="mb-2 flex gap-2 text-[11px]">
+              <button
+                onClick={() =>
+                  setTorrentFilesModal((prev) =>
+                    prev
+                      ? { ...prev, files: prev.files.map((f) => ({ ...f, included: true })) }
+                      : null,
+                  )
+                }
+                className="rounded border border-neutral-700 px-2 py-1 text-neutral-200 hover:bg-neutral-800"
+              >
+                Select All
+              </button>
+              <button
+                onClick={() =>
+                  setTorrentFilesModal((prev) =>
+                    prev
+                      ? { ...prev, files: prev.files.map((f) => ({ ...f, included: false })) }
+                      : null,
+                  )
+                }
+                className="rounded border border-neutral-700 px-2 py-1 text-neutral-200 hover:bg-neutral-800"
+              >
+                Deselect All
+              </button>
+            </div>
+            <div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto pr-1">
+              {torrentFilesModal.files.map((f) => (
+                <label
+                  key={f.index}
+                  className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-neutral-800 bg-neutral-950/60 px-2.5 py-2 text-xs hover:border-neutral-700"
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={f.included}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setTorrentFilesModal((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                files: prev.files.map((item) =>
+                                  item.index === f.index
+                                    ? { ...item, included: checked }
+                                    : item,
+                                ),
+                              }
+                            : null,
+                        );
+                      }}
+                      className="h-4 w-4 accent-emerald-500"
+                    />
+                    <span className="truncate text-neutral-200">{f.name}</span>
+                  </div>
+                  <span className="shrink-0 text-[11px] text-neutral-400">
+                    {formatBytes(f.length)}
+                  </span>
+                </label>
+              ))}
+            </div>
+            <div className="mt-3 flex justify-end gap-2">
+              <button
+                onClick={() => setTorrentFilesModal(null)}
+                className="rounded-lg border border-neutral-700 px-3 py-1.5 text-xs text-neutral-300 hover:bg-neutral-800"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={async () => {
+                  try {
+                    const indices = torrentFilesModal.files
+                      .filter((f) => f.included)
+                      .map((f) => f.index);
+                    await invoke('set_torrent_selected_files', {
+                      id: torrentFilesModal.id,
+                      indices,
+                    });
+                    setTorrentFilesModal(null);
+                  } catch (e) {
+                    setErrorMsg(String(e));
+                  }
+                }}
+                className="rounded-lg bg-emerald-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
+              >
+                Apply Selection
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

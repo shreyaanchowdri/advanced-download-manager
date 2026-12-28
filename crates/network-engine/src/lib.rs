@@ -22,7 +22,7 @@ pub struct RemoteProbe {
     pub accepts_ranges: bool,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
-    pub content_type: Option<String>,
+    pub suggested_filename: Option<String>,
 }
 
 /// Token-bucket speed limiter supporting dynamic global bandwidth limits (0 = unlimited).
@@ -57,18 +57,22 @@ impl SpeedLimiter {
     }
 
     pub async fn acquire(&self, bytes: usize) {
-        let limit = self.limit_bps.load(Ordering::Relaxed);
-        if limit == 0 || bytes == 0 {
+        if bytes == 0 {
             return;
         }
         let needed = bytes as f64;
         loop {
+            let limit = self.limit_bps.load(Ordering::Relaxed);
+            if limit == 0 {
+                return;
+            }
             let sleep_dur = {
                 let mut st = self.state.lock().await;
                 let now = Instant::now();
                 let elapsed = now.duration_since(st.last_refill).as_secs_f64();
                 let rate = limit as f64;
-                st.tokens = (st.tokens + elapsed * rate).min(rate * 1.5);
+                let cap = (rate * 1.5).max(needed);
+                st.tokens = (st.tokens + elapsed * rate).min(cap);
                 st.last_refill = now;
 
                 if st.tokens >= needed {
@@ -124,13 +128,19 @@ impl NetworkClient {
             }
         });
 
+        let ua = if cfg!(target_os = "android") {
+            "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
+        } else {
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+        };
+
         let mut builder = Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .read_timeout(Duration::from_secs(30))
             .tcp_nodelay(true)
             .pool_max_idle_per_host(64)
             .redirect(redirect_policy)
-            .user_agent("AdvancedDownloadManager/0.1");
+            .user_agent(ua);
 
         if let Some(p) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
             let proxy = Proxy::all(p).map_err(|e| NetworkError::InvalidProxy(e.to_string()))?;
@@ -143,21 +153,61 @@ impl NetworkClient {
     }
 
     pub async fn get_text(&self, url: &str) -> Result<String, NetworkError> {
-        let resp = self.client.get(url).send().await?;
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(NetworkError::UnexpectedStatus(status));
+        let mut attempt = 0u32;
+        loop {
+            let res = self.client.get(url).send().await;
+            match res {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status.is_success() {
+                        return Ok(resp.text().await?);
+                    }
+                    if is_retryable_status(status) && attempt < 3 {
+                        let wait = parse_retry_after(resp.headers())
+                            .unwrap_or_else(|| backoff_duration(attempt));
+                        attempt += 1;
+                        tokio::time::sleep(wait).await;
+                        continue;
+                    }
+                    return Err(NetworkError::UnexpectedStatus(status));
+                }
+                Err(e) if attempt < 3 => {
+                    attempt += 1;
+                    tokio::time::sleep(backoff_duration(attempt)).await;
+                    let _ = e;
+                }
+                Err(e) => return Err(NetworkError::Http(e)),
+            }
         }
-        Ok(resp.text().await?)
     }
 
     pub async fn get_bytes(&self, url: &str) -> Result<Vec<u8>, NetworkError> {
-        let resp = self.client.get(url).send().await?;
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(NetworkError::UnexpectedStatus(status));
+        let mut attempt = 0u32;
+        loop {
+            let res = self.client.get(url).send().await;
+            match res {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status.is_success() {
+                        return Ok(resp.bytes().await?.to_vec());
+                    }
+                    if is_retryable_status(status) && attempt < 3 {
+                        let wait = parse_retry_after(resp.headers())
+                            .unwrap_or_else(|| backoff_duration(attempt));
+                        attempt += 1;
+                        tokio::time::sleep(wait).await;
+                        continue;
+                    }
+                    return Err(NetworkError::UnexpectedStatus(status));
+                }
+                Err(e) if attempt < 3 => {
+                    attempt += 1;
+                    tokio::time::sleep(backoff_duration(attempt)).await;
+                    let _ = e;
+                }
+                Err(e) => return Err(NetworkError::Http(e)),
+            }
         }
-        Ok(resp.bytes().await?.to_vec())
     }
 
     pub async fn probe(&self, url: &str) -> Result<RemoteProbe, NetworkError> {
@@ -173,84 +223,93 @@ impl NetworkClient {
         let mut accepts_ranges = false;
         let mut etag = None;
         let mut last_modified = None;
-        let mut content_type = None;
+        let mut suggested_filename = None;
 
-        // Always do a ranged GET to verify the server actually honors Range headers.
-        // Some servers send Accept-Ranges: bytes in HEAD but return 200 for ranged GETs.
-        let mut get_req = self.client.get(url).header(header::RANGE, "bytes=0-0");
-        if let Some(hdrs) = custom_headers {
-            for (k, v) in hdrs {
-                get_req = get_req.header(k.as_str(), v.as_str());
-            }
-        }
-
-        let get_resp = get_req.send().await;
-        if let Ok(resp) = get_resp {
-            let headers = resp.headers();
-            content_type = headers
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.split(';').next().unwrap_or(s).trim().to_string());
-            etag = header_str(headers, header::ETAG);
-            last_modified = header_str(headers, header::LAST_MODIFIED);
-
-            if resp.status() == StatusCode::PARTIAL_CONTENT {
-                accepts_ranges = true;
-                if let Some(total) = parse_content_range_total(headers.get(header::CONTENT_RANGE)) {
-                    content_length = Some(total);
-                } else if let Some(cl) = headers
-                    .get(header::CONTENT_LENGTH)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.parse::<u64>().ok())
-                {
-                    // Content-Range: bytes 0-0/* means unknown total
-                    content_length = Some(cl);
-                }
-            } else if resp.status().is_success() && content_length.is_none() {
-                // 200 OK: server ignored Range header, no range support
-                content_length = headers
-                    .get(header::CONTENT_LENGTH)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.parse::<u64>().ok());
-            }
-        }
-
-        // Also try HEAD for additional headers (content_length if not yet known)
         let mut head_req = self.client.head(url);
         if let Some(hdrs) = custom_headers {
             for (k, v) in hdrs {
                 head_req = head_req.header(k.as_str(), v.as_str());
             }
         }
+
         if let Ok(resp) = head_req.send().await {
             if resp.status().is_success() {
                 let headers = resp.headers();
-                if content_length.is_none() {
-                    content_length = headers
-                        .get(header::CONTENT_LENGTH)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|s| s.parse::<u64>().ok());
+                content_length = headers
+                    .get(header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok());
+
+                accepts_ranges = headers
+                    .get(header::ACCEPT_RANGES)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|v| v.eq_ignore_ascii_case("bytes"))
+                    .unwrap_or(false);
+
+                etag = header_str(headers, header::ETAG);
+                last_modified = header_str(headers, header::LAST_MODIFIED);
+                suggested_filename =
+                    parse_content_disposition(headers.get(header::CONTENT_DISPOSITION));
+            }
+        }
+
+        if !accepts_ranges {
+            let mut resp_opt = None;
+            for attempt in 0..=3u32 {
+                let mut get_req = self.client.get(url).header(header::RANGE, "bytes=0-0");
+                if let Some(hdrs) = custom_headers {
+                    for (k, v) in hdrs {
+                        get_req = get_req.header(k.as_str(), v.as_str());
+                    }
                 }
-                if content_type.is_none() {
-                    content_type = headers
-                        .get(header::CONTENT_TYPE)
-                        .and_then(|v| v.to_str().ok())
-                        .map(|s| s.split(';').next().unwrap_or(s).trim().to_string());
+                match get_req.send().await {
+                    Ok(resp) => {
+                        let status = resp.status();
+                        if status.is_success() || status == StatusCode::PARTIAL_CONTENT {
+                            resp_opt = Some(resp);
+                            break;
+                        }
+                        if is_retryable_status(status) && attempt < 3 {
+                            let delay = parse_retry_after(resp.headers())
+                                .unwrap_or_else(|| backoff_duration(attempt));
+                            tokio::time::sleep(delay).await;
+                            continue;
+                        }
+                        return Err(NetworkError::UnexpectedStatus(status));
+                    }
+                    Err(e) if attempt < 3 => {
+                        let _ = e;
+                        tokio::time::sleep(backoff_duration(attempt)).await;
+                    }
+                    Err(e) => return Err(NetworkError::Http(e)),
                 }
-                if etag.is_none() {
-                    etag = header_str(headers, header::ETAG);
+            }
+            let resp = resp_opt.ok_or(NetworkError::UnexpectedStatus(
+                StatusCode::SERVICE_UNAVAILABLE,
+            ))?;
+            let status = resp.status();
+            let headers = resp.headers();
+            if etag.is_none() {
+                etag = header_str(headers, header::ETAG);
+            }
+            if last_modified.is_none() {
+                last_modified = header_str(headers, header::LAST_MODIFIED);
+            }
+            if suggested_filename.is_none() {
+                suggested_filename =
+                    parse_content_disposition(headers.get(header::CONTENT_DISPOSITION));
+            }
+
+            if status == StatusCode::PARTIAL_CONTENT {
+                if let Some(total) = parse_content_range_total(headers.get(header::CONTENT_RANGE)) {
+                    content_length = Some(total);
+                    accepts_ranges = true;
                 }
-                if last_modified.is_none() {
-                    last_modified = header_str(headers, header::LAST_MODIFIED);
-                }
-                // Only trust Accept-Ranges if our GET also confirmed 206
-                if accepts_ranges {
-                    accepts_ranges = headers
-                        .get(header::ACCEPT_RANGES)
-                        .and_then(|v| v.to_str().ok())
-                        .map(|v| v.eq_ignore_ascii_case("bytes"))
-                        .unwrap_or(false);
-                }
+            } else if status.is_success() && content_length.is_none() {
+                content_length = headers
+                    .get(header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok());
             }
         }
 
@@ -259,7 +318,7 @@ impl NetworkClient {
             accepts_ranges,
             etag,
             last_modified,
-            content_type,
+            suggested_filename,
         })
     }
 
@@ -311,107 +370,27 @@ fn parse_content_range_total(val: Option<&header::HeaderValue>) -> Option<u64> {
     total_str.trim().parse::<u64>().ok()
 }
 
-/// Parse a Content-Disposition header, returning the best available filename.
-/// Handles `filename*` (RFC 5987) with precedence over `filename`, strips
-/// language tags (`UTF-8'en'file.txt`), percent-decodes, and correctly splits
-/// on quoted semicolons.
-pub fn parse_content_disposition(value: &str) -> Option<String> {
-    // Tokenize on ';' but respect quoted strings
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-    for ch in value.chars() {
-        match ch {
-            '"' => {
-                in_quotes = !in_quotes;
-                current.push(ch);
+fn parse_content_disposition(val: Option<&header::HeaderValue>) -> Option<String> {
+    let s = val?.to_str().ok()?;
+    for part in s.split(';') {
+        let trimmed = part.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("filename*=") {
+            let orig = &trimmed[trimmed.len() - rest.len()..];
+            let name = orig.split("''").nth(1).unwrap_or(orig);
+            let cleaned = name.trim_matches('"').trim();
+            if !cleaned.is_empty() {
+                return Some(cleaned.to_string());
             }
-            ';' if !in_quotes => {
-                tokens.push(current.trim().to_string());
-                current.clear();
-            }
-            _ => current.push(ch),
-        }
-    }
-    if !current.trim().is_empty() {
-        tokens.push(current.trim().to_string());
-    }
-
-    let mut filename: Option<String> = None;
-    let mut filename_star: Option<String> = None;
-
-    for token in tokens.iter().skip(1) {
-        // Skip the disposition type (first token)
-        if let Some(eq) = token.find('=') {
-            let key = token[..eq].trim().to_ascii_lowercase();
-            let val = token[eq + 1..].trim();
-            if key == "filename" {
-                let v = val.trim_matches('"').to_string();
-                if filename.is_none() {
-                    filename = Some(v);
-                }
-            } else if key == "filename*" {
-                // RFC 5987: UTF-8''language%20encoded or UTF-8'en'file%20name.txt
-                let v = val.trim_matches('"');
-                let parts: Vec<&str> = v.split('\'').collect();
-                if parts.len() >= 3 {
-                    let encoded = parts[2..].join("'");
-                    if let Some(decoded) = simple_percent_decode(&encoded) {
-                        filename_star = Some(decoded);
-                    } else {
-                        filename_star = Some(encoded.to_string());
-                    }
-                } else {
-                    let v = v.trim_matches('"').to_string();
-                    if filename_star.is_none() {
-                        filename_star = Some(v);
-                    }
-                }
+        } else if let Some(rest) = lower.strip_prefix("filename=") {
+            let orig = &trimmed[trimmed.len() - rest.len()..];
+            let cleaned = orig.trim_matches('"').trim();
+            if !cleaned.is_empty() {
+                return Some(cleaned.to_string());
             }
         }
     }
-
-    // filename* takes precedence over filename (RFC 6266)
-    filename_star.or(filename)
-}
-
-/// Simple percent-decode implementation (no external crate dependency).
-fn simple_percent_decode(input: &str) -> Option<String> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hi = bytes[i + 1];
-            let lo = bytes[i + 2];
-            if let Some(b) = hex_byte(hi, lo) {
-                out.push(b);
-                i += 3;
-            } else {
-                out.push(bytes[i]);
-                i += 1;
-            }
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
-fn hex_byte(hi: u8, lo: u8) -> Option<u8> {
-    let h = hex_digit(hi)?;
-    let l = hex_digit(lo)?;
-    Some((h << 4) | l)
-}
-
-fn hex_digit(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        _ => None,
-    }
+    None
 }
 
 #[cfg(test)]

@@ -7,64 +7,14 @@ use shared_types::{
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use storage::{SegmentRecord, StorageRepository};
 use thiserror::Error;
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncWriteExt, BufReader, BufWriter};
-use tokio::sync::{mpsc, watch, Mutex, RwLock, Semaphore};
+use tokio::sync::{mpsc, watch, Mutex, Notify, RwLock};
 use uuid::Uuid;
-
-fn infer_extension_from_content_type(content_type: &str) -> Option<&'static str> {
-    let ct = content_type.to_lowercase();
-    if ct.contains("video/mp4") || ct.contains("application/mp4") {
-        return Some(".mp4");
-    }
-    if ct.contains("video/webm") {
-        return Some(".webm");
-    }
-    if ct.contains("video/x-matroska") || ct.contains("video/mkv") {
-        return Some(".mkv");
-    }
-    if ct.contains("video/quicktime") {
-        return Some(".mov");
-    }
-    if ct.contains("video/x-msvideo") {
-        return Some(".avi");
-    }
-    if ct.contains("audio/mpeg") || ct.contains("audio/mp3") {
-        return Some(".mp3");
-    }
-    if ct.contains("audio/mp4") || ct.contains("audio/m4a") {
-        return Some(".m4a");
-    }
-    if ct.contains("audio/aac") {
-        return Some(".aac");
-    }
-    if ct.contains("audio/flac") {
-        return Some(".flac");
-    }
-    if ct.contains("audio/wav") || ct.contains("audio/x-wav") {
-        return Some(".wav");
-    }
-    if ct.contains("audio/ogg") {
-        return Some(".ogg");
-    }
-    if ct.contains("audio/opus") {
-        return Some(".opus");
-    }
-    if ct.contains("application/octet-stream") {
-        return Some(".bin");
-    }
-    if ct.contains("application/zip") {
-        return Some(".zip");
-    }
-    if ct.contains("application/pdf") {
-        return Some(".pdf");
-    }
-    None
-}
 
 #[derive(Debug, Error)]
 pub enum DownloadError {
@@ -111,9 +61,22 @@ pub struct DownloadEngine {
     network: Arc<RwLock<NetworkClient>>,
     pub speed_limiter: SpeedLimiter,
     controls: Arc<Mutex<HashMap<String, watch::Sender<ControlSignal>>>>,
-    shutdown: Arc<Mutex<HashMap<String, Arc<tokio::sync::Notify>>>>,
     job_headers: Arc<Mutex<HashMap<String, HashMap<String, String>>>>,
-    concurrency_sem: Arc<RwLock<Arc<Semaphore>>>,
+    max_concurrent: Arc<AtomicUsize>,
+    active_count: Arc<AtomicUsize>,
+    slot_notify: Arc<Notify>,
+}
+
+struct SlotGuard {
+    active_count: Arc<AtomicUsize>,
+    slot_notify: Arc<Notify>,
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        self.active_count.fetch_sub(1, Ordering::AcqRel);
+        self.slot_notify.notify_waiters();
+    }
 }
 
 impl DownloadEngine {
@@ -124,9 +87,10 @@ impl DownloadEngine {
             network: Arc::new(RwLock::new(network)),
             speed_limiter: SpeedLimiter::new(0),
             controls: Arc::new(Mutex::new(HashMap::new())),
-            shutdown: Arc::new(Mutex::new(HashMap::new())),
             job_headers: Arc::new(Mutex::new(HashMap::new())),
-            concurrency_sem: Arc::new(RwLock::new(Arc::new(Semaphore::new(3)))),
+            max_concurrent: Arc::new(AtomicUsize::new(3)),
+            active_count: Arc::new(AtomicUsize::new(0)),
+            slot_notify: Arc::new(Notify::new()),
         })
     }
 
@@ -141,8 +105,9 @@ impl DownloadEngine {
     }
 
     pub async fn set_max_concurrent(&self, max: u8) {
-        let permits = (max.max(1)) as usize;
-        *self.concurrency_sem.write().await = Arc::new(Semaphore::new(permits));
+        self.max_concurrent
+            .store((max.max(1)) as usize, Ordering::Release);
+        self.slot_notify.notify_waiters();
     }
 
     pub fn set_global_speed_limit(&self, bps: u64) {
@@ -212,6 +177,9 @@ impl DownloadEngine {
         self.storage.upsert_download(&job).await?;
         if let Some(hdrs) = req.headers {
             if !hdrs.is_empty() {
+                if let Ok(json) = serde_json::to_string(&hdrs) {
+                    let _ = self.storage.save_download_headers(&job.id, &json).await;
+                }
                 self.job_headers.lock().await.insert(job.id.clone(), hdrs);
             }
         }
@@ -240,11 +208,6 @@ impl DownloadEngine {
             let guard = self.controls.lock().await;
             if let Some(tx) = guard.get(id) {
                 let _ = tx.send(ControlSignal::Cancel);
-                // Wait for the worker to fully stop before returning, so
-                // callers (e.g. delete_download) won't race with live workers.
-                if let Some(n) = self.shutdown.lock().await.get(id) {
-                    n.notified().await;
-                }
                 return Ok(());
             }
         }
@@ -258,55 +221,118 @@ impl DownloadEngine {
         Ok(())
     }
 
+    pub async fn delete_download(&self, id: &str) -> Result<(), DownloadError> {
+        let _ = self.cancel_download(id).await;
+        if let Some(job) = self.storage.get_download(id).await? {
+            if let Ok(segs) = self.storage.list_segments(id).await {
+                cleanup_part_files(&job.destination, &segs).await;
+            }
+        }
+        self.job_headers.lock().await.remove(id);
+        self.storage.delete_download(id).await?;
+        Ok(())
+    }
+
+    pub async fn pause_all(&self) -> Result<(), DownloadError> {
+        let list = self.storage.list_downloads().await?;
+        for job in list {
+            if matches!(
+                job.status,
+                DownloadStatus::Queued | DownloadStatus::Connecting | DownloadStatus::Downloading
+            ) {
+                let _ = self.pause_download(&job.id).await;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn clear_completed(&self) -> Result<(), DownloadError> {
+        let list = self.storage.list_downloads().await?;
+        for job in list {
+            if matches!(
+                job.status,
+                DownloadStatus::Completed | DownloadStatus::Cancelled
+            ) {
+                let _ = self.delete_download(&job.id).await;
+            }
+        }
+        Ok(())
+    }
+
     /// Executes or resumes a download job, streaming live progress updates if `progress_tx` is provided.
     pub async fn run_download(
         &self,
         id: &str,
         progress_tx: Option<mpsc::UnboundedSender<DownloadProgress>>,
     ) -> Result<DownloadProgress, DownloadError> {
-        let sem = self.concurrency_sem.read().await.clone();
-        let _permit = sem
-            .acquire_owned()
-            .await
-            .map_err(|e| DownloadError::Other(e.to_string()))?;
-
         let mut job = self
             .storage
             .get_download(id)
             .await?
             .ok_or_else(|| DownloadError::NotFound(id.to_string()))?;
 
-        if job.status == DownloadStatus::Completed {
+        if matches!(
+            job.status,
+            DownloadStatus::Completed | DownloadStatus::Cancelled
+        ) {
             return Ok(job);
         }
 
         let (ctrl_tx, ctrl_rx) = watch::channel(ControlSignal::Running);
-        let shutdown = Arc::new(tokio::sync::Notify::new());
         {
             let mut guard = self.controls.lock().await;
             if guard.contains_key(id) {
-                return Ok(job); // already running
+                return Ok(job); // already running or queued in run_download
             }
-            guard.insert(id.to_string(), ctrl_tx.clone());
+            guard.insert(id.to_string(), ctrl_tx);
         }
-        {
-            let mut guard = self.shutdown.lock().await;
-            guard.insert(id.to_string(), Arc::clone(&shutdown));
+
+        // Acquire concurrency slot without deadlocking duplicate run_download calls
+        let _slot_guard = loop {
+            if *ctrl_rx.borrow() != ControlSignal::Running {
+                let mut guard = self.controls.lock().await;
+                guard.remove(id);
+                let latest = self.storage.get_download(id).await?.unwrap_or(job);
+                return Ok(latest);
+            }
+            let max = self.max_concurrent.load(Ordering::Acquire).max(1);
+            let cur = self.active_count.load(Ordering::Acquire);
+            if cur < max
+                && self
+                    .active_count
+                    .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                break SlotGuard {
+                    active_count: Arc::clone(&self.active_count),
+                    slot_notify: Arc::clone(&self.slot_notify),
+                };
+            }
+            self.slot_notify.notified().await;
+        };
+
+        job = self
+            .storage
+            .get_download(id)
+            .await?
+            .ok_or_else(|| DownloadError::NotFound(id.to_string()))?;
+        if matches!(
+            job.status,
+            DownloadStatus::Completed | DownloadStatus::Cancelled
+        ) {
+            let mut guard = self.controls.lock().await;
+            guard.remove(id);
+            return Ok(job);
         }
 
         let result = self
-            .execute_download_inner(&mut job, ctrl_tx.clone(), ctrl_rx, progress_tx.as_ref())
+            .execute_download_inner(&mut job, ctrl_rx, progress_tx.as_ref())
             .await;
 
         {
             let mut guard = self.controls.lock().await;
             guard.remove(id);
         }
-        {
-            let mut guard = self.shutdown.lock().await;
-            guard.remove(id);
-        }
-        shutdown.notify_waiters();
 
         if let Err(err) = result {
             job.status = DownloadStatus::Failed;
@@ -323,7 +349,6 @@ impl DownloadEngine {
     async fn execute_download_inner(
         &self,
         job: &mut DownloadProgress,
-        ctrl_tx: watch::Sender<ControlSignal>,
         mut ctrl_rx: watch::Receiver<ControlSignal>,
         progress_tx: Option<&mpsc::UnboundedSender<DownloadProgress>>,
     ) -> Result<(), DownloadError> {
@@ -333,33 +358,35 @@ impl DownloadEngine {
         emit_progress_opt(progress_tx, job);
 
         let client = self.network_client().await;
-        let custom_headers = self.job_headers.lock().await.get(&job.id).cloned();
-        let probe = client
-            .probe_with_headers(&job.url, custom_headers.as_ref())
-            .await?;
-
-        // Infer extension from Content-Type for extensionless URLs (e.g. /videoplayback)
-        if probe.content_type.is_some() {
-            let needs_ext = job.filename == "download.bin" || !job.filename.contains('.');
-            if needs_ext {
-                if let Some(ext) =
-                    infer_extension_from_content_type(probe.content_type.as_deref().unwrap_or(""))
-                {
-                    if !job.filename.ends_with(ext) {
-                        job.filename.push_str(ext);
-                        // Update destination path to match new filename
-                        let dest_dir = std::path::Path::new(&job.destination)
-                            .parent()
-                            .map(|p| p.to_string_lossy().to_string())
-                            .unwrap_or_else(|| job.destination.clone());
-                        job.destination = std::path::Path::new(&dest_dir)
-                            .join(&job.filename)
-                            .to_string_lossy()
-                            .to_string();
-                    }
+        let mut custom_headers = self.job_headers.lock().await.get(&job.id).cloned();
+        if custom_headers.is_none() {
+            if let Ok(Some(json)) = self.storage.get_download_headers(&job.id).await {
+                if let Ok(parsed) = serde_json::from_str::<HashMap<String, String>>(&json) {
+                    custom_headers = Some(parsed);
                 }
             }
         }
+
+        let probe = tokio::select! {
+            _ = ctrl_rx.changed() => {
+                let sig = *ctrl_rx.borrow();
+                if sig == ControlSignal::Pause {
+                    job.status = DownloadStatus::Paused;
+                    self.storage.upsert_download(job).await?;
+                    emit_progress_opt(progress_tx, job);
+                    return Ok(());
+                } else if sig == ControlSignal::Cancel {
+                    let segs = self.storage.list_segments(&job.id).await.unwrap_or_default();
+                    cleanup_part_files(&job.destination, &segs).await;
+                    job.status = DownloadStatus::Cancelled;
+                    self.storage.upsert_download(job).await?;
+                    emit_progress_opt(progress_tx, job);
+                    return Ok(());
+                }
+                client.probe_with_headers(&job.url, custom_headers.as_ref()).await?
+            }
+            res = client.probe_with_headers(&job.url, custom_headers.as_ref()) => res?,
+        };
         let mut segments = self.storage.list_segments(&job.id).await?;
 
         if !segments.is_empty() {
@@ -367,34 +394,37 @@ impl DownloadEngine {
             let prev = self.storage.get_validators(&job.id).await?;
             let etag_changed =
                 prev.etag.is_some() && probe.etag.is_some() && prev.etag != probe.etag;
-            let etag_vanished = prev.etag.is_some() && probe.etag.is_none();
             let lm_changed = prev.last_modified.is_some()
                 && probe.last_modified.is_some()
                 && prev.last_modified != probe.last_modified;
-            let lm_vanished = prev.last_modified.is_some() && probe.last_modified.is_none();
 
-            // If we had validators before but the server no longer provides them,
-            // we cannot safely verify the file hasn't changed.
-            if etag_changed || etag_vanished || lm_changed || lm_vanished {
+            if etag_changed || lm_changed {
                 return Err(DownloadError::Other(
                     "Remote file changed (ETag/Last-Modified mismatch); cannot safely resume"
                         .into(),
                 ));
             }
-
-            // If we have no validators at all, content_length must match what we expect.
-            if prev.etag.is_none() && prev.last_modified.is_none() {
-                if let (Some(prev_total), Some(probe_total)) =
-                    (job.total_bytes, probe.content_length)
-                {
-                    if prev_total != probe_total {
-                        return Err(DownloadError::Other(
-                            "Remote file length changed; cannot safely resume".into(),
-                        ));
+        } else {
+            if job.filename == "download.bin" || !job.filename.contains('.') {
+                if let Some(suggested) = probe.suggested_filename.as_deref() {
+                    if let Some(parent) = Path::new(&job.destination).parent() {
+                        if let Ok(new_dest) = safe_destination_path(parent, suggested) {
+                            let new_dest_str = new_dest.to_string_lossy().to_string();
+                            let dest_exists = fs::try_exists(&new_dest).await.unwrap_or(false);
+                            let part_exists = fs::try_exists(part_path(&new_dest_str, 0))
+                                .await
+                                .unwrap_or(false);
+                            if !dest_exists && !part_exists {
+                                if let Some(name) = new_dest.file_name() {
+                                    job.filename = name.to_string_lossy().to_string();
+                                    job.category = infer_category(&job.filename);
+                                    job.destination = new_dest_str;
+                                }
+                            }
+                        }
                     }
                 }
             }
-        } else {
             job.total_bytes = probe.content_length;
             self.storage
                 .set_validators(
@@ -442,22 +472,11 @@ impl DownloadEngine {
         let mut initial_total_downloaded = 0u64;
         for seg in &mut segments {
             let part = part_path(&job.destination, seg.segment_index);
-            let expected_len = seg
-                .end_byte
-                .map(|e| e.saturating_sub(seg.start_byte).saturating_add(1))
-                .unwrap_or(0);
             if let Ok(meta) = fs::metadata(&part).await {
-                let on_disk = meta.len();
-                if seg.done && on_disk < expected_len {
-                    // .part marked done but truncated on disk: re-download it.
-                    seg.done = false;
-                    seg.downloaded_bytes = 0;
-                    let _ = fs::remove_file(&part).await;
-                } else {
-                    seg.downloaded_bytes = on_disk;
-                }
-            } else if !seg.done {
+                seg.downloaded_bytes = meta.len();
+            } else {
                 seg.downloaded_bytes = 0;
+                seg.done = false;
             }
             initial_total_downloaded += seg.downloaded_bytes;
         }
@@ -469,12 +488,13 @@ impl DownloadEngine {
         emit_progress_opt(progress_tx, job);
 
         let total_counter = Arc::new(AtomicU64::new(initial_total_downloaded));
-        let mut handles = Vec::with_capacity(segments.len());
+        let pending: std::collections::VecDeque<SegmentRecord> =
+            segments.iter().filter(|s| !s.done).cloned().collect();
+        let worker_count = (job.connections as usize).max(1).min(pending.len().max(1));
+        let queue = Arc::new(tokio::sync::Mutex::new(pending));
+        let mut handles = Vec::with_capacity(worker_count);
 
-        for seg in segments.clone() {
-            if seg.done {
-                continue;
-            }
+        for _ in 0..worker_count {
             let network = client.clone();
             let storage = self.storage.clone();
             let speed_limiter = self.speed_limiter.clone();
@@ -483,88 +503,67 @@ impl DownloadEngine {
             let dest = job.destination.clone();
             let hdrs = custom_headers.clone();
             let counter = Arc::clone(&total_counter);
+            let q = Arc::clone(&queue);
             let mut rx = ctrl_rx.clone();
 
             handles.push(tokio::spawn(async move {
-                download_segment(
-                    network,
-                    storage,
-                    speed_limiter,
-                    url,
-                    download_id,
-                    dest,
-                    hdrs,
-                    seg,
-                    counter,
-                    &mut rx,
-                )
-                .await
+                loop {
+                    if *rx.borrow() != ControlSignal::Running {
+                        break;
+                    }
+                    let next_seg = {
+                        let mut guard = q.lock().await;
+                        guard.pop_front()
+                    };
+                    let Some(seg) = next_seg else {
+                        break;
+                    };
+                    download_segment(
+                        network.clone(),
+                        storage.clone(),
+                        speed_limiter.clone(),
+                        url.clone(),
+                        download_id.clone(),
+                        dest.clone(),
+                        hdrs.clone(),
+                        seg,
+                        Arc::clone(&counter),
+                        &mut rx,
+                    )
+                    .await?;
+                }
+                Ok::<(), DownloadError>(())
             }));
         }
 
-        // Background speed & progress reporter (smoothed moving average)
+        // Background speed & progress reporter
         let mut last_bytes = initial_total_downloaded;
         let mut last_tick = std::time::Instant::now();
         let mut ticker = tokio::time::interval(std::time::Duration::from_millis(250));
-        let mut speed_ema: Option<f64> = None;
         let mut all_done = false;
 
         while !all_done {
-            tokio::select! {
-                _ = ticker.tick() => {
-                    let cur = total_counter.load(Ordering::Relaxed);
-                    let elapsed = last_tick.elapsed().as_secs_f64().max(0.001);
-                    let instant_bps = ((cur.saturating_sub(last_bytes)) as f64 / elapsed) as u64;
-                    last_bytes = cur;
-                    last_tick = std::time::Instant::now();
-                    // Exponential moving average (alpha = 0.3) for smoother speed reporting
-                    speed_ema = Some(match speed_ema {
-                        Some(prev) => 0.3 * instant_bps as f64 + 0.7 * prev,
-                        None => instant_bps as f64,
-                    });
-                    job.speed_bytes_per_second = speed_ema.unwrap_or(0.0) as u64;
-                    job.downloaded_bytes = cur;
-                    job.percentage = calc_percentage(cur, job.total_bytes);
-                    job.eta_seconds = calc_eta(cur, job.total_bytes, job.speed_bytes_per_second);
-                    emit_progress_opt(progress_tx, job);
+            ticker.tick().await;
+            let cur = total_counter.load(Ordering::Relaxed);
+            let elapsed = last_tick.elapsed().as_secs_f64();
+            if elapsed >= 0.25 {
+                job.speed_bytes_per_second =
+                    ((cur.saturating_sub(last_bytes)) as f64 / elapsed) as u64;
+                last_bytes = cur;
+                last_tick = std::time::Instant::now();
+            }
+            job.downloaded_bytes = cur;
+            job.percentage = calc_percentage(cur, job.total_bytes);
+            job.eta_seconds = calc_eta(cur, job.total_bytes, job.speed_bytes_per_second);
+            emit_progress_opt(progress_tx, job);
 
-                    if handles.iter().all(|h| h.is_finished()) {
-                        all_done = true;
-                    }
-                }
-                _ = ctrl_rx.changed() => {
-                    match *ctrl_rx.borrow() {
-                        ControlSignal::Pause | ControlSignal::Cancel => {
-                            all_done = true;
-                        }
-                        ControlSignal::Running => {}
-                    }
-                }
+            if handles.iter().all(|h| h.is_finished()) {
+                all_done = true;
             }
         }
 
-        // Wait for all segments; on first error, cancel the rest.
-        let mut first_error: Option<DownloadError> = None;
         for h in handles {
-            match h.await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    if first_error.is_none() {
-                        first_error = Some(e);
-                    }
-                    // Signal cancel to remaining workers
-                    let _ = ctrl_tx.send(ControlSignal::Cancel);
-                }
-                Err(e) => {
-                    if first_error.is_none() {
-                        first_error = Some(DownloadError::Other(e.to_string()));
-                    }
-                    let _ = ctrl_tx.send(ControlSignal::Cancel);
-                }
-            }
-        }
-        if let Some(e) = first_error {
-            return Err(e);
+            h.await.map_err(|e| DownloadError::Other(e.to_string()))??;
         }
 
         let signal = *ctrl_rx.borrow();
@@ -590,21 +589,19 @@ impl DownloadEngine {
             ControlSignal::Running => {}
         }
 
-        // Merge .part files into final destination, but verify integrity
-        // BEFORE deleting .part files so we can recover on mismatch.
+        // Merge .part files into final destination
         let latest_segs = self.storage.list_segments(&job.id).await?;
-        let actual_len = merge_part_files(&job.destination, &latest_segs).await?;
+        merge_part_files(&job.destination, &latest_segs).await?;
+
+        let meta = fs::metadata(&job.destination).await?;
+        let actual_len = meta.len();
         if let Some(expected) = job.total_bytes {
             if expected > 0 && actual_len != expected {
-                // Integrity failed: keep .part files for recovery, report error.
                 return Err(DownloadError::Other(format!(
                     "Integrity check failed: expected {expected} bytes, got {actual_len} bytes"
                 )));
             }
         }
-        // Integrity OK: now clean up .part files.
-        cleanup_part_files(&job.destination, &latest_segs).await;
-
         job.total_bytes = Some(actual_len);
         job.downloaded_bytes = actual_len;
         job.eta_seconds = Some(0);
@@ -659,7 +656,7 @@ async fn download_segment(
             Err(DownloadError::Network(network_engine::NetworkError::Http(_)))
                 if attempt < MAX_RETRIES =>
             {
-                tokio::time::sleep(backoff_duration(attempt + 1)).await;
+                tokio::time::sleep(backoff_duration(attempt)).await;
             }
             Err(e) => return Err(e),
         }
@@ -680,8 +677,17 @@ async fn download_segment_once(
     total_counter: &Arc<AtomicU64>,
     ctrl_rx: &mut watch::Receiver<ControlSignal>,
 ) -> Result<(), DownloadError> {
+    let ppath = part_path(dest, seg.segment_index);
     if let Some(end) = seg.end_byte {
-        if seg.start_byte + seg.downloaded_bytes > end {
+        let expected_len = end - seg.start_byte + 1;
+        if seg.downloaded_bytes >= expected_len {
+            if seg.downloaded_bytes > expected_len {
+                if let Ok(f) = OpenOptions::new().write(true).open(&ppath).await {
+                    let _ = f.set_len(expected_len).await;
+                }
+                total_counter.fetch_sub(seg.downloaded_bytes - expected_len, Ordering::Relaxed);
+                seg.downloaded_bytes = expected_len;
+            }
             seg.done = true;
             storage
                 .update_segment_progress(download_id, seg.segment_index, seg.downloaded_bytes, true)
@@ -712,34 +718,12 @@ async fn download_segment_once(
         ));
     }
 
-    // Validate Content-Range start byte on 206 responses
-    if status == StatusCode::PARTIAL_CONTENT {
-        if let Some(cr) = resp.headers().get(reqwest::header::CONTENT_RANGE) {
-            if let Ok(cr_str) = cr.to_str() {
-                // Format: "bytes start-end/total" or "bytes start-*/total"
-                if let Some(rest) = cr_str.strip_prefix("bytes ") {
-                    if let Some(dash) = rest.find('-') {
-                        let start_str = &rest[..dash];
-                        if let Ok(cr_start) = start_str.trim().parse::<u64>() {
-                            if cr_start != range_start {
-                                return Err(DownloadError::Other(format!(
-                                    "Content-Range start mismatch: expected {range_start}, got {cr_start}"
-                                )));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     let append = status == StatusCode::PARTIAL_CONTENT && seg.downloaded_bytes > 0;
     if !append && seg.downloaded_bytes > 0 {
         total_counter.fetch_sub(seg.downloaded_bytes, Ordering::Relaxed);
         seg.downloaded_bytes = 0;
     }
 
-    let ppath = part_path(dest, seg.segment_index);
     let raw_file = if append {
         OpenOptions::new()
             .create(true)
@@ -786,25 +770,29 @@ async fn download_segment_once(
             chunk_opt = stream.next() => {
                 match chunk_opt {
                     Some(Ok(bytes)) => {
-                        // Make speed limiting responsive to pause/cancel
-                        tokio::select! {
-                            _ = speed_limiter.acquire(bytes.len()) => {}
-                            _ = ctrl_rx.changed() => {
-                                if *ctrl_rx.borrow() != ControlSignal::Running {
-                                    file.flush().await?;
-                                    storage
-                                        .update_segment_progress(download_id, seg.segment_index, seg.downloaded_bytes, false)
-                                        .await?;
-                                    return Ok(());
-                                }
+                        let mut slice = &bytes[..];
+                        let mut hit_end = false;
+                        if let Some(end) = seg.end_byte {
+                            let expected_len = end - seg.start_byte + 1;
+                            let remaining = expected_len.saturating_sub(seg.downloaded_bytes);
+                            if remaining == 0 {
+                                break;
+                            }
+                            if (slice.len() as u64) >= remaining {
+                                slice = &slice[..remaining as usize];
+                                hit_end = true;
                             }
                         }
-                        file.write_all(&bytes).await?;
-                        let len = bytes.len() as u64;
+                        speed_limiter.acquire(slice.len()).await;
+                        file.write_all(slice).await?;
+                        let len = slice.len() as u64;
                         seg.downloaded_bytes += len;
                         since_flush += len;
                         total_counter.fetch_add(len, Ordering::Relaxed);
 
+                        if hit_end {
+                            break;
+                        }
                         if since_flush >= 2 * 1024 * 1024 {
                             since_flush = 0;
                             storage
@@ -826,25 +814,6 @@ async fn download_segment_once(
     }
 
     file.flush().await?;
-    // On premature EOF (stream ended before reaching end_byte), do NOT mark done:
-    // the segment is incomplete and must be re-downloaded on resume.
-    if let Some(end) = seg.end_byte {
-        let expected_end = end + 1;
-        let actual_end = seg.start_byte + seg.downloaded_bytes;
-        if actual_end < expected_end {
-            storage
-                .update_segment_progress(
-                    download_id,
-                    seg.segment_index,
-                    seg.downloaded_bytes,
-                    false,
-                )
-                .await?;
-            return Err(DownloadError::Other(format!(
-                "Premature EOF: expected {expected_end} bytes, got {actual_end} bytes"
-            )));
-        }
-    }
     storage
         .update_segment_progress(download_id, seg.segment_index, seg.downloaded_bytes, true)
         .await?;
@@ -855,16 +824,17 @@ fn part_path(dest: &str, segment_index: i64) -> PathBuf {
     PathBuf::from(format!("{dest}.part{segment_index}"))
 }
 
-async fn merge_part_files(dest: &str, segments: &[SegmentRecord]) -> Result<u64, std::io::Error> {
+async fn merge_part_files(dest: &str, segments: &[SegmentRecord]) -> Result<(), std::io::Error> {
     if segments.len() == 1 {
         let single = part_path(dest, segments[0].segment_index);
-        if fs::try_exists(&single).await.unwrap_or(false) {
-            let meta = fs::metadata(&single).await?;
-            let len = meta.len();
-            fs::rename(&single, dest).await?;
-            return Ok(len);
+        if !fs::try_exists(&single).await.unwrap_or(false) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("missing segment file: {}", single.display()),
+            ));
         }
-        return Ok(0);
+        fs::rename(&single, dest).await?;
+        return Ok(());
     }
 
     let raw_out = OpenOptions::new()
@@ -874,17 +844,16 @@ async fn merge_part_files(dest: &str, segments: &[SegmentRecord]) -> Result<u64,
         .open(dest)
         .await?;
     let mut out = BufWriter::with_capacity(2 * 1024 * 1024, raw_out);
-    let mut total_len: u64 = 0;
 
     for seg in segments {
         let p = part_path(dest, seg.segment_index);
         let mut inp = BufReader::with_capacity(2 * 1024 * 1024, fs::File::open(&p).await?);
-        let n = tokio::io::copy(&mut inp, &mut out).await?;
-        total_len += n;
+        tokio::io::copy(&mut inp, &mut out).await?;
     }
     out.flush().await?;
 
-    Ok(total_len)
+    cleanup_part_files(dest, segments).await;
+    Ok(())
 }
 
 async fn cleanup_part_files(dest: &str, segments: &[SegmentRecord]) {
@@ -931,10 +900,6 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-
-    fn init_test_env() {
-        std::env::set_var("ADM_ALLOW_LOCALHOST", "1");
-    }
 
     async fn spawn_test_server(
         payload: Arc<Vec<u8>>,
@@ -1024,7 +989,6 @@ mod tests {
 
     #[tokio::test]
     async fn downloads_multipart_and_verifies_bytes() {
-        init_test_env();
         let tmp_dir = std::env::temp_dir().join(format!("adm-dl-{}", Uuid::new_v4()));
         fs::create_dir_all(&tmp_dir).await.unwrap();
         let db_path = tmp_dir.join("test.db");
@@ -1066,7 +1030,6 @@ mod tests {
 
     #[tokio::test]
     async fn falls_back_to_single_connection_without_range() {
-        init_test_env();
         let tmp_dir = std::env::temp_dir().join(format!("adm-single-{}", Uuid::new_v4()));
         fs::create_dir_all(&tmp_dir).await.unwrap();
         let db_path = tmp_dir.join("test.db");
@@ -1108,7 +1071,6 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_unsafe_resume_when_etag_changes() {
-        init_test_env();
         let tmp_dir = std::env::temp_dir().join(format!("adm-etag-{}", Uuid::new_v4()));
         fs::create_dir_all(&tmp_dir).await.unwrap();
         let db_path = tmp_dir.join("test.db");

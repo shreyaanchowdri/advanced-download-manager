@@ -1,8 +1,13 @@
 use shared_types::{
     infer_category, AppSettings, DownloadPriority, DownloadProgress, DownloadStatus,
 };
-use sqlx::{sqlite::SqliteConnectOptions, sqlite::SqlitePoolOptions, Row, SqlitePool};
+use sqlx::{
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
+    Row, SqlitePool,
+};
 use std::path::Path;
+use std::str::FromStr;
+use std::time::Duration;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -47,32 +52,18 @@ impl StorageRepository {
         if let Some(parent) = db_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let opts = SqliteConnectOptions::new()
-            .filename(db_path)
-            .create_if_missing(true);
+        let url = format!("sqlite:{}?mode=rwc", db_path.display());
+        let connect_opts = SqliteConnectOptions::from_str(&url)?
+            .create_if_missing(true)
+            .foreign_keys(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
+            .busy_timeout(Duration::from_secs(5));
         let pool = SqlitePoolOptions::new()
             .max_connections(5)
-            .connect_with(opts)
+            .connect_with(connect_opts)
             .await?;
-        sqlx::query("PRAGMA foreign_keys = ON;")
-            .execute(&pool)
-            .await?;
-        sqlx::query("PRAGMA journal_mode = WAL;")
-            .execute(&pool)
-            .await?;
-        sqlx::query("PRAGMA synchronous = NORMAL;")
-            .execute(&pool)
-            .await?;
-        if let Err(err) = sqlx::migrate!("./migrations").run(&pool).await {
-            if matches!(err, sqlx::migrate::MigrateError::VersionMismatch(_)) {
-                sqlx::query("DROP TABLE IF EXISTS _sqlx_migrations;")
-                    .execute(&pool)
-                    .await?;
-                sqlx::migrate!("./migrations").run(&pool).await?;
-            } else {
-                return Err(err.into());
-            }
-        }
+        sqlx::migrate!("./migrations").run(&pool).await?;
         Ok(Self { pool })
     }
 
@@ -86,6 +77,10 @@ impl StorageRepository {
             )
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
+                filename = excluded.filename,
+                destination = excluded.destination,
+                connections = excluded.connections,
+                priority = excluded.priority,
                 downloaded_bytes = excluded.downloaded_bytes,
                 total_bytes = excluded.total_bytes,
                 status = excluded.status,
@@ -97,8 +92,8 @@ impl StorageRepository {
         .bind(&item.url)
         .bind(&item.filename)
         .bind(&item.destination)
-        .bind(u64_to_i64(item.downloaded_bytes))
-        .bind(item.total_bytes.map(u64_to_i64))
+        .bind(item.downloaded_bytes as i64)
+        .bind(item.total_bytes.map(|v| v as i64))
         .bind(item.connections as i64)
         .bind(item.priority as i64)
         .bind(item.status.as_str())
@@ -166,9 +161,9 @@ impl StorageRepository {
             )
             .bind(download_id)
             .bind(seg.segment_index)
-            .bind(u64_to_i64(seg.start_byte))
-            .bind(seg.end_byte.map(u64_to_i64))
-            .bind(u64_to_i64(seg.downloaded_bytes))
+            .bind(seg.start_byte as i64)
+            .bind(seg.end_byte.map(|v| v as i64))
+            .bind(seg.downloaded_bytes as i64)
             .bind(if seg.done { 1 } else { 0 })
             .execute(&mut *tx)
             .await?;
@@ -187,7 +182,7 @@ impl StorageRepository {
         sqlx::query(
             "UPDATE download_segments SET downloaded_bytes = ?, done = ? WHERE download_id = ? AND segment_index = ?",
         )
-        .bind(u64_to_i64(downloaded_bytes))
+        .bind(downloaded_bytes as i64)
         .bind(if done { 1 } else { 0 })
         .bind(download_id)
         .bind(segment_index)
@@ -320,57 +315,16 @@ impl StorageRepository {
             ),
             ("proxy_url", settings.proxy_url.clone().unwrap_or_default()),
         ];
-        let mut tx = self.pool.begin().await?;
         for (k, v) in pairs {
             sqlx::query(
                 "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             )
             .bind(k)
             .bind(v)
-            .execute(&mut *tx)
-            .await?;
-        }
-        tx.commit().await?;
-        Ok(())
-    }
-
-    pub async fn add_history(&self, url: &str) -> Result<(), StorageError> {
-        let trimmed = url.trim();
-        if trimmed.is_empty() {
-            return Ok(());
-        }
-        // Remove existing entry if present, then insert at front
-        sqlx::query("DELETE FROM history WHERE url = ?")
-            .bind(trimmed)
             .execute(&self.pool)
             .await?;
-        sqlx::query("INSERT INTO history (url, created_at) VALUES (?, ?)")
-            .bind(trimmed)
-            .bind(chrono_now_ms())
-            .execute(&self.pool)
-            .await?;
-        // Keep only last 50 entries
-        let rows = sqlx::query("SELECT id FROM history ORDER BY created_at DESC")
-            .fetch_all(&self.pool)
-            .await?;
-        if rows.len() > 50 {
-            let to_delete = &rows[50..];
-            for row in to_delete {
-                let id: i64 = row.get("id");
-                sqlx::query("DELETE FROM history WHERE id = ?")
-                    .bind(id)
-                    .execute(&self.pool)
-                    .await?;
-            }
         }
         Ok(())
-    }
-
-    pub async fn get_history(&self) -> Result<Vec<String>, StorageError> {
-        let rows = sqlx::query("SELECT url FROM history ORDER BY created_at DESC")
-            .fetch_all(&self.pool)
-            .await?;
-        Ok(rows.iter().map(|r| r.get::<String, _>("url")).collect())
     }
 
     pub async fn upsert_saved_torrent(&self, t: &SavedTorrent) -> Result<(), StorageError> {
@@ -380,6 +334,7 @@ impl StorageRepository {
             VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(info_hash) DO UPDATE SET
                 name = excluded.name,
+                destination = excluded.destination,
                 status = excluded.status
             "#,
         )
@@ -415,6 +370,102 @@ impl StorageRepository {
     pub async fn delete_saved_torrent(&self, info_hash: &str) -> Result<(), StorageError> {
         sqlx::query("DELETE FROM torrents WHERE info_hash = ?")
             .bind(info_hash)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn reset_interrupted_downloads(&self) -> Result<(), StorageError> {
+        sqlx::query(
+            "UPDATE downloads SET status = 'paused', updated_at = ? WHERE status IN ('downloading', 'connecting')",
+        )
+        .bind(chrono_now_ms())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn save_download_headers(
+        &self,
+        download_id: &str,
+        headers_json: &str,
+    ) -> Result<(), StorageError> {
+        sqlx::query(
+            "INSERT INTO download_headers (download_id, headers_json) VALUES (?, ?) ON CONFLICT(download_id) DO UPDATE SET headers_json = excluded.headers_json",
+        )
+        .bind(download_id)
+        .bind(headers_json)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_download_headers(
+        &self,
+        download_id: &str,
+    ) -> Result<Option<String>, StorageError> {
+        let row = sqlx::query("SELECT headers_json FROM download_headers WHERE download_id = ?")
+            .bind(download_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|r| r.get("headers_json")))
+    }
+
+    pub async fn add_bookmark(&self, url: &str, title: &str) -> Result<(), StorageError> {
+        sqlx::query(
+            "INSERT INTO browser_bookmarks (url, title, created_at) VALUES (?, ?, ?) ON CONFLICT(url) DO UPDATE SET title = excluded.title",
+        )
+        .bind(url)
+        .bind(title)
+        .bind(chrono_now_ms())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_bookmarks(&self) -> Result<Vec<(String, String)>, StorageError> {
+        let rows = sqlx::query("SELECT url, title FROM browser_bookmarks ORDER BY created_at DESC")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| (r.get("url"), r.get("title")))
+            .collect())
+    }
+
+    pub async fn remove_bookmark(&self, url: &str) -> Result<(), StorageError> {
+        sqlx::query("DELETE FROM browser_bookmarks WHERE url = ?")
+            .bind(url)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn add_history(&self, url: &str, title: &str) -> Result<(), StorageError> {
+        sqlx::query(
+            "INSERT INTO browser_history (url, title, visited_at) VALUES (?, ?, ?) ON CONFLICT(url) DO UPDATE SET title = excluded.title, visited_at = excluded.visited_at",
+        )
+        .bind(url)
+        .bind(title)
+        .bind(chrono_now_ms())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_history(&self) -> Result<Vec<(String, String)>, StorageError> {
+        let rows =
+            sqlx::query("SELECT url, title FROM browser_history ORDER BY visited_at DESC LIMIT 50")
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| (r.get("url"), r.get("title")))
+            .collect())
+    }
+
+    pub async fn clear_history(&self) -> Result<(), StorageError> {
+        sqlx::query("DELETE FROM browser_history")
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -461,7 +512,7 @@ fn parse_status(raw: &str) -> DownloadStatus {
     match raw {
         "queued" => DownloadStatus::Queued,
         "connecting" => DownloadStatus::Connecting,
-        "downloading" => DownloadStatus::Paused,
+        "downloading" => DownloadStatus::Downloading,
         "paused" => DownloadStatus::Paused,
         "completed" => DownloadStatus::Completed,
         "failed" => DownloadStatus::Failed,
@@ -475,11 +526,6 @@ fn chrono_now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
-}
-
-/// Clamp a u64 to i64::MAX to avoid wrap-around on storage binding.
-fn u64_to_i64(v: u64) -> i64 {
-    v.min(i64::MAX as u64) as i64
 }
 
 #[cfg(test)]

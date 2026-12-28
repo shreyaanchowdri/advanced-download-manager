@@ -88,45 +88,57 @@ impl TorrentEngine {
             .get_or_try_init(|| async {
                 let dir = self.output_dir.read().await.clone();
                 let _ = tokio::fs::create_dir_all(&dir).await;
-                let listen = ListenerOptions {
-                    mode: ListenerMode::TcpAndUtp,
-                    enable_upnp_port_forwarding: !cfg!(target_os = "android"),
-                    ..Default::default()
-                };
-                let connect = ConnectionOptions {
-                    enable_tcp: true,
-                    peer_opts: Some(PeerConnectionOptions {
-                        connect_timeout: Some(Duration::from_secs(12)),
-                        read_write_timeout: Some(Duration::from_secs(20)),
+                let make_opts = |dht| {
+                    let listen = ListenerOptions {
+                        mode: ListenerMode::TcpAndUtp,
+                        enable_upnp_port_forwarding: !cfg!(target_os = "android"),
                         ..Default::default()
-                    }),
-                    ..Default::default()
+                    };
+                    let connect = ConnectionOptions {
+                        enable_tcp: true,
+                        peer_opts: Some(PeerConnectionOptions {
+                            connect_timeout: Some(Duration::from_secs(12)),
+                            read_write_timeout: Some(Duration::from_secs(20)),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    };
+                    let trackers: HashSet<url::Url> = FALLBACK_TRACKERS
+                        .iter()
+                        .filter_map(|u| url::Url::parse(u).ok())
+                        .collect();
+                    SessionOptions {
+                        dht,
+                        fastresume: true,
+                        listen: Some(listen),
+                        connect: Some(connect),
+                        trackers,
+                        peer_limit: Some(300),
+                        concurrent_init_limit: Some(8),
+                        disable_local_service_discovery: cfg!(target_os = "android"),
+                        ..Default::default()
+                    }
                 };
-                let trackers: HashSet<url::Url> = FALLBACK_TRACKERS
-                    .iter()
-                    .filter_map(|u| url::Url::parse(u).ok())
-                    .collect();
-                // On Android, disable DHT to avoid "error initializing persistent DHT"
-                // caused by storage permission issues or corrupted DHT state files.
+                // On Android, use in-memory DHT (no persistent state file) to avoid
+                // "error initializing persistent DHT" from storage permission issues or
+                // corrupted DHT state files. Fall back to DHT disabled if that also fails.
                 let dht_config = if cfg!(target_os = "android") {
-                    None
+                    Some(DhtSessionConfig {
+                        persistence: None,
+                        ..Default::default()
+                    })
                 } else {
                     Some(DhtSessionConfig::default())
                 };
-                let opts = SessionOptions {
-                    dht: dht_config,
-                    fastresume: true,
-                    listen: Some(listen),
-                    connect: Some(connect),
-                    trackers,
-                    peer_limit: Some(300),
-                    concurrent_init_limit: Some(8),
-                    disable_local_service_discovery: cfg!(target_os = "android"),
-                    ..Default::default()
-                };
-                Session::new_with_opts(dir, opts)
-                    .await
-                    .map_err(|e| TorrentError::Session(e.to_string()))
+                match Session::new_with_opts(dir.clone(), make_opts(dht_config)).await {
+                    Ok(s) => Ok(s),
+                    Err(e) if cfg!(target_os = "android") => {
+                        Session::new_with_opts(dir, make_opts(None))
+                            .await
+                            .map_err(|e2| TorrentError::Session(format!("{e}; fallback: {e2}")))
+                    }
+                    Err(e) => Err(TorrentError::Session(e.to_string())),
+                }
             })
             .await
     }
@@ -202,6 +214,8 @@ impl TorrentEngine {
             downloaded_bytes: dl,
             total_bytes: total,
             speed_bytes_per_second: 0,
+            upload_speed_bytes_per_second: 0,
+            peers_connected: 0,
             percentage: pct,
             status: format!("{:?}", stats.state).to_lowercase(),
             error: stats.error,
@@ -228,6 +242,16 @@ impl TorrentEngine {
                         .as_ref()
                         .map(|l| (l.download_speed.mbps * 125_000.0) as u64)
                         .unwrap_or(0);
+                    let upload_bps = stats
+                        .live
+                        .as_ref()
+                        .map(|l| (l.upload_speed.mbps * 125_000.0) as u64)
+                        .unwrap_or(0);
+                    let peers = stats
+                        .live
+                        .as_ref()
+                        .map(|l| l.snapshot.peer_stats.live)
+                        .unwrap_or(0);
                     TorrentProgress {
                         id,
                         name: handle.name().unwrap_or_else(|| "Torrent".into()),
@@ -235,6 +259,8 @@ impl TorrentEngine {
                         downloaded_bytes: dl,
                         total_bytes: total,
                         speed_bytes_per_second: speed_bps,
+                        upload_speed_bytes_per_second: upload_bps,
+                        peers_connected: peers as usize,
                         percentage: pct,
                         status: if stats.finished {
                             "completed".into()
@@ -250,7 +276,10 @@ impl TorrentEngine {
     }
 
     pub async fn pause_torrent(&self, id: usize) -> Result<(), TorrentError> {
-        let session = self.get_session().await?;
+        let session = self
+            .session
+            .get()
+            .ok_or_else(|| TorrentError::Session(format!("torrent {id} not found")))?;
         let handle = session
             .get(id.into())
             .ok_or_else(|| TorrentError::Session(format!("torrent {id} not found")))?;
@@ -261,7 +290,10 @@ impl TorrentEngine {
     }
 
     pub async fn resume_torrent(&self, id: usize) -> Result<(), TorrentError> {
-        let session = self.get_session().await?;
+        let session = self
+            .session
+            .get()
+            .ok_or_else(|| TorrentError::Session(format!("torrent {id} not found")))?;
         let handle = session
             .get(id.into())
             .ok_or_else(|| TorrentError::Session(format!("torrent {id} not found")))?;
@@ -271,10 +303,90 @@ impl TorrentEngine {
             .map_err(|e| TorrentError::Session(e.to_string()))
     }
 
+    pub async fn pause_all(&self) -> Result<(), TorrentError> {
+        let Some(session) = self.session.get() else {
+            return Ok(());
+        };
+        let handles: Vec<_> = session.with_torrents(|t| t.map(|(_, h)| h.clone()).collect());
+        for h in handles {
+            let _ = session.pause(&h).await;
+        }
+        Ok(())
+    }
+
+    pub async fn resume_all(&self) -> Result<(), TorrentError> {
+        let Some(session) = self.session.get() else {
+            return Ok(());
+        };
+        let handles: Vec<_> = session.with_torrents(|t| t.map(|(_, h)| h.clone()).collect());
+        for h in handles {
+            let _ = session.unpause(&h).await;
+        }
+        Ok(())
+    }
+
     pub async fn delete_torrent(&self, id: usize, delete_files: bool) -> Result<(), TorrentError> {
-        let session = self.get_session().await?;
+        let session = self
+            .session
+            .get()
+            .ok_or_else(|| TorrentError::Session(format!("torrent {id} not found")))?;
         session
             .delete(id.into(), delete_files)
+            .await
+            .map_err(|e| TorrentError::Session(e.to_string()))
+    }
+
+    pub async fn list_torrent_files(
+        &self,
+        id: usize,
+    ) -> Result<Vec<shared_types::TorrentFileInfo>, TorrentError> {
+        let session = self
+            .session
+            .get()
+            .ok_or_else(|| TorrentError::Session(format!("torrent {id} not found")))?;
+        let handle = session
+            .get(id.into())
+            .ok_or_else(|| TorrentError::Session(format!("torrent {id} not found")))?;
+        let only_files = handle.only_files();
+        let files = handle
+            .with_metadata(|meta| {
+                meta.info
+                    .iter_file_details()
+                    .enumerate()
+                    .map(|(idx, f)| {
+                        let name = f.filename.to_string();
+                        let included = only_files
+                            .as_ref()
+                            .map(|s| s.contains(&idx))
+                            .unwrap_or(true);
+                        shared_types::TorrentFileInfo {
+                            index: idx,
+                            name,
+                            length: f.len,
+                            included,
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .map_err(|_| TorrentError::Session("Torrent metadata not ready yet".into()))?;
+        Ok(files)
+    }
+
+    pub async fn set_torrent_selected_files(
+        &self,
+        id: usize,
+        indices: Vec<usize>,
+    ) -> Result<(), TorrentError> {
+        let session = self
+            .session
+            .get()
+            .ok_or_else(|| TorrentError::Session(format!("torrent {id} not found")))?;
+        let handle = session
+            .get(id.into())
+            .ok_or_else(|| TorrentError::Session(format!("torrent {id} not found")))?;
+        let set: HashSet<usize> = indices.into_iter().collect();
+        session
+            .update_only_files(&handle, &set)
             .await
             .map_err(|e| TorrentError::Session(e.to_string()))
     }

@@ -44,9 +44,18 @@ export interface TorrentProgress {
   downloadedBytes: number;
   totalBytes: number;
   speedBytesPerSecond: number;
+  uploadSpeedBytesPerSecond?: number;
+  peersConnected?: number;
   percentage: number;
   status: string;
   error?: string;
+}
+
+export interface TorrentFileInfo {
+  index: number;
+  name: string;
+  length: number;
+  included: boolean;
 }
 
 export interface AppSettings {

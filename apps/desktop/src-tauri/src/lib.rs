@@ -1,10 +1,8 @@
 use download_engine::DownloadEngine;
-#[cfg(target_os = "android")]
-use futures_util::StreamExt;
-
 use media_engine::{
-    analyze_media_url, download_and_mux_with_ffmpeg, download_hls_to_file, extract_browse_result,
-    scan_page_links, BrowsePageResult, MediaAnalysis, MediaKind, ProtectionStatus, ScannedLink,
+    analyze_media_url, download_and_mux_with_ffmpeg, download_dash_to_file, download_hls_to_file,
+    extract_browse_result, scan_page_links, BrowsePageResult, MediaAnalysis, MediaKind,
+    ProtectionStatus, ScannedLink,
 };
 use security::{safe_destination_path, validate_download_url};
 use shared_types::{
@@ -114,13 +112,132 @@ async fn list_downloads(state: State<'_, AppState>) -> Result<Vec<DownloadProgre
 
 #[tauri::command]
 async fn delete_download(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    let _ = state.engine.cancel_download(&id).await;
     state
         .engine
-        .storage
         .delete_download(&id)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn pause_all_transfers(state: State<'_, AppState>) -> Result<(), String> {
+    let _ = state.engine.pause_all().await;
+    let _ = state.torrents.pause_all().await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn resume_all_transfers(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    if let Ok(list) = state.engine.storage.list_downloads().await {
+        for job in list {
+            if matches!(job.status, DownloadStatus::Paused | DownloadStatus::Failed) {
+                spawn_download_task(app.clone(), Arc::clone(&state.engine), job.id);
+            }
+        }
+    }
+    let _ = state.torrents.resume_all().await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn clear_completed_downloads(state: State<'_, AppState>) -> Result<(), String> {
+    state
+        .engine
+        .clear_completed()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_bookmarks(state: State<'_, AppState>) -> Result<Vec<(String, String)>, String> {
+    state
+        .engine
+        .storage
+        .list_bookmarks()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn add_bookmark(
+    state: State<'_, AppState>,
+    url: String,
+    title: String,
+) -> Result<(), String> {
+    state
+        .engine
+        .storage
+        .add_bookmark(&url, &title)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn remove_bookmark(state: State<'_, AppState>, url: String) -> Result<(), String> {
+    state
+        .engine
+        .storage
+        .remove_bookmark(&url)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_history(state: State<'_, AppState>) -> Result<Vec<(String, String)>, String> {
+    state
+        .engine
+        .storage
+        .list_history()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn add_history(state: State<'_, AppState>, url: String, title: String) -> Result<(), String> {
+    state
+        .engine
+        .storage
+        .add_history(&url, &title)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn clear_history(state: State<'_, AppState>) -> Result<(), String> {
+    state
+        .engine
+        .storage
+        .clear_history()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn open_external_url(url: String) -> Result<(), String> {
+    let parsed = validate_download_url(&url).map_err(|e| e.to_string())?;
+    let u = parsed.to_string();
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", &u])
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "android")]
+    {
+        std::process::Command::new("am")
+            .args(["start", "-a", "android.intent.action.VIEW", "-d", &u])
+            .spawn()
+            .map_err(|e| format!("Failed to open external browser: {e}"))?;
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "android")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&u)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -170,7 +287,7 @@ async fn download_media(
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or(filename);
 
-    let job = DownloadProgress {
+    let mut job = DownloadProgress {
         id: uuid::Uuid::new_v4().to_string(),
         url: video_url.clone(),
         filename: final_name.clone(),
@@ -196,126 +313,93 @@ async fn download_media(
     let _ = app.emit("download-progress", job.clone());
 
     let storage = state.engine.storage.clone();
+    let engine_ref = Arc::clone(&state.engine);
     let app_bg = app.clone();
-    #[cfg(target_os = "android")]
-    let engine = state.engine.clone();
-    let job_for_spawn = job.clone();
-    let video_url_spawn = video_url.clone();
-    let dest_spawn = dest.clone();
     tauri::async_runtime::spawn(async move {
         #[cfg(target_os = "android")]
         {
-            let client = engine.network_client().await;
-            // Android: download directly without FFmpeg muxing
-            let result = async {
-                // Check if it's an HLS stream
-                let low = video_url_spawn.to_lowercase();
-                if low.contains(".m3u8") || low.contains("mpegurl") {
-                    return download_hls_to_file(
-                        &client,
-                        &video_url_spawn,
-                        &dest_spawn,
-                        |bytes, done, total| {
-                            let mut j = job_for_spawn.clone();
-                            j.downloaded_bytes = bytes;
-                            j.percentage = Some((done as f64 / total.max(1) as f64) * 100.0);
-                            let _ = app_bg.emit("download-progress", j);
-                        },
-                    )
-                    .await;
-                }
-                // Direct file download
-                let resp = client
-                    .get_range_with_headers(&video_url_spawn, None, None)
-                    .await
-                    .map_err(|e| media_engine::MediaError::Ffmpeg(e.to_string()))?;
-                if !resp.status().is_success() {
-                    return Err(media_engine::MediaError::Ffmpeg(format!(
-                        "HTTP {}",
-                        resp.status()
-                    )));
-                }
-                let mut file = tokio::fs::File::create(&dest_spawn)
-                    .await
-                    .map_err(|e| media_engine::MediaError::Io(e))?;
-                use tokio::io::AsyncWriteExt;
-                let mut stream = resp.bytes_stream();
-                let mut total: u64 = 0;
-                while let Some(chunk) = stream.next().await {
-                    match chunk {
-                        Ok(bytes) => {
-                            file.write_all(&bytes)
-                                .await
-                                .map_err(|e| media_engine::MediaError::Io(e))?;
-                            total += bytes.len() as u64;
-                            let mut j = job_for_spawn.clone();
-                            j.downloaded_bytes = total;
-                            j.total_bytes = Some(total);
-                            j.percentage = Some(100.0);
-                            let _ = app_bg.emit("download-progress", j);
-                        }
-                        Err(e) => {
-                            return Err(media_engine::MediaError::Ffmpeg(e.to_string()));
-                        }
+            let _ = audio_url;
+            let client = engine_ref.network_client().await;
+            let mut last_emit = std::time::Instant::now();
+            let start_time = std::time::Instant::now();
+            let lower_v = video_url.to_lowercase();
+            if !lower_v.contains(".mpd") && !lower_v.contains(".m3u8") {
+                let _ = storage.upsert_download(&job).await;
+                let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel();
+                let app_p = app_bg.clone();
+                tokio::spawn(async move {
+                    while let Some(p) = prx.recv().await {
+                        let _ = app_p.emit("download-progress", p);
                     }
-                }
-                file.flush()
-                    .await
-                    .map_err(|e| media_engine::MediaError::Io(e))?;
-                Ok(total)
+                });
+                let _ = engine_ref.run_download(&job.id, Some(ptx)).await;
+                return;
+            }
+            let res = if lower_v.contains(".mpd") {
+                download_dash_to_file(&client, &video_url, &dest, |bytes, done, total| {
+                    if last_emit.elapsed().as_millis() >= 400 || done == total {
+                        last_emit = std::time::Instant::now();
+                        let secs = start_time.elapsed().as_secs_f64().max(0.2);
+                        job.downloaded_bytes = bytes;
+                        job.speed_bytes_per_second = (bytes as f64 / secs) as u64;
+                        job.percentage = Some((done as f64 / total.max(1) as f64) * 100.0);
+                        let _ = app_bg.emit("download-progress", job.clone());
+                    }
+                })
+                .await
+            } else {
+                download_hls_to_file(&client, &video_url, &dest, |bytes, done, total| {
+                    if last_emit.elapsed().as_millis() >= 400 || done == total {
+                        last_emit = std::time::Instant::now();
+                        let secs = start_time.elapsed().as_secs_f64().max(0.2);
+                        job.downloaded_bytes = bytes;
+                        job.speed_bytes_per_second = (bytes as f64 / secs) as u64;
+                        job.percentage = Some((done as f64 / total.max(1) as f64) * 100.0);
+                        let _ = app_bg.emit("download-progress", job.clone());
+                    }
+                })
+                .await
             };
-            match result.await {
+            match res {
                 Ok(total_bytes) => {
-                    let mut j = job_for_spawn.clone();
-                    j.total_bytes = Some(total_bytes);
-                    j.downloaded_bytes = total_bytes;
-                    j.percentage = Some(100.0);
-                    j.status = DownloadStatus::Completed;
-                    let _ = storage.upsert_download(&j).await;
-                    let _ = app_bg.emit("download-progress", j);
+                    job.total_bytes = Some(total_bytes);
+                    job.downloaded_bytes = total_bytes;
+                    job.percentage = Some(100.0);
+                    job.status = DownloadStatus::Completed;
                 }
                 Err(e) => {
-                    let mut j = job_for_spawn.clone();
-                    j.status = DownloadStatus::Failed;
-                    j.error = Some(e.to_string());
-                    let _ = storage.upsert_download(&j).await;
-                    let _ = app_bg.emit("download-progress", j);
+                    job.status = DownloadStatus::Failed;
+                    job.error = Some(e.to_string());
                 }
             }
         }
-
         #[cfg(not(target_os = "android"))]
         {
-            let audio_url_spawn = audio_url.clone();
-            let protection_status_spawn = protection_status;
+            let _ = engine_ref;
             match download_and_mux_with_ffmpeg(
-                &video_url_spawn,
-                audio_url_spawn.as_deref(),
-                &dest_spawn,
-                protection_status_spawn,
+                &video_url,
+                audio_url.as_deref(),
+                &dest,
+                protection_status,
             )
             .await
             {
                 Ok(()) => {
-                    if let Ok(meta) = tokio::fs::metadata(&dest_spawn).await {
-                        let mut j = job_for_spawn.clone();
-                        j.total_bytes = Some(meta.len());
-                        j.downloaded_bytes = meta.len();
-                        j.percentage = Some(100.0);
-                        j.status = DownloadStatus::Completed;
-                        let _ = storage.upsert_download(&j).await;
-                        let _ = app_bg.emit("download-progress", j);
+                    if let Ok(meta) = tokio::fs::metadata(&dest).await {
+                        job.total_bytes = Some(meta.len());
+                        job.downloaded_bytes = meta.len();
                     }
+                    job.percentage = Some(100.0);
+                    job.status = DownloadStatus::Completed;
                 }
                 Err(e) => {
-                    let mut j = job_for_spawn.clone();
-                    j.status = DownloadStatus::Failed;
-                    j.error = Some(e.to_string());
-                    let _ = storage.upsert_download(&j).await;
-                    let _ = app_bg.emit("download-progress", j);
+                    job.status = DownloadStatus::Failed;
+                    job.error = Some(e.to_string());
                 }
             }
         }
+        let _ = storage.upsert_download(&job).await;
+        let _ = app_bg.emit("download-progress", job);
     });
 
     Ok(dest_str)
@@ -349,7 +433,7 @@ async fn search_or_browse(
     state: State<'_, AppState>,
     input: String,
 ) -> Result<BrowsePageResult, String> {
-    // Magnet URLs are not searchable - return empty result
+    // Magnet URLs are not searchable - return empty result instead of a validation error
     if input.trim().to_lowercase().starts_with("magnet:?") {
         return Ok(BrowsePageResult {
             final_url: input.clone(),
@@ -387,12 +471,24 @@ async fn add_torrent(
 
     let torrents = Arc::clone(&state.torrents);
     let storage = state.engine.storage.clone();
+    let pending_ref = Arc::clone(&state.pending_torrents);
+    let pending_key = uuid::Uuid::new_v4().to_string();
+    let pending_key_bg = pending_key.clone();
+    {
+        let mut p = state.pending_torrents.lock().await;
+        p.push((pending_key, "Fetching torrent metadata...".into()));
+    }
     let src_bg = source.clone();
     let dest_bg = dest.clone();
     let app_bg = app.clone();
 
     tauri::async_runtime::spawn(async move {
-        match torrents.add_torrent_to_dir(&src_bg, Some(&dest_bg)).await {
+        let res = torrents.add_torrent_to_dir(&src_bg, Some(&dest_bg)).await;
+        {
+            let mut p = pending_ref.lock().await;
+            p.retain(|(k, _)| k != &pending_key_bg);
+        }
+        match res {
             Ok(progress) => {
                 let _ = storage
                     .upsert_saved_torrent(&SavedTorrent {
@@ -411,12 +507,14 @@ async fn add_torrent(
     });
 
     Ok(TorrentProgress {
-        id: 0,
+        id: usize::MAX,
         name: "Fetching torrent metadata...".into(),
         info_hash: String::new(),
         downloaded_bytes: 0,
         total_bytes: 0,
         speed_bytes_per_second: 0,
+        upload_speed_bytes_per_second: 0,
+        peers_connected: 0,
         percentage: 0.0,
         status: "initializing".into(),
         error: None,
@@ -431,16 +529,18 @@ async fn list_torrents(state: State<'_, AppState>) -> Result<Vec<TorrentProgress
         .await
         .map_err(|e| e.to_string())?;
     let pending = state.pending_torrents.lock().await;
-    for (_, name) in pending.iter() {
+    for (idx, (_, name)) in pending.iter().enumerate() {
         list.insert(
             0,
             TorrentProgress {
-                id: 0,
+                id: usize::MAX - idx,
                 name: name.clone(),
                 info_hash: String::new(),
                 downloaded_bytes: 0,
                 total_bytes: 0,
                 speed_bytes_per_second: 0,
+                upload_speed_bytes_per_second: 0,
+                peers_connected: 0,
                 percentage: 0.0,
                 status: "initializing".into(),
                 error: None,
@@ -474,18 +574,44 @@ async fn delete_torrent(
     id: usize,
     delete_files: bool,
 ) -> Result<(), String> {
-    if let Ok(list) = state.torrents.list_torrents().await {
-        if let Some(item) = list.into_iter().find(|t| t.id == id) {
-            let _ = state
-                .engine
-                .storage
-                .delete_saved_torrent(&item.info_hash)
-                .await;
-        }
-    }
+    let info_hash = state
+        .torrents
+        .list_torrents()
+        .await
+        .ok()
+        .and_then(|list| list.into_iter().find(|t| t.id == id).map(|t| t.info_hash));
     state
         .torrents
         .delete_torrent(id, delete_files)
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Some(ih) = info_hash {
+        let _ = state.engine.storage.delete_saved_torrent(&ih).await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn list_torrent_files(
+    state: State<'_, AppState>,
+    id: usize,
+) -> Result<Vec<shared_types::TorrentFileInfo>, String> {
+    state
+        .torrents
+        .list_torrent_files(id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_torrent_selected_files(
+    state: State<'_, AppState>,
+    id: usize,
+    indices: Vec<usize>,
+) -> Result<(), String> {
+    state
+        .torrents
+        .set_torrent_selected_files(id, indices)
         .await
         .map_err(|e| e.to_string())
 }
@@ -495,16 +621,21 @@ async fn push_captured_item(
     app: &AppHandle,
     item: ScannedLink,
 ) {
-    {
+    let inserted = {
         let mut guard = captured_items.lock().await;
         if !guard.iter().any(|x| x.url == item.url) {
             guard.insert(0, item.clone());
             if guard.len() > 80 {
                 guard.truncate(80);
             }
+            true
+        } else {
+            false
         }
+    };
+    if inserted {
+        let _ = app.emit("browser-media-captured", item);
     }
-    let _ = app.emit("browser-media-captured", item);
 }
 
 async fn start_capture_bridge(app: AppHandle, expected_token: String) -> u16 {
@@ -525,20 +656,33 @@ async fn start_capture_bridge(app: AppHandle, expected_token: String) -> u16 {
             let token = expected_token.clone();
             let items = Arc::clone(&captured_items);
             tokio::spawn(async move {
-                let mut buf = [0u8; 8192];
-                let Ok(n) = socket.read(&mut buf).await else {
-                    return;
-                };
-                if n == 0 {
+                let mut raw_buf = Vec::with_capacity(4096);
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let Ok(n) = socket.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    raw_buf.extend_from_slice(&tmp[..n]);
+                    if raw_buf.windows(4).any(|w| w == b"\r\n\r\n") || raw_buf.len() >= 65_536 {
+                        break;
+                    }
+                }
+                if raw_buf.is_empty() {
                     return;
                 }
-                let req = String::from_utf8_lossy(&buf[..n]);
+                let req = String::from_utf8_lossy(&raw_buf);
                 let first_line = req.lines().next().unwrap_or("");
                 let path = first_line.split_whitespace().nth(1).unwrap_or("");
                 if let Ok(parsed) = url::Url::parse(&format!("http://127.0.0.1{path}")) {
                     let mut req_token = None;
                     let mut captured_url = None;
                     let mut custom_name = None;
+                    let mut ref_hdr = None;
+                    let mut origin_hdr = None;
+                    let mut ua_hdr = None;
                     let mut blocked_flag = false;
                     let mut dl_flag = false;
                     let mut frame_flag = false;
@@ -552,6 +696,21 @@ async fn start_capture_bridge(app: AppHandle, expected_token: String) -> u16 {
                             if !trimmed.is_empty() {
                                 custom_name = Some(trimmed.to_string());
                             }
+                        } else if k == "ref" {
+                            let trimmed = v.trim();
+                            if !trimmed.is_empty() {
+                                ref_hdr = Some(trimmed.to_string());
+                            }
+                        } else if k == "origin" {
+                            let trimmed = v.trim();
+                            if !trimmed.is_empty() {
+                                origin_hdr = Some(trimmed.to_string());
+                            }
+                        } else if k == "ua" {
+                            let trimmed = v.trim();
+                            if !trimmed.is_empty() {
+                                ua_hdr = Some(trimmed.to_string());
+                            }
                         } else if k == "blocked" && v == "1" {
                             blocked_flag = true;
                         } else if k == "dl" && v == "1" {
@@ -560,34 +719,49 @@ async fn start_capture_bridge(app: AppHandle, expected_token: String) -> u16 {
                             frame_flag = true;
                         }
                     }
-                    if req_token.as_deref() == Some(token.as_str()) {
-                        if parsed.path() == "/list" {
-                            let list = items.lock().await.clone();
-                            let body = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
-                            let resp = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: http://127.0.0.1:{port}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                                body.len(),
-                                body
-                            );
-                            let _ = socket.write_all(resp.as_bytes()).await;
-                            return;
-                        }
-                        if parsed.path() == "/clear" {
-                            items.lock().await.clear();
-                            let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
-                            let _ = socket.write_all(resp.as_bytes()).await;
-                            return;
-                        }
-                        if blocked_flag {
-                            let _ = app.emit("browser-shield-blocked", 1u32);
-                        } else if let Some(target) = captured_url {
-                            let is_magnet = target.to_lowercase().starts_with("magnet:?");
-                            if is_magnet || validate_download_url(&target).is_ok() {
-                                let kind = media_engine::classify_url(&target, None);
-                                if dl_flag {
-                                    let app_dl = app.clone();
-                                    let url_dl = target.clone();
-                                    let name_dl = custom_name.clone();
+                    if req_token.as_deref() != Some(token.as_str()) {
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    if parsed.path() == "/clear" {
+                        items.lock().await.clear();
+                    } else if parsed.path() == "/list" {
+                        let list = items.lock().await.clone();
+                        let body = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                        return;
+                    } else if blocked_flag {
+                        let _ = app.emit("browser-shield-blocked", 1u32);
+                    } else if let Some(target) = captured_url {
+                        let is_magnet = target.to_lowercase().starts_with("magnet:?");
+                        if is_magnet || validate_download_url(&target).is_ok() {
+                            let kind = media_engine::classify_url(&target, None);
+                            let mut fwd_headers = std::collections::HashMap::new();
+                            if let Some(r) = ref_hdr.clone() {
+                                fwd_headers.insert("Referer".to_string(), r);
+                            }
+                            if let Some(o) = origin_hdr.clone() {
+                                fwd_headers.insert("Origin".to_string(), o);
+                            }
+                            if let Some(u) = ua_hdr.clone() {
+                                fwd_headers.insert("User-Agent".to_string(), u);
+                            }
+                            let fwd_headers_opt = if fwd_headers.is_empty() {
+                                None
+                            } else {
+                                Some(fwd_headers)
+                            };
+                            if dl_flag {
+                                let app_dl = app.clone();
+                                let url_dl = target.clone();
+                                let name_dl = custom_name.clone();
                                     tauri::async_runtime::spawn(async move {
                                         let state = app_dl.state::<AppState>();
                                         let Ok(settings) = state
@@ -649,10 +823,16 @@ async fn start_capture_bridge(app: AppHandle, expected_token: String) -> u16 {
                                             }
                                             return;
                                         }
-                                        if kind == MediaKind::Hls || low.contains(".m3u8") {
+                                        if kind == MediaKind::Hls
+                                            || kind == MediaKind::Dash
+                                            || low.contains(".m3u8")
+                                            || low.contains(".mpd")
+                                        {
+                                            let is_dash =
+                                                kind == MediaKind::Dash || low.contains(".mpd");
                                             let base_name = name_dl.unwrap_or_else(|| {
                                                 format!(
-                                                    "video_{}.ts",
+                                                    "video_{}.mp4",
                                                     uuid::Uuid::new_v4()
                                                         .to_string()
                                                         .chars()
@@ -694,32 +874,65 @@ async fn start_capture_bridge(app: AppHandle, expected_token: String) -> u16 {
                                             let storage_prog = state.engine.storage.clone();
                                             let mut last_emit = std::time::Instant::now();
                                             let start_time = std::time::Instant::now();
-                                            let res = download_hls_to_file(
-                                                &client,
-                                                &url_dl,
-                                                &dest,
-                                                |bytes, done, total| {
-                                                    if last_emit.elapsed().as_millis() >= 400
-                                                        || done == total
-                                                    {
-                                                        last_emit = std::time::Instant::now();
-                                                        let secs = start_time
-                                                            .elapsed()
-                                                            .as_secs_f64()
-                                                            .max(0.2);
-                                                        job.downloaded_bytes = bytes;
-                                                        job.speed_bytes_per_second =
-                                                            (bytes as f64 / secs) as u64;
-                                                        job.percentage = Some(
-                                                            (done as f64 / total.max(1) as f64)
-                                                                * 100.0,
-                                                        );
-                                                        let _ = app_prog
-                                                            .emit("download-progress", job.clone());
-                                                    }
-                                                },
-                                            )
-                                            .await;
+                                            let res = if is_dash {
+                                                download_dash_to_file(
+                                                    &client,
+                                                    &url_dl,
+                                                    &dest,
+                                                    |bytes, done, total| {
+                                                        if last_emit.elapsed().as_millis() >= 400
+                                                            || done == total
+                                                        {
+                                                            last_emit = std::time::Instant::now();
+                                                            let secs = start_time
+                                                                .elapsed()
+                                                                .as_secs_f64()
+                                                                .max(0.2);
+                                                            job.downloaded_bytes = bytes;
+                                                            job.speed_bytes_per_second =
+                                                                (bytes as f64 / secs) as u64;
+                                                            job.percentage = Some(
+                                                                (done as f64 / total.max(1) as f64)
+                                                                    * 100.0,
+                                                            );
+                                                            let _ = app_prog.emit(
+                                                                "download-progress",
+                                                                job.clone(),
+                                                            );
+                                                        }
+                                                    },
+                                                )
+                                                .await
+                                            } else {
+                                                download_hls_to_file(
+                                                    &client,
+                                                    &url_dl,
+                                                    &dest,
+                                                    |bytes, done, total| {
+                                                        if last_emit.elapsed().as_millis() >= 400
+                                                            || done == total
+                                                        {
+                                                            last_emit = std::time::Instant::now();
+                                                            let secs = start_time
+                                                                .elapsed()
+                                                                .as_secs_f64()
+                                                                .max(0.2);
+                                                            job.downloaded_bytes = bytes;
+                                                            job.speed_bytes_per_second =
+                                                                (bytes as f64 / secs) as u64;
+                                                            job.percentage = Some(
+                                                                (done as f64 / total.max(1) as f64)
+                                                                    * 100.0,
+                                                            );
+                                                            let _ = app_prog.emit(
+                                                                "download-progress",
+                                                                job.clone(),
+                                                            );
+                                                        }
+                                                    },
+                                                )
+                                                .await
+                                            };
                                             match res {
                                                 Ok(total_bytes) => {
                                                     job.downloaded_bytes = total_bytes;
@@ -745,9 +958,9 @@ async fn start_capture_bridge(app: AppHandle, expected_token: String) -> u16 {
                                             destination: None,
                                             connections: None,
                                             priority: None,
-                                            headers: None,
+                                            headers: fwd_headers_opt,
                                         };
-                                        if let Ok(job) = state
+                                        match state
                                             .engine
                                             .create_job(
                                                 req,
@@ -756,11 +969,16 @@ async fn start_capture_bridge(app: AppHandle, expected_token: String) -> u16 {
                                             )
                                             .await
                                         {
-                                            spawn_download_task(
-                                                app_dl.clone(),
-                                                Arc::clone(&state.engine),
-                                                job.id,
-                                            );
+                                            Ok(job) => {
+                                                spawn_download_task(
+                                                    app_dl.clone(),
+                                                    Arc::clone(&state.engine),
+                                                    job.id,
+                                                );
+                                            }
+                                            Err(e) => {
+                                                let _ = app_dl.emit("download-error", e.to_string());
+                                            }
                                         }
                                     });
                                 } else if frame_flag {
@@ -772,14 +990,11 @@ async fn start_capture_bridge(app: AppHandle, expected_token: String) -> u16 {
                                         let client = state.engine.network_client().await;
                                         if let Ok(html) = client.get_text(&frame_url).await {
                                             for found in scan_page_links(&html, &frame_url) {
-                                                if found.kind == MediaKind::Torrent {
-                                                    continue;
-                                                }
                                                 push_captured_item(&items_fr, &app_fr, found).await;
                                             }
                                         }
                                     });
-                                } else if kind != MediaKind::Torrent {
+                                } else {
                                     push_captured_item(
                                         &items,
                                         &app,
@@ -790,18 +1005,8 @@ async fn start_capture_bridge(app: AppHandle, expected_token: String) -> u16 {
                             }
                         }
                     }
-                    // Invalid or missing token: return 401 instead of 204
-                    let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\nContent-Length: 12\r\nConnection: close\r\n\r\nUnauthorized";
-                    let _ = socket.write_all(resp.as_bytes()).await;
-                    return;
-                }
                 let _ = socket
-                    .write_all(
-                        format!(
-                            "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: http://127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
-                        )
-                        .as_bytes(),
-                    )
+                    .write_all(b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n")
                     .await;
             });
         }
@@ -821,16 +1026,18 @@ fn is_local_app_url(url: &url::Url) -> bool {
 }
 
 fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option<&str>) -> String {
+    if port == 0 {
+        return String::new();
+    }
     let home_json = serde_json::to_string(&home_url).unwrap_or_else(|_| "null".to_string());
     format!(
         r#"(function() {{
-  if (window.__admInitDone) return;
+  if (!document.documentElement || window.__admInitDone) return;
   window.__admInitDone = true;
-  if ({port} === 0) return; // capture bridge failed to bind
   const ENDPOINT = "http://127.0.0.1:{port}/capture?token={token}&url=";
   const LIST_ENDPOINT = "http://127.0.0.1:{port}/list?token={token}";
-  const DL_ENDPOINT = "http://127.0.0.1:{port}/capture?token={token}&dl=1&url=";
   const CLEAR_ENDPOINT = "http://127.0.0.1:{port}/clear?token={token}";
+  const DL_ENDPOINT = "http://127.0.0.1:{port}/capture?token={token}&dl=1&url=";
   const SHIELD_PING = "http://127.0.0.1:{port}/capture?token={token}&blocked=1";
   const SHIELDS = {shields};
   const HOME_URL = {home_json};
@@ -842,21 +1049,19 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
     }} catch (_) {{ return false; }}
   }}
   const IS_CHALLENGE_PAGE = /cloudflare\.com$/i.test(location.hostname) || location.pathname.startsWith('/cdn-cgi/');
-  if (SHIELDS && !IS_CHALLENGE_PAGE) {{
-    window.open = function() {{
-      fetch(SHIELD_PING).catch(() => {{}});
-      return null;
-    }};
+  const origFetchRef = window.fetch.bind(window);
+  if (window === window.top) {{
+    origFetchRef(CLEAR_ENDPOINT).catch(() => {{}});
   }}
   const seen = new Set();
   const seenFrames = new Set();
   const captured = [];
-  const MEDIA_RE = /\.(m3u8|mpd|mp4|webm|mkv|mov|avi|m4v|mp3|m4a|aac|flac|wav|ogg|opus|vtt|srt|ass|ssa|sub|pdf|doc|docx|ppt|pptx|xls|xlsx|epub|zip|rar|7z|tar\.gz|iso|exe|msi|apk|ts|m4s|fmp4|dat|bin|blob|stream|segment|m4b|m4r|spx|amr|wma|ra|3gp|3g2|ogv|ogx|drc|mng|fli|flv|vob|ogm|rm|rmvb|asf|divx|xvid|m2ts|m2t|mts|wtv|dvr-ms|nsv|f4v|f4p|f4a|f4b|mod|tod|webp|avif|heic|heif|jpg|jpeg|png|gif|bmp|svg|ico|tif|tiff)(\?|$)/i;
+  const MEDIA_RE = /\.(m3u8|mpd|mp4|webm|mkv|mov|avi|m4v|m4s|ts|m2ts|flv|vob|3gp|ogv|mp3|m4a|aac|flac|wav|ogg|opus|m4b|wma|amr|vtt|srt|ass|ssa|sub|pdf|doc|docx|ppt|pptx|xls|xlsx|epub|zip|rar|7z|tar\.gz|iso|exe|msi|apk|torrent)(\?|$)/i;
   function isMediaUrl(abs) {{
     if (abs.toLowerCase().startsWith('magnet:?')) return true;
     if (MEDIA_RE.test(abs)) return true;
     const low = abs.toLowerCase();
-    return low.includes('/videoplayback') || low.includes('/api/timedtext') || low.includes('mime=video') || low.includes('mime%3dvideo') || low.includes('mime=audio') || low.includes('mime%3daudio') || low.includes('.m3u8') || low.includes('.mpd') || low.includes('/manifest') || low.includes('/playback') || low.includes('/stream') || low.includes('/media/') || low.includes('/download') || low.includes('/get?') || low.includes('/file?');
+    return low.includes('/videoplayback') || low.includes('googlevideo.com') || low.includes('/api/timedtext') || low.includes('mime=video') || low.includes('mime%3dvideo') || low.includes('mime=audio') || low.includes('mime%3daudio') || low.includes('.m3u8') || low.includes('.mpd');
   }}
   function normalizeAndDescribe(abs) {{
     try {{
@@ -871,9 +1076,10 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
         u.searchParams.delete('rbuf');
         const mime = (u.searchParams.get('mime') || '').toLowerCase();
         const itag = u.searchParams.get('itag') || '';
+        const vid = u.searchParams.get('id') || '';
         const isAud = mime.startsWith('audio/');
         const ext = mime.includes('webm') ? 'webm' : (isAud ? 'm4a' : 'mp4');
-        const key = 'yt:' + (itag || mime) + ':' + u.pathname;
+        const key = 'yt:' + vid + ':' + (itag || mime) + ':' + u.pathname;
         const label = (isAud ? '🔊 Audio' : '🎬 Video') + ' (' + ext.toUpperCase() + (itag ? ' · #' + itag : '') + ')';
         const filename = (isAud ? 'audio_' : 'video_') + (itag || 'stream') + '.' + ext;
         return {{ url: u.toString(), key, label, filename }};
@@ -897,68 +1103,39 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
   function addCapturedItem(abs) {{
     if (!isMediaUrl(abs)) return;
     const info = normalizeAndDescribe(abs);
-    // Dedup by URL only (not key) so different quality variants of same video are captured
-    if (seen.has(info.url)) return;
-    seen.add(info.url);
+    if (seen.has(info.key)) return;
+    seen.add(info.key);
     captured.unshift(info);
-    // Auto-show the pill notification
-    const m = document.getElementById('m');
-    if (m) {{
-      m.textContent = '⬇ ' + captured.length;
-      m.classList.add('has');
-    }}
     return info;
+  }}
+  function hdrQuery() {{
+    let q = '&ref=' + encodeURIComponent(location.href);
+    if (location.origin && location.origin !== 'null') q += '&origin=' + encodeURIComponent(location.origin);
+    if (navigator.userAgent) q += '&ua=' + encodeURIComponent(navigator.userAgent);
+    return q;
   }}
   function report(u) {{
     try {{
       if (!u || typeof u !== 'string') return;
+      if (u.startsWith("http://127.0.0.1:{port}/")) return;
       const abs = u.toLowerCase().startsWith('magnet:?') ? u : new URL(u, location.href).toString();
+      if (abs.startsWith("http://127.0.0.1:{port}/")) return;
       if (!/^(https?:\/\/|magnet:\?)/i.test(abs)) return;
       const info = addCapturedItem(abs);
       if (info) {{
-        fetch(ENDPOINT + encodeURIComponent(info.url)).catch(() => {{}});
+        origFetchRef(ENDPOINT + encodeURIComponent(info.url) + hdrQuery()).catch(() => {{}});
       }}
     }} catch (_) {{}}
   }}
-  // Hook SPA navigation to capture new page URLs and clear old captures
-  const origPushState = history.pushState;
-  const origReplaceState = history.replaceState;
-  history.pushState = function(...args) {{
-    origPushState.apply(this, arguments);
-    setTimeout(() => {{
-      // Clear old captures on navigation
-      captured.length = 0;
-      seen.clear();
-      fetch(LIST_ENDPOINT).then(() => {{}}).catch(() => {{}});
-      // Report the new URL
-      report(location.href);
-    }}, 100);
-    return origPushState.result;
-  }};
-  history.replaceState = function(...args) {{
-    origReplaceState.apply(this, arguments);
-    report(location.href);
-  }};
-  window.addEventListener('popstate', () => {{
-    captured.length = 0;
-    seen.clear();
-    report(location.href);
-  }});
-  // Hook media element play events to capture when user plays video/audio
-  const origPlay = HTMLMediaElement.prototype.play;
-  HTMLMediaElement.prototype.play = function() {{
-    const p = origPlay.apply(this, arguments);
-    if (this.currentSrc || this.src) {{
-      report(this.currentSrc || this.src);
-    }}
-    return p;
-  }};
   if (!IS_CHALLENGE_PAGE) {{
     const origFetch = window.fetch;
     window.fetch = function(input, init) {{
       const u = typeof input === 'string' ? input : input?.url;
-      if (SHIELDS && u && isAd(u) && !u.startsWith("http://127.0.0.1:{port}")) {{
-        fetch(SHIELD_PING).catch(() => {{}});
+      if (u && u.startsWith("http://127.0.0.1:{port}/")) {{
+        return origFetch.apply(this, arguments);
+      }}
+      if (SHIELDS && u && isAd(u)) {{
+        origFetchRef(SHIELD_PING).catch(() => {{}});
         return Promise.reject(new Error("Blocked by ADM Shields"));
       }}
       report(u);
@@ -967,71 +1144,46 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
     const origOpen = XMLHttpRequest.prototype.open;
     XMLHttpRequest.prototype.open = function(method, u) {{
       if (SHIELDS && u && isAd(u)) {{
-        fetch(SHIELD_PING).catch(() => {{}});
-        throw new Error("Blocked by ADM Shields");
+        origFetchRef(SHIELD_PING).catch(() => {{}});
+        const args = Array.prototype.slice.call(arguments);
+        args[1] = 'about:blank';
+        return origOpen.apply(this, args);
       }}
       report(u);
       return origOpen.apply(this, arguments);
     }};
     try {{
-      if (performance.setResourceTimingBufferSize) performance.setResourceTimingBufferSize(2000);
+      if (performance.setResourceTimingBufferSize) performance.setResourceTimingBufferSize(1000);
       const po = new PerformanceObserver((list) => {{
-        list.getEntries().forEach((entry) => report(entry.name));
+        const entries = list.getEntries();
+        for (let i = 0; i < entries.length; i++) report(entries[i].name);
       }});
-      po.observe({{ type: 'resource', buffered: true }});
+      po.observe({{ type: 'resource' }});
     }} catch (_) {{}}
+    // Capture media exactly when a video/audio element starts playing.
+    // This is lightweight, passive, and works for streamed/HLS/DASH media too.
     try {{
-      const origJson = Response.prototype.json;
-      Response.prototype.json = function() {{
-        return origJson.apply(this, arguments).then((data) => {{
-          scanPlayerData(data);
-          return data;
-        }});
+      const origPlay = HTMLMediaElement.prototype.play;
+      HTMLMediaElement.prototype.play = function() {{
+        try {{
+          report(this.currentSrc || this.src);
+          if (this.querySelectorAll) {{
+            this.querySelectorAll('source[src]').forEach((s) => report(s.src));
+          }}
+        }} catch (_) {{}}
+        return origPlay.apply(this, arguments);
+      }};
+      const origLoad = HTMLMediaElement.prototype.load;
+      HTMLMediaElement.prototype.load = function() {{
+        try {{
+          report(this.currentSrc || this.src);
+          if (this.querySelectorAll) {{
+            this.querySelectorAll('source[src]').forEach((s) => report(s.src));
+          }}
+        }} catch (_) {{}}
+        return origLoad.apply(this, arguments);
       }};
     }} catch (_) {{}}
-    try {{
-      const origText = Response.prototype.text;
-      Response.prototype.text = function() {{
-        return origText.apply(this, arguments).then((text) => {{
-          try {{
-            const data = JSON.parse(text);
-            scanPlayerData(data);
-          }} catch (_) {{}}
-          return text;
-        }});
-      }};
-    }} catch (_) {{}}
-    try {{
-      const origCreateObjectURL = URL.createObjectURL;
-      URL.createObjectURL = function(obj) {{
-        const url = origCreateObjectURL.apply(this, arguments);
-        if (obj && obj instanceof MediaSource) {{
-          report(url);
-        }}
-        return url;
-      }};
-    }} catch (_) {{}}
-    try {{
-      const origAddSourceBuffer = MediaSource.prototype.addSourceBuffer;
-      MediaSource.prototype.addSourceBuffer = function(type) {{
-        const sb = origAddSourceBuffer.apply(this, arguments);
-        const origAppendBuffer = sb.appendBuffer;
-        sb.appendBuffer = function(data) {{
-          report(this.src || this.url || '');
-          return origAppendBuffer.apply(this, arguments);
-        }};
-        return sb;
-      }};
-    }} catch (_) {{}}
-    // Intercept magnet: link clicks to prevent navigation and send to ADM
-    document.addEventListener('click', (e) => {{
-      const link = e.target.closest('a[href]');
-      if (link && link.href.toLowerCase().startsWith('magnet:?')) {{
-        e.preventDefault();
-        e.stopPropagation();
-        fetch(ENDPOINT + encodeURIComponent(link.href)).catch(() => {{}});
-      }}
-    }});
   }}
   function scanPlayerData(data) {{
     try {{
@@ -1047,10 +1199,9 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
   }}
   function scanDom(includeLinks) {{
     if (IS_CHALLENGE_PAGE) return;
-    const sel = includeLinks ? 'video, audio, source, track, a, iframe, embed, object, link[rel="preload"], link[rel="stylesheet"], link[rel="manifest"]' : 'video, audio, source, track, iframe, embed, object, link[rel="preload"]';
+    const sel = includeLinks ? 'video, audio, source, track, a' : 'video, audio, source, track';
     document.querySelectorAll(sel).forEach((el) => {{
-      const src = el.currentSrc || el.src || el.href;
-      if (src) report(src);
+      report(el.currentSrc || el.src || el.href);
     }});
     document.querySelectorAll('iframe[src]').forEach((fr) => {{
       try {{
@@ -1058,29 +1209,53 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
         const low = abs.toLowerCase();
         if (/^https?:\/\//i.test(abs) && !low.includes('cloudflare.com') && !low.includes('/cdn-cgi/') && !low.includes('recaptcha') && !low.includes('hcaptcha') && !seenFrames.has(abs)) {{
           seenFrames.add(abs);
-          fetch(ENDPOINT + encodeURIComponent(abs) + '&frame=1').catch(() => {{}});
+          origFetchRef(ENDPOINT + encodeURIComponent(abs) + '&frame=1').catch(() => {{}});
         }}
       }} catch (_) {{}}
     }});
     try {{
       const entries = performance.getEntriesByType('resource');
       entries.forEach((entry) => report(entry.name));
-      if (entries.length > 150 && performance.clearResourceTimings) {{
-        performance.clearResourceTimings();
-      }}
     }} catch (_) {{}}
     scanPlayerData(window.ytInitialPlayerResponse);
   }}
+  let onCountChange = null;
   function syncFromBridge() {{
-    fetch(LIST_ENDPOINT)
+    origFetchRef(LIST_ENDPOINT)
       .then((r) => r.ok ? r.json() : [])
       .then((items) => {{
         if (Array.isArray(items)) {{
           items.forEach((it) => it && it.url && addCapturedItem(it.url));
+          if (onCountChange) onCountChange();
         }}
       }})
       .catch(() => {{}});
   }}
+  let lastHref = location.href;
+  function handleSpaNav() {{
+    if (location.href === lastHref) return;
+    lastHref = location.href;
+    seen.clear();
+    captured.length = 0;
+    if (window === window.top) origFetchRef(CLEAR_ENDPOINT).catch(() => {{}});
+    if (onCountChange) onCountChange();
+    setTimeout(() => scanDom(true), 600);
+  }}
+  try {{
+    const origPush = history.pushState;
+    history.pushState = function() {{
+      const r = origPush.apply(this, arguments);
+      handleSpaNav();
+      return r;
+    }};
+    const origReplace = history.replaceState;
+    history.replaceState = function() {{
+      const r = origReplace.apply(this, arguments);
+      handleSpaNav();
+      return r;
+    }};
+    window.addEventListener('popstate', handleSpaNav);
+  }} catch (_) {{}}
   function mountBar() {{
     if (window !== window.top) return;
     if (window.__admBarMounted || !document.documentElement) return;
@@ -1088,9 +1263,8 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
     if (HOME_URL && !document.getElementById('__adm-status-spacer')) {{
       const sb = document.createElement('div');
       sb.id = '__adm-status-spacer';
-      sb.style.cssText = 'position:fixed;top:0;left:0;right:0;height:34px;background:#0a0a0a;z-index:2147483646;pointer-events:none;';
+      sb.style.cssText = 'position:fixed;top:0;left:0;right:0;height:max(28px, env(safe-area-inset-top, 28px));background:#0a0a0a;z-index:2147483646;pointer-events:none;';
       document.documentElement.appendChild(sb);
-      document.documentElement.style.paddingTop = '34px';
     }}
     const host = document.createElement('div');
     host.id = '__adm-browser-bar-host';
@@ -1148,10 +1322,10 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
     shadow.getElementById('f').onclick = () => history.forward();
     shadow.getElementById('r').onclick = () => location.reload();
     function triggerDownload(item, btn) {{
-      let target = DL_ENDPOINT + encodeURIComponent(item.url);
+      let target = DL_ENDPOINT + encodeURIComponent(item.url) + hdrQuery();
       if (item.filename) target += '&name=' + encodeURIComponent(item.filename);
       btn.textContent = 'Queuing...';
-      fetch(target).then((r) => {{
+      origFetchRef(target).then((r) => {{
         if (r.ok || r.status === 204) {{
           btn.textContent = 'Queued ✓';
         }} else {{
@@ -1182,6 +1356,15 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
       }});
     }}
     let lastCount = -1;
+    onCountChange = () => {{
+      if (captured.length !== lastCount) {{
+        lastCount = captured.length;
+        m.textContent = '⬇ ' + captured.length;
+        if (captured.length > 0) m.classList.add('has');
+        else m.classList.remove('has');
+        if (d.classList.contains('open')) renderDrawer();
+      }}
+    }};
     m.onclick = () => {{
       scanDom(true);
       syncFromBridge();
@@ -1203,15 +1386,9 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
     }});
     setInterval(() => {{
       scanDom(false);
-      syncFromBridge();
-      if (document.activeElement !== shadow.activeElement) u.value = location.href;
-      if (captured.length !== lastCount) {{
-        lastCount = captured.length;
-        m.textContent = '⬇ ' + captured.length;
-        if (captured.length > 0) m.classList.add('has');
-        if (d.classList.contains('open')) renderDrawer();
-      }}
-    }}, 2500);
+      if (shadow.activeElement !== u) u.value = location.href;
+      if (onCountChange) onCountChange();
+    }}, 6000);
     document.documentElement.appendChild(host);
   }}
   let mutTimer = null;
@@ -1220,19 +1397,34 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
     mutTimer = setTimeout(() => {{
       mutTimer = null;
       if (window.requestIdleCallback) {{
-        requestIdleCallback(() => scanDom(false), {{ timeout: 800 }});
+        requestIdleCallback(() => scanDom(false), {{ timeout: 1200 }});
       }} else {{
         scanDom(false);
       }}
-    }}, 1500);
+    }}, 3000);
   }}
   if (document.readyState === 'loading') {{
-    window.addEventListener('DOMContentLoaded', () => {{ mountBar(); scanDom(true); }});
+    window.addEventListener('DOMContentLoaded', () => {{ mountBar(); scanDom(true); syncFromBridge(); }});
   }} else {{
     mountBar();
     scanDom(true);
+    syncFromBridge();
   }}
-  new MutationObserver(scheduleScan).observe(document.documentElement || document, {{ childList: true, subtree: true }});
+  // Lightweight observation: only react when media/iframe elements are added.
+  try {{
+    new MutationObserver((records) => {{
+      for (let i = 0; i < records.length; i++) {{
+        const added = records[i].addedNodes;
+        for (let j = 0; j < added.length; j++) {{
+          const n = added[j];
+          if (n.nodeType === 1 && /^(VIDEO|AUDIO|SOURCE|TRACK|IFRAME)$/.test(n.tagName)) {{
+            scheduleScan();
+            return;
+          }}
+        }}
+      }}
+    }}).observe(document.documentElement || document, {{ childList: true, subtree: true }});
+  }} catch (_) {{}}
 }})();"#,
     )
 }
@@ -1246,19 +1438,6 @@ async fn open_live_browser(
     private_mode: Option<bool>,
 ) -> Result<(), String> {
     let target = resolve_search_or_url(&url, "https://www.google.com/search?q=");
-
-    // Handle magnet: links before HTTP validation
-    if target.to_lowercase().starts_with("magnet:?") {
-        let torrents = Arc::clone(&state.torrents);
-        let app_bg = app.clone();
-        let u = target.clone();
-        tauri::async_runtime::spawn(async move {
-            let _ = torrents.add_torrent(&u).await;
-            let _ = app_bg.emit("browser-magnet-captured", u);
-        });
-        return Ok(());
-    }
-
     let parsed = validate_download_url(&target).map_err(|e| e.to_string())?;
     let shields = shields_enabled.unwrap_or(true);
     let incognito = private_mode.unwrap_or(false);
@@ -1286,14 +1465,8 @@ async fn open_live_browser(
     #[cfg(not(mobile))]
     {
         if let Some(win) = app.get_webview_window("adm-browser") {
-            let _ = win.navigate(parsed.clone());
+            let _ = win.navigate(parsed);
             let _ = win.set_focus();
-            // Re-inject init JS with updated shields setting
-            let port = state.capture_port;
-            let token = state.capture_token.clone();
-            let init_js = build_browser_init_js(port, &token, shields, None);
-            let _ = win.eval(&init_js);
-            let _ = app.emit("browser-navigated", parsed.to_string());
             return Ok(());
         }
 
@@ -1303,6 +1476,8 @@ async fn open_live_browser(
 
         let app_nav = app.clone();
         let torrents = Arc::clone(&state.torrents);
+        let engine_nav = Arc::clone(&state.engine);
+        let def_dest_nav = state.default_dest.clone();
         tauri::WebviewWindowBuilder::new(&app, "adm-browser", tauri::WebviewUrl::External(parsed))
             .title(if incognito {
                 "ADM Live Browser (Private)"
@@ -1316,11 +1491,35 @@ async fn open_live_browser(
                 let s = nav_url.as_str();
                 if s.starts_with("magnet:?") {
                     let t = Arc::clone(&torrents);
+                    let eng = Arc::clone(&engine_nav);
+                    let def_d = def_dest_nav.clone();
                     let u = s.to_string();
                     let a = app_nav.clone();
                     tauri::async_runtime::spawn(async move {
-                        let _ = t.add_torrent(&u).await;
-                        let _ = a.emit("browser-magnet-captured", u);
+                        let dest = eng
+                            .storage
+                            .get_settings(&def_d)
+                            .await
+                            .map(|st| st.default_destination)
+                            .unwrap_or(def_d);
+                        match t.add_torrent_to_dir(&u, Some(&dest)).await {
+                            Ok(tp) => {
+                                let _ = eng
+                                    .storage
+                                    .upsert_saved_torrent(&SavedTorrent {
+                                        info_hash: tp.info_hash,
+                                        source: u.clone(),
+                                        name: tp.name,
+                                        destination: dest,
+                                        status: tp.status,
+                                    })
+                                    .await;
+                                let _ = a.emit("browser-magnet-captured", u);
+                            }
+                            Err(e) => {
+                                let _ = a.emit("torrent-error", e.to_string());
+                            }
+                        }
                     });
                     return false;
                 }
@@ -1337,14 +1536,46 @@ async fn open_live_browser(
 }
 
 #[tauri::command]
-async fn browser_control(app: AppHandle, action: String) -> Result<(), String> {
+async fn browser_control(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    action: String,
+) -> Result<(), String> {
     #[cfg(mobile)]
     {
-        let _ = (app, action);
-        return Ok(());
+        let Some(win) = app.get_webview_window("main") else {
+            return Err("Main mobile webview is unavailable".into());
+        };
+        return match action.as_str() {
+            "back" => win.eval("history.back()").map_err(|e| e.to_string()),
+            "forward" => win.eval("history.forward()").map_err(|e| e.to_string()),
+            "reload" => win.eval("location.reload()").map_err(|e| e.to_string()),
+            "zoom_in" => win
+                .eval("document.body.style.zoom = (parseFloat(document.body.style.zoom || '1') + 0.1).toFixed(2)")
+                .map_err(|e| e.to_string()),
+            "zoom_out" => win
+                .eval("document.body.style.zoom = Math.max(0.5, parseFloat(document.body.style.zoom || '1') - 0.1).toFixed(2)")
+                .map_err(|e| e.to_string()),
+            "zoom_reset" => win.eval("document.body.style.zoom = '1'").map_err(|e| e.to_string()),
+            "close" => {
+                let home = state
+                    .adm_home_url
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .unwrap_or_else(|| "http://tauri.localhost/".to_string());
+                if let Ok(u) = url::Url::parse(&home) {
+                    win.navigate(u).map_err(|e| e.to_string())
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Ok(()),
+        };
     }
     #[cfg(not(mobile))]
     {
+        let _ = state;
         let Some(win) = app.get_webview_window("adm-browser") else {
             return Err("Live browser window is not open".into());
         };
@@ -1376,27 +1607,20 @@ async fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String>
 }
 
 #[tauri::command]
-async fn add_history(state: State<'_, AppState>, url: String) -> Result<(), String> {
-    state
-        .engine
-        .storage
-        .add_history(&url)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn get_history(state: State<'_, AppState>) -> Result<Vec<String>, String> {
-    state
-        .engine
-        .storage
-        .get_history()
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
 async fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<(), String> {
+    let dest_path = Path::new(&settings.default_destination);
+    std::fs::create_dir_all(dest_path).map_err(|e| format!("Invalid destination folder: {e}"))?;
+    state
+        .engine
+        .set_proxy(settings.proxy_url.as_deref())
+        .await
+        .map_err(|e| e.to_string())?;
+    state
+        .engine
+        .storage
+        .save_settings(&settings)
+        .await
+        .map_err(|e| e.to_string())?;
     state
         .engine
         .set_global_speed_limit(settings.global_speed_limit_bps);
@@ -1405,20 +1629,10 @@ async fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> Res
         .set_max_concurrent(settings.max_concurrent_downloads)
         .await;
     state
-        .engine
-        .set_proxy(settings.proxy_url.as_deref())
-        .await
-        .map_err(|e| e.to_string())?;
-    state
         .torrents
         .set_output_dir(PathBuf::from(&settings.default_destination))
         .await;
-    state
-        .engine
-        .storage
-        .save_settings(&settings)
-        .await
-        .map_err(|e| e.to_string())
+    Ok(())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1454,6 +1668,7 @@ pub fn run() {
 
             let default_dest = download_dir.to_string_lossy().to_string();
             let repo = tauri::async_runtime::block_on(StorageRepository::connect(&db_path))?;
+            let _ = tauri::async_runtime::block_on(repo.reset_interrupted_downloads());
             let mut settings = tauri::async_runtime::block_on(repo.get_settings(&default_dest))?;
             if !probe(Path::new(&settings.default_destination)) {
                 settings.default_destination = default_dest.clone();
@@ -1476,9 +1691,10 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 if let Ok(saved) = engine_restore.storage.list_saved_torrents().await {
                     for t in saved {
-                        let _ = torrents_restore
-                            .add_torrent_to_dir(&t.source, Some(&t.destination))
-                            .await;
+                        let tr = Arc::clone(&torrents_restore);
+                        tokio::spawn(async move {
+                            let _ = tr.add_torrent_to_dir(&t.source, Some(&t.destination)).await;
+                        });
                     }
                 }
             });
@@ -1489,79 +1705,108 @@ pub fn run() {
                 capture_token.clone(),
             ));
 
-            let engine_notify = Arc::clone(&engine);
-            let torrents_notify = Arc::clone(&torrents);
-            let notify_path = data_dir.join("adm_notify_status.json");
-            tauri::async_runtime::spawn(async move {
-                loop {
-                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-                    let mut active = 0usize;
-                    let mut total_speed: u64 = 0;
-                    let mut sum_pct: f64 = 0.0;
-                    let mut pct_count: usize = 0;
-                    let mut first_name = String::new();
-                    if let Ok(dls) = engine_notify.storage.list_downloads().await {
-                        for d in dls {
-                            if matches!(
-                                d.status,
-                                DownloadStatus::Downloading
-                                    | DownloadStatus::Connecting
-                                    | DownloadStatus::Queued
-                            ) {
-                                active += 1;
-                                total_speed += d.speed_bytes_per_second;
-                                if let Some(p) = d.percentage {
-                                    sum_pct += p;
-                                    pct_count += 1;
-                                }
-                                if first_name.is_empty() {
-                                    first_name = d.filename;
+            if cfg!(target_os = "android") {
+                let engine_notify = Arc::clone(&engine);
+                let torrents_notify = Arc::clone(&torrents);
+                let notify_path = data_dir.join("adm_notify_status.json");
+                let notify_tmp = data_dir.join("adm_notify_status.json.tmp");
+                let mediastore_queue_path = data_dir.join("adm_mediastore_queue.txt");
+                tauri::async_runtime::spawn(async move {
+                    let mut known_completed = std::collections::HashSet::<String>::new();
+                    let mut seeded_completed = false;
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                        let mut active = 0usize;
+                        let mut total_speed: u64 = 0;
+                        let mut sum_pct: f64 = 0.0;
+                        let mut pct_count: usize = 0;
+                        let mut first_name = String::new();
+                        let mut newly_completed_paths = Vec::<String>::new();
+                        if let Ok(dls) = engine_notify.storage.list_downloads().await {
+                            for d in dls {
+                                if d.status == DownloadStatus::Completed {
+                                    if !seeded_completed {
+                                        known_completed.insert(d.id.clone());
+                                    } else if known_completed.insert(d.id.clone()) {
+                                        newly_completed_paths.push(d.destination.clone());
+                                    }
+                                } else if matches!(
+                                    d.status,
+                                    DownloadStatus::Downloading
+                                        | DownloadStatus::Connecting
+                                        | DownloadStatus::Queued
+                                ) {
+                                    active += 1;
+                                    total_speed += d.speed_bytes_per_second;
+                                    if let Some(p) = d.percentage {
+                                        sum_pct += p;
+                                        pct_count += 1;
+                                    }
+                                    if first_name.is_empty() {
+                                        first_name = d.filename;
+                                    }
                                 }
                             }
+                            seeded_completed = true;
                         }
-                    }
-                    if let Ok(ts) = torrents_notify.list_torrents().await {
-                        for t in ts {
-                            let s = t.status.to_ascii_lowercase();
-                            if s == "live"
-                                || s == "downloading"
-                                || s == "initializing"
-                                || s == "queued"
+                        if !newly_completed_paths.is_empty() {
+                            if let Ok(mut f) = tokio::fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(&mediastore_queue_path)
+                                .await
                             {
-                                active += 1;
-                                total_speed += t.speed_bytes_per_second;
-                                sum_pct += t.percentage;
-                                pct_count += 1;
-                                if first_name.is_empty() {
-                                    first_name = t.name;
+                                use tokio::io::AsyncWriteExt;
+                                for p in newly_completed_paths {
+                                    let _ = f.write_all(format!("{p}\n").as_bytes()).await;
                                 }
                             }
                         }
-                    }
-                    let avg_pct = if pct_count > 0 {
-                        (sum_pct / pct_count as f64).round() as u64
-                    } else {
-                        0
-                    };
-                    let speed_mb = total_speed as f64 / (1024.0 * 1024.0);
-                    let payload = serde_json::json!({
-                        "active": active,
-                        "title": if active == 0 {
-                            "ADM Ready".to_string()
-                        } else if active == 1 && !first_name.is_empty() {
-                            first_name
-                        } else {
-                            format!("{active} active downloads")
-                        },
-                        "text": if active == 0 {
-                            "No active downloads".to_string()
-                        } else {
-                            format!("{avg_pct}% • {speed_mb:.2} MB/s")
+                        if let Ok(ts) = torrents_notify.list_torrents().await {
+                            for t in ts {
+                                let s = t.status.to_ascii_lowercase();
+                                if s == "live"
+                                    || s == "downloading"
+                                    || s == "initializing"
+                                    || s == "queued"
+                                {
+                                    active += 1;
+                                    total_speed += t.speed_bytes_per_second;
+                                    sum_pct += t.percentage;
+                                    pct_count += 1;
+                                    if first_name.is_empty() {
+                                        first_name = t.name;
+                                    }
+                                }
+                            }
                         }
-                    });
-                    let _ = tokio::fs::write(&notify_path, payload.to_string()).await;
-                }
-            });
+                        let avg_pct = if pct_count > 0 {
+                            (sum_pct / pct_count as f64).round() as u64
+                        } else {
+                            0
+                        };
+                        let speed_mb = total_speed as f64 / (1024.0 * 1024.0);
+                        let payload = serde_json::json!({
+                            "active": active,
+                            "title": if active == 0 {
+                                "ADM Ready".to_string()
+                            } else if active == 1 && !first_name.is_empty() {
+                                first_name
+                            } else {
+                                format!("{active} active downloads")
+                            },
+                            "text": if active == 0 {
+                                "No active downloads".to_string()
+                            } else {
+                                format!("{avg_pct}% • {speed_mb:.2} MB/s")
+                            }
+                        });
+                        if tokio::fs::write(&notify_tmp, payload.to_string()).await.is_ok() {
+                            let _ = tokio::fs::rename(&notify_tmp, &notify_path).await;
+                        }
+                    }
+                });
+            }
 
             app.manage(AppState {
                 engine,
@@ -1576,6 +1821,12 @@ pub fn run() {
             Ok(())
         })
         .on_page_load(|webview, payload| {
+            if !matches!(
+                payload.event(),
+                tauri::webview::PageLoadEvent::Started | tauri::webview::PageLoadEvent::Finished
+            ) {
+                return;
+            }
             if webview.label() != "main" {
                 return;
             }
@@ -1601,7 +1852,9 @@ pub fn run() {
                 Some(&home_url),
             );
             let _ = webview.eval(&js);
-            let _ = app.emit("browser-navigated", url.to_string());
+            if payload.event() == tauri::webview::PageLoadEvent::Finished {
+                let _ = app.emit("browser-navigated", url.to_string());
+            }
         })
         .invoke_handler(tauri::generate_handler![
             create_download,
@@ -1610,6 +1863,16 @@ pub fn run() {
             cancel_download,
             list_downloads,
             delete_download,
+            pause_all_transfers,
+            resume_all_transfers,
+            clear_completed_downloads,
+            list_bookmarks,
+            add_bookmark,
+            remove_bookmark,
+            list_history,
+            add_history,
+            clear_history,
+            open_external_url,
             analyze_media,
             download_media,
             scan_page_media,
@@ -1621,10 +1884,10 @@ pub fn run() {
             pause_torrent,
             resume_torrent,
             delete_torrent,
+            list_torrent_files,
+            set_torrent_selected_files,
             get_settings,
-            save_settings,
-            add_history,
-            get_history
+            save_settings
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

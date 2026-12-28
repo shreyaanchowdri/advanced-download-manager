@@ -1,31 +1,26 @@
-import { memo, useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useId, useRef, useState } from 'react';
 
 interface SpeedGraphProps {
   currentSpeedBps: number;
   formatBytes: (bytes?: number) => string;
-  className?: string;
 }
 
 const MAX_SAMPLES = 60;
+let persistedSamples: number[] = Array(MAX_SAMPLES).fill(0);
 
 export const SpeedGraph = memo(function SpeedGraph({
   currentSpeedBps,
   formatBytes,
-  className,
 }: SpeedGraphProps) {
-  const [samples, setSamples] = useState<number[]>(() => Array(MAX_SAMPLES).fill(0));
+  const gradId = useId();
+  const [samples, setSamples] = useState<number[]>(() => [...persistedSamples]);
   const latestSpeedRef = useRef(currentSpeedBps);
   latestSpeedRef.current = currentSpeedBps;
-  const samplesRef = useRef(samples);
 
   useEffect(() => {
-    // Keep samplesRef in sync so the interval always uses the latest array
-    samplesRef.current = samples;
     const id = setInterval(() => {
-      const prev = samplesRef.current;
-      const next = [...prev.slice(1), latestSpeedRef.current];
-      samplesRef.current = next;
-      setSamples(next);
+      persistedSamples = [...persistedSamples.slice(1), latestSpeedRef.current];
+      setSamples(persistedSamples);
     }, 1000);
     return () => clearInterval(id);
   }, []);
@@ -48,7 +43,7 @@ export const SpeedGraph = memo(function SpeedGraph({
   const areaPoints = `0,${height} ${linePoints} ${width},${height}`;
 
   return (
-    <div className={`flex h-full flex-col gap-2 ${className || ''}`}>
+    <div className="flex h-full flex-col gap-2">
       <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-neutral-400">
         <div className="flex items-center gap-4">
           <span className="flex items-center gap-1.5 font-medium text-emerald-400">
@@ -68,7 +63,7 @@ export const SpeedGraph = memo(function SpeedGraph({
           className="h-full w-full"
         >
           <defs>
-            <linearGradient id="admSpeedGrad" x1="0" y1="0" x2="0" y2="1">
+            <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
               <stop offset="0%" stopColor="#10b981" stopOpacity="0.35" />
               <stop offset="100%" stopColor="#10b981" stopOpacity="0.02" />
             </linearGradient>
@@ -97,7 +92,7 @@ export const SpeedGraph = memo(function SpeedGraph({
               strokeWidth="1"
             />
           ))}
-          <polygon fill="url(#admSpeedGrad)" points={areaPoints} />
+          <polygon fill={`url(#${gradId})`} points={areaPoints} />
           <polyline
             fill="none"
             stroke="#10b981"

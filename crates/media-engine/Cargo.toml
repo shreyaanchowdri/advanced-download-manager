@@ -9,3 +9,5 @@ thiserror.workspace = true
 tokio.workspace = true
 url.workspace = true
 network-engine = { path = "../network-engine" }
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }

@@ -45,6 +45,13 @@ fn patch_android_manifest() {
         }
     }
 
+    if !content.contains("android:scheme=\"magnet\"") {
+        let intent = "            <intent-filter>\n                <action android:name=\"android.intent.action.VIEW\" />\n                <category android:name=\"android.intent.category.DEFAULT\" />\n                <category android:name=\"android.intent.category.BROWSABLE\" />\n                <data android:scheme=\"magnet\" />\n            </intent-filter>\n";
+        if let Some(pos) = content.find("</activity>") {
+            content.insert_str(pos, intent);
+        }
+    }
+
     let _ = std::fs::write(manifest_path, content);
 }
 
@@ -78,6 +85,7 @@ class DownloadForegroundService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private val channelId = "adm_downloads"
     private val notifId = 1001
+    private var idleTicks = 0
 
     private val ticker = object : Runnable {
         override fun run() {
@@ -89,23 +97,23 @@ class DownloadForegroundService : Service() {
     override fun onCreate() {
         super.onCreate()
         createChannel()
-        handler.post(ticker)
-    }
-
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val notif = buildNotification("ADM Background Engine", "Ready for downloads")
+        val notif = buildNotification("ADM Background Engine", "Checking transfers...", false)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(notifId, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
             startForeground(notifId, notif)
         }
+        handler.post(ticker)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        idleTicks = 0
         return START_STICKY
     }
 
     override fun onDestroy() {
         handler.removeCallbacks(ticker)
         releaseWakeLock()
-        stopForeground(true)
         super.onDestroy()
     }
 
@@ -136,7 +144,12 @@ class DownloadForegroundService : Service() {
         }
     }
 
+    private var isForeground = true
+    @Volatile
+    private var isExporting = false
+
     private fun updateNotificationFromStatus() {
+        processMediaStoreQueueAsync()
         try {
             val f = File(filesDir, "adm_notify_status.json")
             if (!f.exists()) return
@@ -144,18 +157,82 @@ class DownloadForegroundService : Service() {
             val active = obj.optInt("active", 0)
             val title = obj.optString("title", "ADM Downloads")
             val text = obj.optString("text", "")
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             if (active > 0) {
+                idleTicks = 0
                 acquireWakeLock()
+                val notif = buildNotification(title, text, true)
+                if (!isForeground) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        startForeground(notifId, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                    } else {
+                        startForeground(notifId, notif)
+                    }
+                    isForeground = true
+                } else {
+                    nm.notify(notifId, notif)
+                }
             } else {
                 releaseWakeLock()
+                idleTicks += 1
+                if (idleTicks >= 3 && isForeground) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        stopForeground(true)
+                    }
+                    isForeground = false
+                }
             }
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            nm.notify(notifId, buildNotification(title, text))
         } catch (_: Exception) {
         }
     }
 
-    private fun buildNotification(title: String, text: String): Notification {
+    private fun processMediaStoreQueueAsync() {
+        if (isExporting) return
+        val qFile = File(filesDir, "adm_mediastore_queue.txt")
+        if (!qFile.exists()) return
+        val procFile = File(filesDir, "adm_mediastore_queue.processing")
+        if (!procFile.exists() && !qFile.renameTo(procFile)) return
+        isExporting = true
+        Thread {
+            try {
+                val lines = procFile.readLines().map { it.trim() }.filter { it.isNotEmpty() }
+                procFile.delete()
+                for (path in lines) {
+                    val src = File(path)
+                    if (!src.exists() || !src.isFile) continue
+                    val ext = src.extension.lowercase()
+                    val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val values = ContentValues().apply {
+                            put(MediaStore.Downloads.DISPLAY_NAME, src.name)
+                            put(MediaStore.Downloads.MIME_TYPE, mime)
+                            put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/ADM")
+                            put(MediaStore.Downloads.IS_PENDING, 1)
+                        }
+                        val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        if (uri != null) {
+                            contentResolver.openOutputStream(uri)?.use { out ->
+                                FileInputStream(src).use { inp -> inp.copyTo(out) }
+                            }
+                            values.clear()
+                            values.put(MediaStore.Downloads.IS_PENDING, 0)
+                            contentResolver.update(uri, values, null, null)
+                        }
+                    } else {
+                        MediaScannerConnection.scanFile(this, arrayOf(src.absolutePath), arrayOf(mime), null)
+                    }
+                }
+            } catch (_: Exception) {
+            } finally {
+                isExporting = false
+            }
+        }.start()
+    }
+
+    private fun buildNotification(title: String, text: String, ongoing: Boolean): Notification {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -175,7 +252,7 @@ class DownloadForegroundService : Service() {
             .setContentTitle(title)
             .setContentText(text)
             .setSmallIcon(android.R.drawable.stat_sys_download)
-            .setOngoing(true)
+            .setOngoing(ongoing)
             .setContentIntent(pi)
             .build()
     }
@@ -198,7 +275,6 @@ class MainActivity : TauriActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
-    handleIntent(intent)
     if (Build.VERSION.SDK_INT >= 33) {
       if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
         requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 101)
@@ -209,24 +285,6 @@ class MainActivity : TauriActivity() {
       startForegroundService(svcIntent)
     } else {
       startService(svcIntent)
-    }
-  }
-
-  override fun onNewIntent(intent: Intent) {
-    super.onNewIntent(intent)
-    handleIntent(intent)
-  }
-
-  private fun handleIntent(intent: Intent?) {
-    val data = intent?.dataString
-    if (data != null && data.startsWith("magnet:")) {
-      val uri = android.net.Uri.parse(data)
-      val tauriIntent = Intent("android.intent.action.VIEW").apply {
-        setData(uri)
-        addCategory("android.intent.category.BROWSABLE")
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-      }
-      sendBroadcast(tauriIntent)
     }
   }
 }
