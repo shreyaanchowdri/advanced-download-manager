@@ -288,18 +288,25 @@ class MainActivity : TauriActivity() {
     super.onCreate(savedInstanceState)
     enableEdgeToEdge()
     window.decorView.setBackgroundColor(Color.rgb(10, 10, 10))
+    @Suppress("DEPRECATION")
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+      window.statusBarColor = Color.rgb(10, 10, 10)
+      window.navigationBarColor = Color.rgb(10, 10, 10)
+    }
     WindowInsetsControllerCompat(window, window.decorView).apply {
       isAppearanceLightStatusBars = false
       isAppearanceLightNavigationBars = false
     }
-    findViewById<View>(android.R.id.content)?.let { contentView ->
-      contentView.setBackgroundColor(Color.rgb(10, 10, 10))
-      ViewCompat.setOnApplyWindowInsetsListener(contentView) { view, insets ->
-        val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime())
-        view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
-        WindowInsetsCompat.CONSUMED
+    window.decorView.post {
+      findViewById<View>(android.R.id.content)?.let { contentView ->
+        contentView.setBackgroundColor(Color.rgb(10, 10, 10))
+        ViewCompat.setOnApplyWindowInsetsListener(contentView) { view, insets ->
+          val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime())
+          view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+          WindowInsetsCompat.CONSUMED
+        }
+        ViewCompat.requestApplyInsets(contentView)
       }
-      ViewCompat.requestApplyInsets(contentView)
     }
     val svcIntent = Intent(this, DownloadForegroundService::class.java)
     try {

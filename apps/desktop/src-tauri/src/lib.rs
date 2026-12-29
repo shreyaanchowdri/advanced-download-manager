@@ -1163,14 +1163,42 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
       }}
       const info = addCapturedItem(abs, !!force);
       if (info) {{
+        if (window !== window.top) {{
+          try {{ window.top.postMessage({{ __admCapture: true, url: info.url }}, '*'); }} catch (_) {{}}
+        }}
         origFetchRef(ENDPOINT + encodeURIComponent(info.url) + hdrQuery()).catch(() => {{}});
       }}
     }} catch (_) {{}}
+  }}
+  if (window === window.top) {{
+    window.addEventListener('message', (e) => {{
+      try {{
+        if (e && e.data && e.data.__admCapture && e.data.url) {{
+          report(e.data.url, true);
+        }}
+      }} catch (_) {{}}
+    }});
   }}
   function isMediaContentType(ct) {{
     if (!ct) return false;
     const low = ct.toLowerCase();
     return low.startsWith('video/') || low.startsWith('audio/') || low.includes('mpegurl') || low.includes('dash+xml');
+  }}
+  function inspectManifestPayload(url, ct, txt) {{
+    if (!txt || typeof txt !== 'string') return;
+    const head = txt.slice(0, 256);
+    if (/^\s*(#EXTM3U|<MPD\b)/i.test(head)) {{
+      report(url, true);
+      return;
+    }}
+    if (ct && ct.toLowerCase().includes('json') && txt.length <= 65536) {{
+      const matches = txt.match(/https?:\\?\/\\?\/[^\s"'<>\\]+(?:\.m3u8|\.mpd|\.mp4)(?:[^\s"'<>\\]*)/gi);
+      if (matches) {{
+        for (let i = 0; i < Math.min(matches.length, 8); i++) {{
+          report(matches[i].replace(/\\\//g, '/'), true);
+        }}
+      }}
+    }}
   }}
   if (!IS_CHALLENGE_PAGE) {{
     const origFetch = window.fetch;
@@ -1186,8 +1214,13 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
       report(u, false);
       return origFetch.apply(this, arguments).then((res) => {{
         try {{
-          const ct = res && res.headers ? res.headers.get('content-type') : '';
-          if (isMediaContentType(ct)) report(res.url || u, true);
+          const ct = res && res.headers ? (res.headers.get('content-type') || '') : '';
+          const resUrl = res.url || u;
+          if (isMediaContentType(ct)) {{
+            report(resUrl, true);
+          }} else if (!ct || /text\/|octet-stream|xml|json/i.test(ct)) {{
+            res.clone().text().then((txt) => inspectManifestPayload(resUrl, ct, txt)).catch(() => {{}});
+          }}
         }} catch (_) {{}}
         return res;
       }});
@@ -1209,8 +1242,16 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
       try {{
         this.addEventListener('load', function() {{
           try {{
-            const ct = this.getResponseHeader && this.getResponseHeader('content-type');
-            if (isMediaContentType(ct)) report(this.responseURL || this.__admUrl, true);
+            const ct = (this.getResponseHeader && this.getResponseHeader('content-type')) || '';
+            const resUrl = this.responseURL || this.__admUrl;
+            if (isMediaContentType(ct)) {{
+              report(resUrl, true);
+            }} else if ((!this.responseType || this.responseType === 'text') && typeof this.responseText === 'string') {{
+              inspectManifestPayload(resUrl, ct, this.responseText);
+            }} else if (this.responseType === 'arraybuffer' && this.response instanceof ArrayBuffer && this.response.byteLength > 0 && this.response.byteLength < 1048576) {{
+              const txt = new TextDecoder().decode(this.response.slice(0, 256));
+              inspectManifestPayload(resUrl, ct, txt);
+            }}
           }} catch (_) {{}}
         }}, {{ once: true }});
       }} catch (_) {{}}
