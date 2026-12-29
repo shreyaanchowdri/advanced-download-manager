@@ -486,12 +486,18 @@ async fn add_torrent(
 
     tauri::async_runtime::spawn(async move {
         let res = torrents.add_torrent_to_dir(&src_bg, Some(&dest_bg)).await;
-        {
+        let still_pending = {
             let mut p = pending_ref.lock().await;
+            let existed = p.iter().any(|(k, _)| k == &pending_key_bg);
             p.retain(|(k, _)| k != &pending_key_bg);
-        }
+            existed
+        };
         match res {
             Ok(progress) => {
+                if !still_pending {
+                    let _ = torrents.delete_torrent(progress.id, true).await;
+                    return;
+                }
                 let _ = storage
                     .upsert_saved_torrent(&SavedTorrent {
                         info_hash: progress.info_hash,
@@ -503,7 +509,9 @@ async fn add_torrent(
                     .await;
             }
             Err(e) => {
-                let _ = app_bg.emit("torrent-error", e.to_string());
+                if still_pending {
+                    let _ = app_bg.emit("torrent-error", e.to_string());
+                }
             }
         }
     });
@@ -521,6 +529,10 @@ async fn add_torrent(
         status: "initializing".into(),
         error: None,
     })
+}
+
+fn is_pending_torrent_id(id: usize) -> bool {
+    id >= (u32::MAX as usize).saturating_sub(10_000)
 }
 
 #[tauri::command]
@@ -555,6 +567,9 @@ async fn list_torrents(state: State<'_, AppState>) -> Result<Vec<TorrentProgress
 #[tauri::command]
 async fn pause_torrent(state: State<'_, AppState>, id: f64) -> Result<(), String> {
     let id = id as usize;
+    if is_pending_torrent_id(id) {
+        return Ok(());
+    }
     state
         .torrents
         .pause_torrent(id)
@@ -565,6 +580,9 @@ async fn pause_torrent(state: State<'_, AppState>, id: f64) -> Result<(), String
 #[tauri::command]
 async fn resume_torrent(state: State<'_, AppState>, id: f64) -> Result<(), String> {
     let id = id as usize;
+    if is_pending_torrent_id(id) {
+        return Ok(());
+    }
     state
         .torrents
         .resume_torrent(id)
@@ -579,6 +597,16 @@ async fn delete_torrent(
     delete_files: bool,
 ) -> Result<(), String> {
     let id = id as usize;
+    if is_pending_torrent_id(id) {
+        let idx = (u32::MAX as usize).saturating_sub(1).saturating_sub(id);
+        let mut pending = state.pending_torrents.lock().await;
+        if idx < pending.len() {
+            pending.remove(idx);
+        } else {
+            pending.clear();
+        }
+        return Ok(());
+    }
     let info_hash = state
         .torrents
         .list_torrents()
@@ -602,6 +630,9 @@ async fn list_torrent_files(
     id: f64,
 ) -> Result<Vec<shared_types::TorrentFileInfo>, String> {
     let id = id as usize;
+    if is_pending_torrent_id(id) {
+        return Ok(vec![]);
+    }
     state
         .torrents
         .list_torrent_files(id)
@@ -616,6 +647,9 @@ async fn set_torrent_selected_files(
     indices: Vec<usize>,
 ) -> Result<(), String> {
     let id = id as usize;
+    if is_pending_torrent_id(id) {
+        return Ok(());
+    }
     state
         .torrents
         .set_torrent_selected_files(id, indices)

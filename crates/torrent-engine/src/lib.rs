@@ -13,14 +13,18 @@ use tokio::sync::{OnceCell, RwLock};
 const FALLBACK_TRACKERS: &[&str] = &[
     "udp://tracker.opentrackr.org:1337/announce",
     "http://tracker.opentrackr.org:1337/announce",
+    "udp://open.demonii.com:1337/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://open.stealth.si:80/announce",
     "https://tracker.tamersunion.org:443/announce",
     "https://tracker.gbitt.info:443/announce",
     "http://open.acgnxtracker.com:80/announce",
-    "udp://open.stealth.si:80/announce",
-    "udp://tracker.torrent.eu.org:451/announce",
     "udp://tracker.bittor.pw:1337/announce",
     "udp://public.popcorn-tracker.org:6969/announce",
     "https://tracker.moeking.me:443/announce",
+    "udp://explodie.org:6969/announce",
+    "udp://tracker1.bt.moack.co.kr:80/announce",
 ];
 
 #[derive(Debug, Error)]
@@ -93,15 +97,15 @@ impl TorrentEngine {
                 let _ = tokio::fs::create_dir_all(&dir).await;
                 let make_opts = |dht, use_listener: bool, fastresume: bool| {
                     let listen = use_listener.then(|| ListenerOptions {
-                        mode: ListenerMode::TcpAndUtp,
+                        mode: ListenerMode::TcpOnly,
                         enable_upnp_port_forwarding: !cfg!(target_os = "android"),
                         ..Default::default()
                     });
                     let connect = ConnectionOptions {
                         enable_tcp: true,
                         peer_opts: Some(PeerConnectionOptions {
-                            connect_timeout: Some(Duration::from_secs(12)),
-                            read_write_timeout: Some(Duration::from_secs(20)),
+                            connect_timeout: Some(Duration::from_secs(6)),
+                            read_write_timeout: Some(Duration::from_secs(15)),
                             ..Default::default()
                         }),
                         ..Default::default()
@@ -117,7 +121,7 @@ impl TorrentEngine {
                         connect: Some(connect),
                         trackers,
                         peer_limit: Some(300),
-                        concurrent_init_limit: Some(8),
+                        concurrent_init_limit: Some(16),
                         disable_local_service_discovery: cfg!(target_os = "android"),
                         ..Default::default()
                     }
