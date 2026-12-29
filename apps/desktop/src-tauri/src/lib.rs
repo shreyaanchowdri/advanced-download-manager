@@ -1,11 +1,10 @@
 use download_engine::DownloadEngine;
-use media_engine::{
-    analyze_media_url, download_dash_to_file, download_hls_to_file,
-    extract_browse_result, scan_page_links, BrowsePageResult, MediaAnalysis, MediaKind,
-    ProtectionStatus, ScannedLink,
-};
 #[cfg(not(target_os = "android"))]
 use media_engine::download_and_mux_with_ffmpeg;
+use media_engine::{
+    analyze_media_url, download_dash_to_file, download_hls_to_file, extract_browse_result,
+    scan_page_links, BrowsePageResult, MediaAnalysis, MediaKind, ProtectionStatus, ScannedLink,
+};
 use security::{safe_destination_path, validate_download_url};
 use shared_types::{
     infer_category, AppSettings, DownloadPriority, DownloadProgress, DownloadRequest,
@@ -509,7 +508,7 @@ async fn add_torrent(
     });
 
     Ok(TorrentProgress {
-        id: u32::MAX,
+        id: u32::MAX as usize,
         name: "Fetching torrent metadata...".into(),
         info_hash: String::new(),
         downloaded_bytes: 0,
@@ -772,249 +771,236 @@ async fn start_capture_bridge(app: AppHandle, expected_token: String) -> u16 {
                                 let app_dl = app.clone();
                                 let url_dl = target.clone();
                                 let name_dl = custom_name.clone();
-                                    tauri::async_runtime::spawn(async move {
-                                        let state = app_dl.state::<AppState>();
-                                        let Ok(settings) = state
-                                            .engine
-                                            .storage
-                                            .get_settings(&state.default_dest)
-                                            .await
-                                        else {
-                                            return;
-                                        };
-                                        let low = url_dl.to_lowercase();
-                                        if low.starts_with("magnet:?")
-                                            || low.ends_with(".torrent")
-                                            || low.contains(".torrent?")
+                                tauri::async_runtime::spawn(async move {
+                                    let state = app_dl.state::<AppState>();
+                                    let Ok(settings) = state
+                                        .engine
+                                        .storage
+                                        .get_settings(&state.default_dest)
+                                        .await
+                                    else {
+                                        return;
+                                    };
+                                    let low = url_dl.to_lowercase();
+                                    if low.starts_with("magnet:?")
+                                        || low.ends_with(".torrent")
+                                        || low.contains(".torrent?")
+                                    {
+                                        let display = name_dl.clone().unwrap_or_else(|| {
+                                            "Fetching torrent metadata...".into()
+                                        });
                                         {
-                                            let display = name_dl.clone().unwrap_or_else(|| {
-                                                "Fetching torrent metadata...".into()
-                                            });
-                                            {
-                                                let mut pending =
-                                                    state.pending_torrents.lock().await;
-                                                if !pending.iter().any(|(u, _)| u == &url_dl) {
-                                                    pending.push((url_dl.clone(), display));
-                                                }
+                                            let mut pending = state.pending_torrents.lock().await;
+                                            if !pending.iter().any(|(u, _)| u == &url_dl) {
+                                                pending.push((url_dl.clone(), display));
                                             }
-                                            let res = state
-                                                .torrents
-                                                .add_torrent_to_dir(
-                                                    &url_dl,
-                                                    Some(&settings.default_destination),
-                                                )
-                                                .await;
-                                            {
-                                                let mut pending =
-                                                    state.pending_torrents.lock().await;
-                                                pending.retain(|(u, _)| u != &url_dl);
-                                            }
-                                            match res {
-                                                Ok(progress) => {
-                                                    let _ = state
-                                                        .engine
-                                                        .storage
-                                                        .upsert_saved_torrent(&SavedTorrent {
-                                                            info_hash: progress.info_hash,
-                                                            source: url_dl.clone(),
-                                                            name: progress.name,
-                                                            destination: settings
-                                                                .default_destination,
-                                                            status: progress.status,
-                                                        })
-                                                        .await;
-                                                    let _ = app_dl
-                                                        .emit("browser-magnet-captured", url_dl);
-                                                }
-                                                Err(e) => {
-                                                    let _ =
-                                                        app_dl.emit("torrent-error", e.to_string());
-                                                }
-                                            }
-                                            return;
                                         }
-                                        if kind == MediaKind::Hls
-                                            || kind == MediaKind::Dash
-                                            || low.contains(".m3u8")
-                                            || low.contains(".mpd")
-                                        {
-                                            let is_dash =
-                                                kind == MediaKind::Dash || low.contains(".mpd");
-                                            let base_name = name_dl.unwrap_or_else(|| {
-                                                format!(
-                                                    "video_{}.mp4",
-                                                    uuid::Uuid::new_v4()
-                                                        .to_string()
-                                                        .chars()
-                                                        .take(8)
-                                                        .collect::<String>()
-                                                )
-                                            });
-                                            let Ok(dest) = safe_destination_path(
-                                                Path::new(&settings.default_destination),
-                                                &base_name,
-                                            ) else {
-                                                return;
-                                            };
-                                            let final_name = dest
-                                                .file_name()
-                                                .map(|n| n.to_string_lossy().to_string())
-                                                .unwrap_or(base_name);
-                                            let mut job = DownloadProgress {
-                                                id: uuid::Uuid::new_v4().to_string(),
-                                                url: url_dl.clone(),
-                                                filename: final_name.clone(),
-                                                destination: dest.to_string_lossy().to_string(),
-                                                downloaded_bytes: 0,
-                                                total_bytes: None,
-                                                speed_bytes_per_second: 0,
-                                                eta_seconds: None,
-                                                percentage: Some(0.0),
-                                                connections: 6,
-                                                priority: DownloadPriority::Normal,
-                                                category: infer_category(&final_name),
-                                                status: DownloadStatus::Downloading,
-                                                error: None,
-                                            };
-                                            let _ =
-                                                state.engine.storage.upsert_download(&job).await;
-                                            let _ = app_dl.emit("download-progress", job.clone());
-                                            let client = state.engine.network_client().await;
-                                            let app_prog = app_dl.clone();
-                                            let storage_prog = state.engine.storage.clone();
-                                            let mut last_emit = std::time::Instant::now();
-                                            let start_time = std::time::Instant::now();
-                                            let res = if is_dash {
-                                                download_dash_to_file(
-                                                    &client,
-                                                    &url_dl,
-                                                    &dest,
-                                                    |bytes, done, total| {
-                                                        if last_emit.elapsed().as_millis() >= 400
-                                                            || done == total
-                                                        {
-                                                            last_emit = std::time::Instant::now();
-                                                            let secs = start_time
-                                                                .elapsed()
-                                                                .as_secs_f64()
-                                                                .max(0.2);
-                                                            job.downloaded_bytes = bytes;
-                                                            job.speed_bytes_per_second =
-                                                                (bytes as f64 / secs) as u64;
-                                                            job.percentage = Some(
-                                                                (done as f64 / total.max(1) as f64)
-                                                                    * 100.0,
-                                                            );
-                                                            let _ = app_prog.emit(
-                                                                "download-progress",
-                                                                job.clone(),
-                                                            );
-                                                        }
-                                                    },
-                                                )
-                                                .await
-                                            } else {
-                                                download_hls_to_file(
-                                                    &client,
-                                                    &url_dl,
-                                                    &dest,
-                                                    |bytes, done, total| {
-                                                        if last_emit.elapsed().as_millis() >= 400
-                                                            || done == total
-                                                        {
-                                                            last_emit = std::time::Instant::now();
-                                                            let secs = start_time
-                                                                .elapsed()
-                                                                .as_secs_f64()
-                                                                .max(0.2);
-                                                            job.downloaded_bytes = bytes;
-                                                            job.speed_bytes_per_second =
-                                                                (bytes as f64 / secs) as u64;
-                                                            job.percentage = Some(
-                                                                (done as f64 / total.max(1) as f64)
-                                                                    * 100.0,
-                                                            );
-                                                            let _ = app_prog.emit(
-                                                                "download-progress",
-                                                                job.clone(),
-                                                            );
-                                                        }
-                                                    },
-                                                )
-                                                .await
-                                            };
-                                            match res {
-                                                Ok(total_bytes) => {
-                                                    job.downloaded_bytes = total_bytes;
-                                                    job.total_bytes = Some(total_bytes);
-                                                    job.percentage = Some(100.0);
-                                                    job.status = DownloadStatus::Completed;
-                                                }
-                                                Err(e) => {
-                                                    job.status = DownloadStatus::Failed;
-                                                    job.error = Some(e.to_string());
-                                                }
-                                            }
-                                            let _ = storage_prog.upsert_download(&job).await;
-                                            let _ = app_prog.emit("download-progress", job);
-                                            return;
-                                        }
-                                        state.engine.set_global_speed_limit(
-                                            settings.global_speed_limit_bps,
-                                        );
-                                        let req = DownloadRequest {
-                                            url: url_dl,
-                                            filename: name_dl,
-                                            destination: None,
-                                            connections: None,
-                                            priority: None,
-                                            headers: fwd_headers_opt,
-                                        };
-                                        match state
-                                            .engine
-                                            .create_job(
-                                                req,
-                                                &settings.default_destination,
-                                                settings.default_connections,
+                                        let res = state
+                                            .torrents
+                                            .add_torrent_to_dir(
+                                                &url_dl,
+                                                Some(&settings.default_destination),
                                             )
-                                            .await
+                                            .await;
                                         {
-                                            Ok(job) => {
-                                                spawn_download_task(
-                                                    app_dl.clone(),
-                                                    Arc::clone(&state.engine),
-                                                    job.id,
-                                                );
+                                            let mut pending = state.pending_torrents.lock().await;
+                                            pending.retain(|(u, _)| u != &url_dl);
+                                        }
+                                        match res {
+                                            Ok(progress) => {
+                                                let _ = state
+                                                    .engine
+                                                    .storage
+                                                    .upsert_saved_torrent(&SavedTorrent {
+                                                        info_hash: progress.info_hash,
+                                                        source: url_dl.clone(),
+                                                        name: progress.name,
+                                                        destination: settings.default_destination,
+                                                        status: progress.status,
+                                                    })
+                                                    .await;
+                                                let _ =
+                                                    app_dl.emit("browser-magnet-captured", url_dl);
                                             }
                                             Err(e) => {
-                                                let _ = app_dl.emit("download-error", e.to_string());
+                                                let _ = app_dl.emit("torrent-error", e.to_string());
                                             }
                                         }
-                                    });
-                                } else if frame_flag {
-                                    let app_fr = app.clone();
-                                    let items_fr = Arc::clone(&items);
-                                    let frame_url = target.clone();
-                                    tauri::async_runtime::spawn(async move {
-                                        let state = app_fr.state::<AppState>();
+                                        return;
+                                    }
+                                    if kind == MediaKind::Hls
+                                        || kind == MediaKind::Dash
+                                        || low.contains(".m3u8")
+                                        || low.contains(".mpd")
+                                    {
+                                        let is_dash =
+                                            kind == MediaKind::Dash || low.contains(".mpd");
+                                        let base_name = name_dl.unwrap_or_else(|| {
+                                            format!(
+                                                "video_{}.mp4",
+                                                uuid::Uuid::new_v4()
+                                                    .to_string()
+                                                    .chars()
+                                                    .take(8)
+                                                    .collect::<String>()
+                                            )
+                                        });
+                                        let Ok(dest) = safe_destination_path(
+                                            Path::new(&settings.default_destination),
+                                            &base_name,
+                                        ) else {
+                                            return;
+                                        };
+                                        let final_name = dest
+                                            .file_name()
+                                            .map(|n| n.to_string_lossy().to_string())
+                                            .unwrap_or(base_name);
+                                        let mut job = DownloadProgress {
+                                            id: uuid::Uuid::new_v4().to_string(),
+                                            url: url_dl.clone(),
+                                            filename: final_name.clone(),
+                                            destination: dest.to_string_lossy().to_string(),
+                                            downloaded_bytes: 0,
+                                            total_bytes: None,
+                                            speed_bytes_per_second: 0,
+                                            eta_seconds: None,
+                                            percentage: Some(0.0),
+                                            connections: 6,
+                                            priority: DownloadPriority::Normal,
+                                            category: infer_category(&final_name),
+                                            status: DownloadStatus::Downloading,
+                                            error: None,
+                                        };
+                                        let _ = state.engine.storage.upsert_download(&job).await;
+                                        let _ = app_dl.emit("download-progress", job.clone());
                                         let client = state.engine.network_client().await;
-                                        if let Ok(html) = client.get_text(&frame_url).await {
-                                            for found in scan_page_links(&html, &frame_url) {
-                                                push_captured_item(&items_fr, &app_fr, found).await;
+                                        let app_prog = app_dl.clone();
+                                        let storage_prog = state.engine.storage.clone();
+                                        let mut last_emit = std::time::Instant::now();
+                                        let start_time = std::time::Instant::now();
+                                        let res = if is_dash {
+                                            download_dash_to_file(
+                                                &client,
+                                                &url_dl,
+                                                &dest,
+                                                |bytes, done, total| {
+                                                    if last_emit.elapsed().as_millis() >= 400
+                                                        || done == total
+                                                    {
+                                                        last_emit = std::time::Instant::now();
+                                                        let secs = start_time
+                                                            .elapsed()
+                                                            .as_secs_f64()
+                                                            .max(0.2);
+                                                        job.downloaded_bytes = bytes;
+                                                        job.speed_bytes_per_second =
+                                                            (bytes as f64 / secs) as u64;
+                                                        job.percentage = Some(
+                                                            (done as f64 / total.max(1) as f64)
+                                                                * 100.0,
+                                                        );
+                                                        let _ = app_prog
+                                                            .emit("download-progress", job.clone());
+                                                    }
+                                                },
+                                            )
+                                            .await
+                                        } else {
+                                            download_hls_to_file(
+                                                &client,
+                                                &url_dl,
+                                                &dest,
+                                                |bytes, done, total| {
+                                                    if last_emit.elapsed().as_millis() >= 400
+                                                        || done == total
+                                                    {
+                                                        last_emit = std::time::Instant::now();
+                                                        let secs = start_time
+                                                            .elapsed()
+                                                            .as_secs_f64()
+                                                            .max(0.2);
+                                                        job.downloaded_bytes = bytes;
+                                                        job.speed_bytes_per_second =
+                                                            (bytes as f64 / secs) as u64;
+                                                        job.percentage = Some(
+                                                            (done as f64 / total.max(1) as f64)
+                                                                * 100.0,
+                                                        );
+                                                        let _ = app_prog
+                                                            .emit("download-progress", job.clone());
+                                                    }
+                                                },
+                                            )
+                                            .await
+                                        };
+                                        match res {
+                                            Ok(total_bytes) => {
+                                                job.downloaded_bytes = total_bytes;
+                                                job.total_bytes = Some(total_bytes);
+                                                job.percentage = Some(100.0);
+                                                job.status = DownloadStatus::Completed;
+                                            }
+                                            Err(e) => {
+                                                job.status = DownloadStatus::Failed;
+                                                job.error = Some(e.to_string());
                                             }
                                         }
-                                    });
-                                } else {
-                                    push_captured_item(
-                                        &items,
-                                        &app,
-                                        ScannedLink { url: target, kind },
-                                    )
+                                        let _ = storage_prog.upsert_download(&job).await;
+                                        let _ = app_prog.emit("download-progress", job);
+                                        return;
+                                    }
+                                    state
+                                        .engine
+                                        .set_global_speed_limit(settings.global_speed_limit_bps);
+                                    let req = DownloadRequest {
+                                        url: url_dl,
+                                        filename: name_dl,
+                                        destination: None,
+                                        connections: None,
+                                        priority: None,
+                                        headers: fwd_headers_opt,
+                                    };
+                                    match state
+                                        .engine
+                                        .create_job(
+                                            req,
+                                            &settings.default_destination,
+                                            settings.default_connections,
+                                        )
+                                        .await
+                                    {
+                                        Ok(job) => {
+                                            spawn_download_task(
+                                                app_dl.clone(),
+                                                Arc::clone(&state.engine),
+                                                job.id,
+                                            );
+                                        }
+                                        Err(e) => {
+                                            let _ = app_dl.emit("download-error", e.to_string());
+                                        }
+                                    }
+                                });
+                            } else if frame_flag {
+                                let app_fr = app.clone();
+                                let items_fr = Arc::clone(&items);
+                                let frame_url = target.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    let state = app_fr.state::<AppState>();
+                                    let client = state.engine.network_client().await;
+                                    if let Ok(html) = client.get_text(&frame_url).await {
+                                        for found in scan_page_links(&html, &frame_url) {
+                                            push_captured_item(&items_fr, &app_fr, found).await;
+                                        }
+                                    }
+                                });
+                            } else {
+                                push_captured_item(&items, &app, ScannedLink { url: target, kind })
                                     .await;
-                                }
                             }
                         }
                     }
+                }
                 let _ = socket
                     .write_all(b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n")
                     .await;
@@ -1170,25 +1156,35 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
     // Block ad images and iframes (not just fetch/XHR)
     try {{
       const origImgSrc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'src');
-      if (origImgSrc && origImgSrc.set) {{
-        HTMLImageElement.prototype.__defineSetter__('src', function(u) {{
-          if (SHIELDS && typeof u === 'string' && isAd(u)) {{
-            origFetchRef(SHIELD_PING).catch(() => {{}});
-            this.src = 'about:blank';
-            return;
+      if (origImgSrc && origImgSrc.set && origImgSrc.get) {{
+        Object.defineProperty(HTMLImageElement.prototype, 'src', {{
+          configurable: true,
+          enumerable: true,
+          get: origImgSrc.get,
+          set(u) {{
+            if (SHIELDS && typeof u === 'string' && isAd(u)) {{
+              origFetchRef(SHIELD_PING).catch(() => {{}});
+              origImgSrc.set.call(this, 'about:blank');
+              return;
+            }}
+            origImgSrc.set.call(this, u);
           }}
-          origImgSrc.set.call(this, u);
         }});
       }}
       const origIframeSrc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'src');
-      if (origIframeSrc && origIframeSrc.set) {{
-        HTMLIFrameElement.prototype.__defineSetter__('src', function(u) {{
-          if (SHIELDS && typeof u === 'string' && isAd(u)) {{
-            origFetchRef(SHIELD_PING).catch(() => {{}});
-            this.src = 'about:blank';
-            return;
+      if (origIframeSrc && origIframeSrc.set && origIframeSrc.get) {{
+        Object.defineProperty(HTMLIFrameElement.prototype, 'src', {{
+          configurable: true,
+          enumerable: true,
+          get: origIframeSrc.get,
+          set(u) {{
+            if (SHIELDS && typeof u === 'string' && isAd(u)) {{
+              origFetchRef(SHIELD_PING).catch(() => {{}});
+              origIframeSrc.set.call(this, 'about:blank');
+              return;
+            }}
+            origIframeSrc.set.call(this, u);
           }}
-          origIframeSrc.set.call(this, u);
         }});
       }}
     }} catch (_) {{}}
@@ -1751,10 +1747,7 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 if let Ok(list) = engine_resume.storage.list_downloads().await {
                     for d in list {
-                        if matches!(
-                            d.status,
-                            DownloadStatus::Queued | DownloadStatus::Paused
-                        ) {
+                        if d.status == DownloadStatus::Queued {
                             let eng = Arc::clone(&engine_resume);
                             let ah = app_handle_resume.clone();
                             let id = d.id.clone();
@@ -1883,7 +1876,10 @@ pub fn run() {
                                 format!("{avg_pct}% • {speed_mb:.2} MB/s")
                             }
                         });
-                        if tokio::fs::write(&notify_tmp, payload.to_string()).await.is_ok() {
+                        if tokio::fs::write(&notify_tmp, payload.to_string())
+                            .await
+                            .is_ok()
+                        {
                             let _ = tokio::fs::rename(&notify_tmp, &notify_path).await;
                         }
                     }
