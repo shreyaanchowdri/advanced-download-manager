@@ -214,6 +214,15 @@ export default function App() {
   const [showBrowserMenu, setShowBrowserMenu] = useState(false);
   const [browserPaneActive, setBrowserPaneActive] = useState(false);
   const browserPaneRef = useRef<HTMLDivElement | null>(null);
+  const [showCategoryDrawer, setShowCategoryDrawer] = useState(false);
+  const [downloadModal, setDownloadModal] = useState<{
+    url: string;
+    filename: string;
+    destination: string;
+    connections: number;
+    sequential: boolean;
+    wifiOnly: boolean;
+  } | null>(null);
   const [themeMode, setThemeMode] = useState<'system' | 'dark' | 'light'>(() => {
     try {
       const saved = localStorage.getItem('adm_theme');
@@ -490,12 +499,28 @@ export default function App() {
     [unifiedTransfers]
   );
 
-  async function queueUrl(targetUrl: string) {
+  function guessFilenameFromUrl(rawUrl: string): string {
+    try {
+      const u = new URL(rawUrl.trim());
+      if (u.protocol === 'magnet:') {
+        return u.searchParams.get('dn') || 'Torrent Download';
+      }
+      const seg = decodeURIComponent(u.pathname.split('/').filter(Boolean).pop() || '');
+      return seg || '';
+    } catch {
+      return '';
+    }
+  }
+
+  async function queueUrl(
+    targetUrl: string,
+    opts?: { filename?: string; destination?: string; connections?: number }
+  ) {
     setErrorMsg(null);
     const trimmed = targetUrl.trim();
     const unquoted = trimmed.replace(/^["']|["']$/g, '').trim();
     const lower = unquoted.toLowerCase();
-    const dest = customDest.trim() || undefined;
+    const dest = opts?.destination?.trim() || customDest.trim() || undefined;
 
     if (lower.startsWith('magnet:?') || lower.endsWith('.torrent') || lower.includes('.torrent?')) {
       setAddingTransfer(true);
@@ -516,8 +541,9 @@ export default function App() {
 
     const request: DownloadRequest = {
       url: unquoted,
+      filename: opts?.filename?.trim() || undefined,
       destination: dest,
-      connections: settings.defaultConnections,
+      connections: opts?.connections ?? settings.defaultConnections,
       priority: 'normal',
     };
     setAddingTransfer(true);
@@ -535,14 +561,16 @@ export default function App() {
 
   async function handleAddDownload(e: React.FormEvent) {
     e.preventDefault();
-    if (!urlInput.trim() || addingTransfer) return;
-    const submitted = urlInput;
-    try {
-      await queueUrl(submitted);
-      setUrlInput((curr) => (curr === submitted ? '' : curr));
-    } catch (err) {
-      setErrorMsg(String(err));
-    }
+    const raw = urlInput.trim();
+    if (!raw || addingTransfer) return;
+    setDownloadModal({
+      url: raw,
+      filename: guessFilenameFromUrl(raw),
+      destination: customDest.trim() || settings.defaultDestination,
+      connections: settings.defaultConnections,
+      sequential: false,
+      wifiOnly: false,
+    });
   }
 
   queueUrlRef.current = queueUrl;
@@ -1032,6 +1060,14 @@ export default function App() {
             <div className="min-h-0 flex-1 overflow-auto">
               <div className="flex flex-col gap-2 p-2.5 md:hidden">
                 <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setShowCategoryDrawer(true)}
+                    className="rounded-md border border-neutral-800 bg-neutral-900 px-2.5 py-1.5 text-xs text-neutral-200"
+                    title="Categories & Quick Settings"
+                  >
+                    ☰
+                  </button>
                   <input
                     type="text"
                     value={searchQuery}
@@ -2295,6 +2331,248 @@ export default function App() {
                 className="rounded-lg bg-emerald-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
               >
                 Apply Selection
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* 1DM-style Slide-out Categories & Quick Sliders Drawer */}
+      {showCategoryDrawer && (
+        <div
+          className="fixed inset-0 z-50 flex bg-black/70"
+          onClick={() => setShowCategoryDrawer(false)}
+        >
+          <div
+            className="flex h-full w-72 max-w-[85vw] flex-col overflow-y-auto border-r border-neutral-800 bg-neutral-950 p-4 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-3 flex items-center justify-between border-b border-neutral-800 pb-2.5">
+              <span className="text-sm font-bold text-neutral-100">Categories &amp; Limits</span>
+              <button
+                type="button"
+                onClick={() => setShowCategoryDrawer(false)}
+                className="rounded px-2 py-0.5 text-sm text-neutral-400 hover:bg-neutral-800"
+              >
+                ×
+              </button>
+            </div>
+            <div className="mb-1.5 text-[10px] font-bold tracking-wider text-neutral-500 uppercase">
+              Types
+            </div>
+            <div className="flex flex-col gap-1">
+              {(
+                [
+                  ['Everything', 'all', 'all', '▦'],
+                  ['Torrents', 'all', 'torrent', '🧲'],
+                  ['Videos', 'video', 'all', '🎬'],
+                  ['Music / Audio', 'audio', 'all', '🎵'],
+                  ['Compressed', 'archives', 'all', '📦'],
+                  ['Documents', 'documents', 'all', '📄'],
+                  ['Others', 'other', 'all', '📁'],
+                ] as const
+              ).map(([label, cat, eng, icon]) => {
+                const active = categoryFilter === cat && engineFilter === eng;
+                return (
+                  <button
+                    key={label}
+                    type="button"
+                    onClick={() => {
+                      setCategoryFilter(cat);
+                      setEngineFilter(eng);
+                      setShowCategoryDrawer(false);
+                    }}
+                    className={`flex items-center gap-3 rounded-lg px-3 py-2 text-left text-xs font-medium transition-colors ${
+                      active
+                        ? 'bg-emerald-600/20 text-emerald-400'
+                        : 'text-neutral-300 hover:bg-neutral-900'
+                    }`}
+                  >
+                    <span className="text-sm">{icon}</span>
+                    <span>{label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="mt-5 border-t border-neutral-800 pt-4">
+              <div className="mb-2 text-[10px] font-bold tracking-wider text-neutral-500 uppercase">
+                Download Location
+              </div>
+              <div className="truncate rounded-lg border border-neutral-800 bg-neutral-900 px-2.5 py-1.5 text-[11px] text-neutral-300">
+                {customDest.trim() || settings.defaultDestination}
+              </div>
+
+              <div className="mt-4">
+                <div className="flex justify-between text-xs text-neutral-300">
+                  <span>Concurrent downloads</span>
+                  <span className="font-semibold text-emerald-400">
+                    {settings.maxConcurrentDownloads}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={1}
+                  max={10}
+                  value={settings.maxConcurrentDownloads}
+                  onChange={(e) => {
+                    const updated = { ...settings, maxConcurrentDownloads: Number(e.target.value) };
+                    setSettings(updated);
+                    if (isTauri) invoke('save_settings', { settings: updated }).catch(() => {});
+                  }}
+                  className="mt-1 w-full accent-emerald-500"
+                />
+              </div>
+
+              <div className="mt-3">
+                <div className="flex justify-between text-xs text-neutral-300">
+                  <span>Number of parts (segments)</span>
+                  <span className="font-semibold text-cyan-400">
+                    {settings.defaultConnections}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={1}
+                  max={32}
+                  value={settings.defaultConnections}
+                  onChange={(e) => {
+                    const updated = { ...settings, defaultConnections: Number(e.target.value) };
+                    setSettings(updated);
+                    if (isTauri) invoke('save_settings', { settings: updated }).catch(() => {});
+                  }}
+                  className="mt-1 w-full accent-cyan-500"
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 1DM-style "Download file!" Pre-Add Dialog */}
+      {downloadModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+          <div className="w-full max-w-md rounded-2xl border border-neutral-800 bg-neutral-900 p-4 shadow-2xl">
+            <div className="mb-3 flex items-center justify-between border-b border-neutral-800 pb-2.5">
+              <h3 className="text-sm font-bold text-neutral-100">Download file!</h3>
+              <button
+                type="button"
+                onClick={() => navigator.clipboard?.writeText(downloadModal.url).catch(() => {})}
+                className="rounded-md border border-neutral-700 px-2 py-1 text-[11px] text-neutral-300 hover:bg-neutral-800"
+                title="Copy Link"
+              >
+                Copy Link
+              </button>
+            </div>
+
+            <div className="space-y-3 text-xs">
+              <div>
+                <label className="text-[11px] text-neutral-400">Link</label>
+                <input
+                  type="text"
+                  value={downloadModal.url}
+                  onChange={(e) => setDownloadModal({ ...downloadModal, url: e.target.value })}
+                  className="mt-1 w-full rounded-lg border border-neutral-700 bg-neutral-950 px-3 py-2 text-xs text-neutral-100 outline-none focus:border-emerald-500"
+                />
+              </div>
+
+              <div>
+                <label className="text-[11px] text-neutral-400">Save as</label>
+                <input
+                  type="text"
+                  value={downloadModal.filename}
+                  onChange={(e) =>
+                    setDownloadModal({ ...downloadModal, filename: e.target.value })
+                  }
+                  placeholder="Auto-detect from server/magnet"
+                  className="mt-1 w-full rounded-lg border border-neutral-700 bg-neutral-950 px-3 py-2 text-xs text-neutral-100 outline-none focus:border-emerald-500"
+                />
+              </div>
+
+              <div>
+                <label className="text-[11px] text-neutral-400">Destination folder</label>
+                <input
+                  type="text"
+                  value={downloadModal.destination}
+                  onChange={(e) =>
+                    setDownloadModal({ ...downloadModal, destination: e.target.value })
+                  }
+                  className="mt-1 w-full rounded-lg border border-neutral-700 bg-neutral-950 px-3 py-2 text-xs text-neutral-100 outline-none focus:border-emerald-500"
+                />
+              </div>
+
+              <div>
+                <div className="flex justify-between text-[11px] text-neutral-300">
+                  <span>Connections / Parts</span>
+                  <span className="font-semibold text-emerald-400">
+                    {downloadModal.connections}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={1}
+                  max={32}
+                  value={downloadModal.connections}
+                  onChange={(e) =>
+                    setDownloadModal({ ...downloadModal, connections: Number(e.target.value) })
+                  }
+                  className="mt-1 w-full accent-emerald-500"
+                />
+              </div>
+
+              <div className="flex flex-wrap gap-4 pt-1 text-xs text-neutral-300">
+                <label className="flex items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    checked={downloadModal.sequential}
+                    onChange={(e) =>
+                      setDownloadModal({ ...downloadModal, sequential: e.target.checked })
+                    }
+                    className="accent-emerald-500"
+                  />
+                  Sequential download
+                </label>
+                <label className="flex items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    checked={downloadModal.wifiOnly}
+                    onChange={(e) =>
+                      setDownloadModal({ ...downloadModal, wifiOnly: e.target.checked })
+                    }
+                    className="accent-emerald-500"
+                  />
+                  Wi-Fi only
+                </label>
+              </div>
+            </div>
+
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDownloadModal(null)}
+                className="rounded-lg border border-neutral-700 px-3.5 py-1.5 text-xs text-neutral-300 hover:bg-neutral-800"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={addingTransfer || !downloadModal.url.trim()}
+                onClick={async () => {
+                  const modal = downloadModal;
+                  setDownloadModal(null);
+                  try {
+                    await queueUrl(modal.url, {
+                      filename: modal.filename,
+                      destination: modal.destination,
+                      connections: modal.connections,
+                    });
+                    setUrlInput('');
+                  } catch (err) {
+                    setErrorMsg(String(err));
+                  }
+                }}
+                className="rounded-lg bg-emerald-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+              >
+                Start
               </button>
             </div>
           </div>
