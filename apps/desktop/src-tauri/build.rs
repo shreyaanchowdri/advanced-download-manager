@@ -405,6 +405,7 @@ class DownloadForegroundService : Service() {
     private fun mimeForExt(ext: String): String {
         return when (ext) {
             "mp4", "m4v" -> "video/mp4"
+            "ts" -> "video/mp2t"
             "mkv" -> "video/x-matroska"
             "webm" -> "video/webm"
             "mov" -> "video/quicktime"
@@ -1179,6 +1180,7 @@ class MainActivity : TauriActivity() {
         val ext = file.extension.lowercase()
         mime = when (ext) {
           "mp4", "m4v" -> "video/mp4"
+          "ts" -> "video/mp2t"
           "mkv" -> "video/x-matroska"
           "webm" -> "video/webm"
           "mov" -> "video/quicktime"

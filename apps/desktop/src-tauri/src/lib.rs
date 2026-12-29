@@ -200,8 +200,11 @@ fn load_download_meta(data_dir: &Path) -> HashMap<String, DownloadMeta> {
 
 fn save_download_meta(data_dir: &Path, map: &HashMap<String, DownloadMeta>) {
     let path = data_dir.join("download_meta.json");
+    let tmp = data_dir.join("download_meta.json.tmp");
     if let Ok(json) = serde_json::to_string(map) {
-        let _ = std::fs::write(path, json);
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
     }
 }
 
@@ -445,7 +448,12 @@ fn spawn_hls_dash_task(
 
         {
             let mut flags = media_pause_flags.lock().await;
-            flags.remove(&job.id);
+            if flags
+                .get(&job.id)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &pause_flag))
+            {
+                flags.remove(&job.id);
+            }
         }
 
         match res {
@@ -596,6 +604,8 @@ async fn pump_download_queue(
             || m.and_then(|x| x.media_type.as_deref())
                 .is_some_and(|t| t == "HLS" || t == "DASH");
         if is_stream {
+            job.status = DownloadStatus::Connecting;
+            let _ = engine.storage.upsert_download(&job).await;
             let hdrs = m.map(|x| x.headers.clone()).filter(|h| !h.is_empty());
             spawn_hls_dash_task(
                 app.clone(),
@@ -1035,6 +1045,15 @@ async fn delete_download(state: State<'_, AppState>, id: String) -> Result<(), S
     if let Some(flag) = state.media_pause_flags.lock().await.get(&id).cloned() {
         flag.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+    if let Ok(Some(job)) = state.engine.storage.get_download(&id).await {
+        let dest = PathBuf::from(&job.destination);
+        let part = PathBuf::from(format!("{}.part", dest.display()));
+        let _ = std::fs::remove_file(part);
+        if let Some(fname) = dest.file_name().and_then(|s| s.to_str()) {
+            let state_file = dest.with_file_name(format!(".{fname}.adm_state"));
+            let _ = std::fs::remove_file(state_file);
+        }
+    }
     {
         let mut g = state.download_meta.write().await;
         if g.remove(&id).is_some() {
@@ -1357,8 +1376,11 @@ fn load_data_usage(data_dir: &Path) -> DataUsageStats {
 
 fn save_data_usage(data_dir: &Path, stats: &DataUsageStats) {
     let path = data_dir.join("data_usage.json");
+    let tmp = data_dir.join("data_usage.json.tmp");
     if let Ok(json) = serde_json::to_string_pretty(stats) {
-        let _ = std::fs::write(path, json);
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
     }
 }
 
@@ -4506,7 +4528,7 @@ pub fn run() {
                                                     std::sync::atomic::Ordering::SeqCst,
                                                 );
                                             }
-                                            let _ = engine_notify.pause(&d.id).await;
+                                            let _ = engine_notify.pause_download(&d.id).await;
                                             d.status = DownloadStatus::Queued;
                                             d.speed_bytes_per_second = 0;
                                             d.eta_seconds = None;
@@ -4536,7 +4558,7 @@ pub fn run() {
                                         {
                                             flag.store(true, std::sync::atomic::Ordering::SeqCst);
                                         }
-                                        let _ = engine_notify.pause(&d.id).await;
+                                        let _ = engine_notify.pause_download(&d.id).await;
                                         d.status = DownloadStatus::Paused;
                                         d.speed_bytes_per_second = 0;
                                         d.eta_seconds = None;
