@@ -26,15 +26,65 @@ pub fn sanitize_filename(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
         .map(|c| match c {
-            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '\0'..='\x1f' => '_',
+            '<'
+            | '>'
+            | ':'
+            | '"'
+            | '/'
+            | '\\'
+            | '|'
+            | '?'
+            | '*'
+            | '\0'..='\x1f'
+            | '\x7f'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => '_',
             _ => c,
         })
         .collect();
-    let trimmed = cleaned.trim_matches(|c: char| c.is_whitespace() || c == '.');
+    let truncated: String = cleaned
+        .trim_matches(|c: char| c.is_whitespace() || c == '.')
+        .chars()
+        .take(180)
+        .collect();
+    let trimmed = truncated.trim_matches(|c: char| c.is_whitespace() || c == '.');
     if trimmed.is_empty() {
-        "download.bin".to_string()
+        return "download.bin".to_string();
+    }
+    let stem = trimmed
+        .split('.')
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_uppercase();
+    let is_reserved = matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_reserved {
+        format!("_{trimmed}")
     } else {
-        trimmed.chars().take(180).collect()
+        trimmed.to_string()
     }
 }
 

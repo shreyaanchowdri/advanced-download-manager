@@ -419,7 +419,8 @@ async fn scan_page_media(
 
 fn resolve_search_or_url(input: &str, search_engine: &str) -> String {
     let trimmed = input.trim();
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
         return trimmed.to_string();
     }
     if !trimmed.contains(' ') && trimmed.contains('.') {
@@ -1048,9 +1049,9 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
   }}
   const IS_CHALLENGE_PAGE = /cloudflare\.com$/i.test(location.hostname) || location.pathname.startsWith('/cdn-cgi/');
   const origFetchRef = window.fetch.bind(window);
-  if (window === window.top) {{
-    origFetchRef(CLEAR_ENDPOINT).catch(() => {{}});
-  }}
+  const clearPromise = window === window.top
+    ? origFetchRef(CLEAR_ENDPOINT).catch(() => {{}})
+    : Promise.resolve();
   const seen = new Set();
   const seenFrames = new Set();
   const captured = [];
@@ -1113,6 +1114,7 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
   }}
   function report(u) {{
     try {{
+      if (u && typeof u === 'object' && typeof u.href === 'string') u = u.href;
       if (!u || typeof u !== 'string') return;
       if (u.startsWith("http://127.0.0.1:{port}/")) return;
       const abs = u.toLowerCase().startsWith('magnet:?') ? u : new URL(u, location.href).toString();
@@ -1131,7 +1133,7 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
   if (!IS_CHALLENGE_PAGE) {{
     const origFetch = window.fetch;
     window.fetch = function(input, init) {{
-      const u = typeof input === 'string' ? input : input?.url;
+      const u = typeof input === 'string' ? input : (input instanceof URL ? input.href : input?.url);
       if (u && u.startsWith("http://127.0.0.1:{port}/")) {{
         return origFetch.apply(this, arguments);
       }}
@@ -1460,12 +1462,17 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
       }}
     }}, 3000);
   }}
-  if (document.readyState === 'loading') {{
-    window.addEventListener('DOMContentLoaded', () => {{ mountBar(); scanDom(true); syncFromBridge(); }});
-  }} else {{
+  const initCapture = () => {{
     mountBar();
-    scanDom(true);
-    syncFromBridge();
+    clearPromise.finally(() => {{
+      scanDom(true);
+      syncFromBridge();
+    }});
+  }};
+  if (document.readyState === 'loading') {{
+    window.addEventListener('DOMContentLoaded', initCapture);
+  }} else {{
+    initCapture();
   }}
   // Lightweight observation: only react when media/iframe elements are added.
   try {{
@@ -1521,11 +1528,22 @@ async fn open_live_browser(
 
     #[cfg(not(mobile))]
     {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static LAST_SHIELDS: AtomicBool = AtomicBool::new(true);
+        static LAST_INCOGNITO: AtomicBool = AtomicBool::new(false);
+
         if let Some(win) = app.get_webview_window("adm-browser") {
-            let _ = win.navigate(parsed);
-            let _ = win.set_focus();
-            return Ok(());
+            let same_mode = LAST_SHIELDS.load(Ordering::Relaxed) == shields
+                && LAST_INCOGNITO.load(Ordering::Relaxed) == incognito;
+            if same_mode {
+                let _ = win.navigate(parsed);
+                let _ = win.set_focus();
+                return Ok(());
+            }
+            let _ = win.close();
         }
+        LAST_SHIELDS.store(shields, Ordering::Relaxed);
+        LAST_INCOGNITO.store(incognito, Ordering::Relaxed);
 
         let port = state.capture_port;
         let token = state.capture_token.clone();
@@ -1766,6 +1784,9 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 if let Ok(saved) = engine_restore.storage.list_saved_torrents().await {
                     for t in saved {
+                        if t.status.eq_ignore_ascii_case("paused") {
+                            continue;
+                        }
                         let tr = Arc::clone(&torrents_restore);
                         tokio::spawn(async move {
                             let _ = tr.add_torrent_to_dir(&t.source, Some(&t.destination)).await;

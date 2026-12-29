@@ -44,7 +44,7 @@ pub fn normalize_torrent_source(source: &str) -> String {
 
 fn is_magnet_uri(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
-    lower.starts_with("magnet:?") && lower.contains("xt=")
+    lower.starts_with("magnet:?") && (lower.contains("?xt=") || lower.contains("&xt="))
 }
 
 fn is_http_torrent_url(s: &str) -> bool {
@@ -56,7 +56,10 @@ fn is_http_torrent_url(s: &str) -> bool {
 pub fn validate_torrent_source(source: &str) -> Result<(), TorrentError> {
     let cleaned = normalize_torrent_source(source);
     let lower = cleaned.to_ascii_lowercase();
-    if is_magnet_uri(&cleaned) || is_http_torrent_url(&cleaned) || lower.ends_with(".torrent") {
+    if is_magnet_uri(&cleaned)
+        || is_http_torrent_url(&cleaned)
+        || (!lower.contains("://") && lower.ends_with(".torrent"))
+    {
         return Ok(());
     }
     Err(TorrentError::InvalidSource(
@@ -205,6 +208,22 @@ impl TorrentEngine {
             0.0
         };
 
+        let speed_bps = stats
+            .live
+            .as_ref()
+            .map(|l| (l.download_speed.mbps * 1024.0 * 1024.0) as u64)
+            .unwrap_or(0);
+        let upload_bps = stats
+            .live
+            .as_ref()
+            .map(|l| (l.upload_speed.mbps * 1024.0 * 1024.0) as u64)
+            .unwrap_or(0);
+        let peers = stats
+            .live
+            .as_ref()
+            .map(|l| l.snapshot.peer_stats.live)
+            .unwrap_or(0);
+
         Ok(TorrentProgress {
             id: handle.id(),
             name: handle
@@ -213,11 +232,15 @@ impl TorrentEngine {
             info_hash: handle.info_hash().as_string(),
             downloaded_bytes: dl,
             total_bytes: total,
-            speed_bytes_per_second: 0,
-            upload_speed_bytes_per_second: 0,
-            peers_connected: 0,
+            speed_bytes_per_second: speed_bps,
+            upload_speed_bytes_per_second: upload_bps,
+            peers_connected: peers as usize,
             percentage: pct,
-            status: format!("{:?}", stats.state).to_lowercase(),
+            status: if stats.finished {
+                "completed".into()
+            } else {
+                format!("{:?}", stats.state).to_lowercase()
+            },
             error: stats.error,
         })
     }

@@ -195,9 +195,11 @@ export default function App() {
 
   // Integrated Browser
   const [tabs, setTabs] = useState<BrowserTab[]>([
-    { id: 'tab-1', title: 'New Tab', url: 'https://example.com' },
+    { id: 'tab-1', title: 'Start', url: '' },
   ]);
   const [activeTabId, setActiveTabId] = useState('tab-1');
+  const activeTabIdRef = useRef(activeTabId);
+  activeTabIdRef.current = activeTabId;
   const [browserUrl, setBrowserUrl] = useState('');
   const [bookmarks, setBookmarks] = useState<string[]>(['https://example.com']);
   const [history, setHistory] = useState<string[]>([]);
@@ -226,7 +228,7 @@ export default function App() {
     const sig = list
       .map(
         (t) =>
-          `${t.id}:${t.status}:${t.downloadedBytes}:${t.totalBytes}:${t.speedBytesPerSecond}:${t.uploadSpeedBytesPerSecond ?? 0}:${t.peersConnected ?? 0}:${t.name}`
+          `${t.id}:${t.status}:${t.downloadedBytes}:${t.totalBytes}:${t.percentage}:${t.speedBytesPerSecond}:${t.uploadSpeedBytesPerSecond ?? 0}:${t.peersConnected ?? 0}:${t.name}:${t.error ?? ''}`
       )
       .join('|');
     if (sig !== lastTorrentSigRef.current) {
@@ -326,6 +328,12 @@ export default function App() {
       if (!url) return;
       setBrowserUrl(url);
       setScannedLinks([]);
+      const currentTabId = activeTabIdRef.current;
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.id === currentTabId ? { ...t, url, title: url.slice(0, 24) || 'Browser' } : t
+        )
+      );
       if (!privateMode) {
         setHistory((prev) => [url, ...prev.filter((h) => h !== url)].slice(0, 30));
         invoke('add_history', { url, title: url }).catch(() => {});
@@ -452,20 +460,26 @@ export default function App() {
       connections: settings.defaultConnections,
       priority: 'normal',
     };
-    if (isTauri) {
-      const created = await invoke<DownloadProgress>('create_download', { request });
-      setDownloads((prev) => [created, ...prev.filter((d) => d.id !== created.id)]);
-      setSelectedKey(`http:${created.id}`);
+    setAddingTransfer(true);
+    try {
+      if (isTauri) {
+        const created = await invoke<DownloadProgress>('create_download', { request });
+        setDownloads((prev) => [created, ...prev.filter((d) => d.id !== created.id)]);
+        setSelectedKey(`http:${created.id}`);
+      }
+      setView('transfers');
+    } finally {
+      setAddingTransfer(false);
     }
-    setView('transfers');
   }
 
   async function handleAddDownload(e: React.FormEvent) {
     e.preventDefault();
     if (!urlInput.trim() || addingTransfer) return;
+    const submitted = urlInput;
     try {
-      await queueUrl(urlInput);
-      setUrlInput('');
+      await queueUrl(submitted);
+      setUrlInput((curr) => (curr === submitted ? '' : curr));
     } catch (err) {
       setErrorMsg(String(err));
     }
@@ -584,6 +598,7 @@ export default function App() {
     if (!mediaUrl.trim()) return;
     setErrorMsg(null);
     setMediaStatusMsg(null);
+    setMediaAnalysis(null);
     setMediaBusy(true);
     try {
       if (isTauri) {
@@ -627,9 +642,10 @@ export default function App() {
     }
   }
 
-  async function navigateBrowser(rawInput: string) {
+  async function navigateBrowser(rawInput: string, targetTabId?: string) {
     const query = rawInput.trim();
     if (!query) return;
+    const tabId = targetTabId ?? activeTabIdRef.current;
     setBrowserUrl(query);
     if (!isTauri) return;
     setScanning(true);
@@ -653,7 +669,7 @@ export default function App() {
       });
       setTabs((prev) =>
         prev.map((t) =>
-          t.id === activeTabId ? { ...t, url: query, title: query.slice(0, 24) || 'Browser' } : t
+          t.id === tabId ? { ...t, url: query, title: query.slice(0, 24) || 'Browser' } : t
         )
       );
       if (!privateMode) {
@@ -975,7 +991,7 @@ export default function App() {
                       type="button"
                       onClick={() => setStatusFilter(key)}
                       className={`rounded-full px-2.5 py-0.5 font-medium ${
-                        statusFilter === key && key !== 'all'
+                        statusFilter === key
                           ? 'bg-cyan-600 text-white'
                           : 'border border-neutral-800 bg-neutral-900 text-neutral-400'
                       }`}
@@ -1409,7 +1425,7 @@ export default function App() {
                   value={mediaUrl}
                   onChange={(e) => setMediaUrl(e.target.value)}
                   placeholder="Paste HLS (.m3u8) or DASH (.mpd) manifest URL..."
-                  className="flex-1 rounded-lg border border-neutral-700 bg-neutral-900 px-3 py-2 text-sm"
+                  className="min-w-0 flex-1 rounded-lg border border-neutral-700 bg-neutral-900 px-3 py-2 text-sm"
                 />
                 <button
                   type="submit"
@@ -1476,7 +1492,7 @@ export default function App() {
                   </div>
 
                   <div className="flex items-end gap-3">
-                    <div className="flex-1">
+                    <div className="min-w-0 flex-1">
                       <label className="text-xs text-neutral-400">Output Filename</label>
                       <input
                         type="text"
@@ -1487,7 +1503,11 @@ export default function App() {
                     </div>
                     <button
                       onClick={handleDownloadMedia}
-                      disabled={mediaBusy || mediaAnalysis.protection.status === 'drm_protected_media'}
+                      disabled={
+                        mediaBusy ||
+                        mediaAnalysis.protection.status === 'drm_protected_media' ||
+                        mediaAnalysis.protection.status === 'encrypted_media'
+                      }
                       className="rounded-lg bg-emerald-600 px-5 py-2 text-sm font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
                     >
                       Download Stream
@@ -1578,7 +1598,7 @@ export default function App() {
                             if (!tab.url) {
                               setBrowseResult(null);
                             } else {
-                              navigateBrowser(tab.url);
+                              navigateBrowser(tab.url, tab.id);
                             }
                           }}
                           className="max-w-[140px] truncate text-left"
@@ -1588,23 +1608,26 @@ export default function App() {
                         <button
                           type="button"
                           onClick={() => {
-                            setTabs((prev) => {
-                              const next = prev.filter((t) => t.id !== tab.id);
-                              if (next.length === 0) {
-                                const fresh = { id: `tab-${Date.now()}`, title: 'Start', url: '' };
-                                setActiveTabId(fresh.id);
-                                setBrowserUrl('');
+                            const next = tabs.filter((t) => t.id !== tab.id);
+                            if (next.length === 0) {
+                              const fresh = { id: `tab-${Date.now()}`, title: 'Start', url: '' };
+                              setTabs([fresh]);
+                              setActiveTabId(fresh.id);
+                              setBrowserUrl('');
+                              setBrowseResult(null);
+                              return;
+                            }
+                            setTabs(next);
+                            if (active) {
+                              const target = next[next.length - 1];
+                              setActiveTabId(target.id);
+                              setBrowserUrl(target.url);
+                              if (!target.url) {
                                 setBrowseResult(null);
-                                return [fresh];
+                              } else {
+                                navigateBrowser(target.url, target.id);
                               }
-                              if (active) {
-                                const target = next[next.length - 1];
-                                setActiveTabId(target.id);
-                                setBrowserUrl(target.url);
-                                if (!target.url) setBrowseResult(null);
-                              }
-                              return next;
-                            });
+                            }
                           }}
                           className="ml-1 text-neutral-500 hover:text-rose-400"
                           title="Close Tab"

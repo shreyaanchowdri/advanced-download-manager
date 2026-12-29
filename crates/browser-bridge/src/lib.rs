@@ -36,18 +36,23 @@ pub fn read_native_message<R: Read>(
     reader: &mut R,
 ) -> Result<Option<NativeMessageRequest>, BridgeError> {
     let mut len_buf = [0u8; 4];
-    match reader.read(&mut len_buf) {
-        Ok(0) => return Ok(None), // clean EOF
-        Ok(n) if n < 4 => {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                format!("truncated length header: got {n} bytes, expected 4"),
-            )
-            .into())
+    let mut read_total = 0usize;
+    while read_total < 4 {
+        match reader.read(&mut len_buf[read_total..]) {
+            Ok(0) => {
+                if read_total == 0 {
+                    return Ok(None);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("truncated length header: got {read_total} bytes, expected 4"),
+                )
+                .into());
+            }
+            Ok(n) => read_total += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
         }
-        Ok(4) => {}
-        Ok(_) => unreachable!("read exactly 4 bytes into 4-byte buffer"),
-        Err(e) => return Err(e.into()),
     }
     let len = u32::from_le_bytes(len_buf);
     if len > 1024 * 1024 {

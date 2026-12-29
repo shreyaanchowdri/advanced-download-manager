@@ -25,6 +25,15 @@ impl DownloadScheduler {
     }
 
     pub fn enqueue(&mut self, job: DownloadProgress) {
+        if self
+            .high
+            .iter()
+            .chain(self.normal.iter())
+            .chain(self.low.iter())
+            .any(|j| j.id == job.id)
+        {
+            return;
+        }
         match job.priority {
             DownloadPriority::High => self.high.push_back(job),
             DownloadPriority::Normal => self.normal.push_back(job),

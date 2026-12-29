@@ -12,17 +12,33 @@ pub struct DiagnosticEvent {
 /// Redacts all occurrences of sensitive query tokens, bearer credentials, or cookies from logs.
 pub fn redact_sensitive(input: &str) -> String {
     let mut out = input.to_string();
-    let rules: &[(&str, &[char])] = &[
-        ("token=", &['&', ' ', '\r', '\n', ';']),
-        ("key=", &['&', ' ', '\r', '\n', ';']),
-        ("auth=", &['&', ' ', '\r', '\n', ';']),
-        ("signature=", &['&', ' ', '\r', '\n', ';']),
-        ("bearer ", &[' ', '\r', '\n', ';', '&']),
-        ("basic ", &[' ', '\r', '\n', ';', '&']),
-        ("authorization:", &['\r', '\n']),
-        ("cookie:", &['\r', '\n']),
+    let rules: &[(&str, bool, &[char])] = &[
+        (
+            "token=",
+            false,
+            &['&', ' ', '\r', '\n', ';', '#', '"', '\'', ')', ','],
+        ),
+        (
+            "key=",
+            false,
+            &['&', ' ', '\r', '\n', ';', '#', '"', '\'', ')', ','],
+        ),
+        (
+            "auth=",
+            false,
+            &['&', ' ', '\r', '\n', ';', '#', '"', '\'', ')', ','],
+        ),
+        (
+            "signature=",
+            false,
+            &['&', ' ', '\r', '\n', ';', '#', '"', '\'', ')', ','],
+        ),
+        ("bearer ", true, &[' ', '\r', '\n', ';', '&', '"', '\'']),
+        ("basic ", true, &[' ', '\r', '\n', ';', '&', '"', '\'']),
+        ("authorization:", true, &['\r', '\n']),
+        ("cookie:", true, &['\r', '\n']),
     ];
-    for (key_lower, stops) in rules {
+    for (key_lower, skip_ws, stops) in rules {
         let mut search_from = 0usize;
         loop {
             let lower = out.to_ascii_lowercase();
@@ -31,11 +47,13 @@ pub fn redact_sensitive(input: &str) -> String {
             };
             let abs_idx = search_from + rel_idx;
             let mut val_start = abs_idx + key_lower.len();
-            while out
-                .get(val_start..)
-                .is_some_and(|s| s.starts_with(' ') || s.starts_with('\t'))
-            {
-                val_start += 1;
+            if *skip_ws {
+                while out
+                    .get(val_start..)
+                    .is_some_and(|s| s.starts_with(' ') || s.starts_with('\t'))
+                {
+                    val_start += 1;
+                }
             }
             let rest = &out[val_start..];
             let val_end_rel = rest.find(*stops).unwrap_or(rest.len());

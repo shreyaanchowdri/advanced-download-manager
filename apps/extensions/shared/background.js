@@ -67,10 +67,8 @@ if (api.downloads && api.downloads.onDeterminingFilename) {
         // Do NOT cancel - let the browser download proceed
       });
   });
-}
-
-// Firefox: downloads.onCreated fires after download starts, cannot cancel
-if (api.downloads && api.downloads.onCreated) {
+} else if (api.downloads && api.downloads.onCreated) {
+  // Firefox: downloads.onCreated fires after download starts, cannot cancel
   api.downloads.onCreated.addListener((item) => {
     if (!item.url || !/^https?:\/\//i.test(item.url)) return;
     if (item.state === 'complete') return;

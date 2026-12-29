@@ -11,7 +11,6 @@ use storage::StorageRepository;
 
 #[tokio::main]
 async fn main() {
-    let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
 
     let db_path = std::env::var("ADM_DB_PATH")
@@ -49,8 +48,21 @@ async fn main() {
         }
     };
 
-    loop {
-        let msg = match read_native_message(&mut stdin) {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    tokio::task::spawn_blocking(move || {
+        let mut stdin = io::stdin().lock();
+        loop {
+            let res = read_native_message(&mut stdin);
+            let is_end = matches!(res, Ok(None) | Err(_));
+            if tx.blocking_send(res).is_err() || is_end {
+                break;
+            }
+        }
+    });
+
+    let mut active_downloads = tokio::task::JoinSet::new();
+    while let Some(res) = rx.recv().await {
+        let msg = match res {
             Ok(Some(m)) => m,
             Ok(None) => break,
             Err(e) => {
@@ -91,7 +103,7 @@ async fn main() {
                     Ok(job) => {
                         let eng = Arc::clone(&engine);
                         let id = job.id.clone();
-                        tokio::spawn(async move {
+                        active_downloads.spawn(async move {
                             let _ = eng.run_download(&id, None).await;
                         });
                         NativeMessageResponse {
@@ -112,4 +124,6 @@ async fn main() {
             break;
         }
     }
+
+    while active_downloads.join_next().await.is_some() {}
 }

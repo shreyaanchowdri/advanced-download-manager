@@ -34,7 +34,10 @@ pub fn inspect_manifest_protection(manifest_text: &str) -> DrmDiagnosticReport {
         || lower.contains("com.apple.fps")
         || lower.contains("edef8ba9-79d6-4ace-a3c8-27dcd51d21ed");
     let has_pssh = lower.contains("<cenc:pssh") || lower.contains("<pssh");
-    let has_key = lower.contains("#ext-x-key");
+    let has_key = lower.lines().any(|l| {
+        let t = l.trim();
+        t.starts_with("#ext-x-key") && !t.contains("method=none")
+    });
 
     if has_cenc || has_pssh {
         DrmDiagnosticReport {
@@ -156,8 +159,6 @@ pub fn classify_url(url: &str, content_type: Option<&str>) -> MediaKind {
         || lower.ends_with(".xls")
         || lower.ends_with(".xlsx")
         || lower.ends_with(".epub")
-        || lower.ends_with(".txt")
-        || lower.ends_with(".csv")
         || ct.contains("application/pdf")
     {
         return MediaKind::Document;
@@ -538,7 +539,8 @@ pub fn scan_page_links(html: &str, base_url: &str) -> Vec<ScannedLink> {
     let push_candidate = |raw: &str,
                           found: &mut Vec<ScannedLink>,
                           seen: &mut std::collections::HashSet<String>| {
-        let trimmed = raw.trim();
+        let decoded = raw.trim().replace("&amp;", "&");
+        let trimmed = decoded.trim();
         if trimmed.is_empty() || trimmed.starts_with("data:") || trimmed.starts_with("javascript:")
         {
             return;
@@ -586,7 +588,10 @@ pub fn scan_page_links(html: &str, base_url: &str) -> Vec<ScannedLink> {
             let end = part
                 .find(|c: char| {
                     c.is_whitespace()
-                        || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}' | '\\')
+                        || matches!(
+                            c,
+                            '"' | '\'' | '<' | '>' | ')' | ']' | '}' | '\\' | ',' | ';'
+                        )
                 })
                 .unwrap_or(part.len());
             let candidate = format!("{scheme}{}", &part[..end]);
@@ -759,15 +764,29 @@ pub async fn download_and_mux_with_ffmpeg(
             video_url,
         ]);
         if let Some(aud) = audio_url {
-            cmd.args(["-i", aud, "-map", "0:v:0", "-map", "1:a:0"]);
+            cmd.args([
+                "-http_persistent",
+                "1",
+                "-multiple_requests",
+                "1",
+                "-i",
+                aud,
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+            ]);
         }
-        cmd.args([
-            "-c",
-            "copy",
-            "-movflags",
-            "+faststart",
-            output_path.to_string_lossy().as_ref(),
-        ]);
+        cmd.args(["-c", "copy"]);
+        let ext = output_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(ext.as_str(), "mp4" | "m4v" | "mov") {
+            cmd.args(["-movflags", "+faststart"]);
+        }
+        cmd.arg(output_path.to_string_lossy().as_ref());
 
         let out = cmd.output().await?;
         if !out.status.success() {
@@ -1011,11 +1030,15 @@ where
             set.spawn(async move {
                 let res = if let Some(range) = br {
                     match c.get_range(&u, Some(range)).await {
-                        Ok(r) => r
+                        Ok(r) if r.status().is_success() => r
                             .bytes()
                             .await
                             .map(|b| b.to_vec())
                             .map_err(|e| MediaError::Ffmpeg(e.to_string())),
+                        Ok(r) => Err(MediaError::Ffmpeg(format!(
+                            "HTTP {} fetching HLS byte-range segment",
+                            r.status()
+                        ))),
                         Err(e) => Err(MediaError::Ffmpeg(e.to_string())),
                     }
                 } else {
@@ -1095,17 +1118,25 @@ fn expand_dash_template(
 }
 
 fn parse_iso8601_duration_secs(raw: &str) -> Option<f64> {
-    let s = raw.trim().strip_prefix("PT")?;
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('P') {
+        return None;
+    }
     let mut total = 0.0f64;
+    let mut in_time = false;
     let mut num = String::new();
-    for ch in s.chars() {
-        if ch.is_ascii_digit() || ch == '.' {
+    for ch in trimmed[1..].chars() {
+        if ch == 'T' {
+            in_time = true;
+            num.clear();
+        } else if ch.is_ascii_digit() || ch == '.' {
             num.push(ch);
         } else if let Ok(v) = num.parse::<f64>() {
-            match ch {
-                'H' | 'h' => total += v * 3600.0,
-                'M' | 'm' => total += v * 60.0,
-                'S' | 's' => total += v,
+            match (in_time, ch) {
+                (false, 'D' | 'd') => total += v * 86400.0,
+                (true, 'H' | 'h') => total += v * 3600.0,
+                (true, 'M' | 'm') => total += v * 60.0,
+                (true, 'S' | 's') => total += v,
                 _ => {}
             }
             num.clear();

@@ -52,7 +52,9 @@ fn patch_android_manifest() {
         }
     }
 
-    let _ = std::fs::write(manifest_path, content);
+    if content != original {
+        let _ = std::fs::write(manifest_path, content);
+    }
 }
 
 fn write_android_foreground_service() {

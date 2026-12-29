@@ -172,8 +172,9 @@ impl NetworkClient {
                     return Err(NetworkError::UnexpectedStatus(status));
                 }
                 Err(e) if attempt < 3 => {
+                    let delay = backoff_duration(attempt);
                     attempt += 1;
-                    tokio::time::sleep(backoff_duration(attempt)).await;
+                    tokio::time::sleep(delay).await;
                     let _ = e;
                 }
                 Err(e) => return Err(NetworkError::Http(e)),
@@ -201,8 +202,9 @@ impl NetworkClient {
                     return Err(NetworkError::UnexpectedStatus(status));
                 }
                 Err(e) if attempt < 3 => {
+                    let delay = backoff_duration(attempt);
                     attempt += 1;
-                    tokio::time::sleep(backoff_duration(attempt)).await;
+                    tokio::time::sleep(delay).await;
                     let _ = e;
                 }
                 Err(e) => return Err(NetworkError::Http(e)),
@@ -253,7 +255,7 @@ impl NetworkClient {
             }
         }
 
-        if !accepts_ranges {
+        if !accepts_ranges && content_length != Some(0) {
             let mut resp_opt = None;
             for attempt in 0..=3u32 {
                 let mut get_req = self.client.get(url).header(header::RANGE, "bytes=0-0");
@@ -370,27 +372,76 @@ fn parse_content_range_total(val: Option<&header::HeaderValue>) -> Option<u64> {
     total_str.trim().parse::<u64>().ok()
 }
 
+fn split_header_params(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut start = 0usize;
+    for (idx, ch) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            escaped = true;
+        } else if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if ch == ';' && !in_quotes {
+            parts.push(&s[start..idx]);
+            start = idx + 1;
+        }
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
+fn percent_decode_str(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn parse_content_disposition(val: Option<&header::HeaderValue>) -> Option<String> {
     let s = val?.to_str().ok()?;
-    for part in s.split(';') {
+    let mut fallback: Option<String> = None;
+    for part in split_header_params(s) {
         let trimmed = part.trim();
         let lower = trimmed.to_ascii_lowercase();
         if let Some(rest) = lower.strip_prefix("filename*=") {
             let orig = &trimmed[trimmed.len() - rest.len()..];
-            let name = orig.split("''").nth(1).unwrap_or(orig);
-            let cleaned = name.trim_matches('"').trim();
+            let mut segs = orig.splitn(3, '\'');
+            let val_part = match (segs.next(), segs.next(), segs.next()) {
+                (Some(_charset), Some(_lang), Some(name)) => name,
+                _ => orig.split("''").nth(1).unwrap_or(orig),
+            };
+            let cleaned = percent_decode_str(val_part.trim_matches('"').trim());
             if !cleaned.is_empty() {
-                return Some(cleaned.to_string());
+                return Some(cleaned);
             }
         } else if let Some(rest) = lower.strip_prefix("filename=") {
             let orig = &trimmed[trimmed.len() - rest.len()..];
             let cleaned = orig.trim_matches('"').trim();
-            if !cleaned.is_empty() {
-                return Some(cleaned.to_string());
+            if !cleaned.is_empty() && fallback.is_none() {
+                fallback = Some(cleaned.to_string());
             }
         }
     }
-    None
+    fallback
 }
 
 #[cfg(test)]

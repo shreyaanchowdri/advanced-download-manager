@@ -6,7 +6,6 @@ use sqlx::{
     Row, SqlitePool,
 };
 use std::path::Path;
-use std::str::FromStr;
 use std::time::Duration;
 use thiserror::Error;
 
@@ -52,8 +51,8 @@ impl StorageRepository {
         if let Some(parent) = db_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let url = format!("sqlite:{}?mode=rwc", db_path.display());
-        let connect_opts = SqliteConnectOptions::from_str(&url)?
+        let connect_opts = SqliteConnectOptions::new()
+            .filename(db_path)
             .create_if_missing(true)
             .foreign_keys(true)
             .journal_mode(SqliteJournalMode::Wal)
@@ -332,15 +331,17 @@ impl StorageRepository {
             ),
             ("proxy_url", settings.proxy_url.clone().unwrap_or_default()),
         ];
+        let mut tx = self.pool.begin().await?;
         for (k, v) in pairs {
             sqlx::query(
                 "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             )
             .bind(k)
             .bind(v)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
         }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -350,6 +351,7 @@ impl StorageRepository {
             INSERT INTO torrents (info_hash, source, name, destination, status, created_at)
             VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(info_hash) DO UPDATE SET
+                source = excluded.source,
                 name = excluded.name,
                 destination = excluded.destination,
                 status = excluded.status

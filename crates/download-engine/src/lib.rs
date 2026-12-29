@@ -287,13 +287,25 @@ impl DownloadEngine {
             guard.insert(id.to_string(), ctrl_tx);
         }
 
+        let mut ctrl_rx_wait = ctrl_rx.clone();
         // Acquire concurrency slot without deadlocking duplicate run_download calls
         let _slot_guard = loop {
-            if *ctrl_rx.borrow() != ControlSignal::Running {
+            let sig = *ctrl_rx_wait.borrow();
+            if sig != ControlSignal::Running {
                 let mut guard = self.controls.lock().await;
                 guard.remove(id);
-                let latest = self.storage.get_download(id).await?.unwrap_or(job);
-                return Ok(latest);
+                if sig == ControlSignal::Pause {
+                    job.status = DownloadStatus::Paused;
+                    let _ = self.storage.upsert_download(&job).await;
+                    emit_progress(&progress_tx, &job);
+                } else if sig == ControlSignal::Cancel {
+                    let segs = self.storage.list_segments(id).await.unwrap_or_default();
+                    cleanup_part_files(&job.destination, &segs).await;
+                    job.status = DownloadStatus::Cancelled;
+                    let _ = self.storage.upsert_download(&job).await;
+                    emit_progress(&progress_tx, &job);
+                }
+                return Ok(job);
             }
             let max = self.max_concurrent.load(Ordering::Acquire).max(1);
             let cur = self.active_count.load(Ordering::Acquire);
@@ -308,7 +320,10 @@ impl DownloadEngine {
                     slot_notify: Arc::clone(&self.slot_notify),
                 };
             }
-            self.slot_notify.notified().await;
+            tokio::select! {
+                _ = self.slot_notify.notified() => {}
+                _ = ctrl_rx_wait.changed() => {}
+            }
         };
 
         job = self
@@ -390,17 +405,18 @@ impl DownloadEngine {
         let mut segments = self.storage.list_segments(&job.id).await?;
 
         if !segments.is_empty() {
-            // Revalidate ETag / Last-Modified before resuming
+            // Revalidate ETag / Last-Modified / Content-Length before resuming
             let prev = self.storage.get_validators(&job.id).await?;
-            let etag_changed =
-                prev.etag.is_some() && probe.etag.is_some() && prev.etag != probe.etag;
-            let lm_changed = prev.last_modified.is_some()
-                && probe.last_modified.is_some()
-                && prev.last_modified != probe.last_modified;
+            let etag_changed = prev.etag.is_some() && prev.etag != probe.etag;
+            let lm_changed =
+                prev.last_modified.is_some() && prev.last_modified != probe.last_modified;
+            let len_changed = job.total_bytes.is_some()
+                && probe.content_length.is_some()
+                && job.total_bytes != probe.content_length;
 
-            if etag_changed || lm_changed {
+            if etag_changed || lm_changed || len_changed {
                 return Err(DownloadError::Other(
-                    "Remote file changed (ETag/Last-Modified mismatch); cannot safely resume"
+                    "Remote file changed (ETag/Last-Modified/length mismatch); cannot safely resume"
                         .into(),
                 ));
             }
@@ -474,6 +490,12 @@ impl DownloadEngine {
             let part = part_path(&job.destination, seg.segment_index);
             if let Ok(meta) = fs::metadata(&part).await {
                 seg.downloaded_bytes = meta.len();
+                if let Some(end) = seg.end_byte {
+                    let expected_len = end - seg.start_byte + 1;
+                    if seg.downloaded_bytes < expected_len {
+                        seg.done = false;
+                    }
+                }
             } else {
                 seg.downloaded_bytes = 0;
                 seg.done = false;
@@ -602,6 +624,7 @@ impl DownloadEngine {
                 )));
             }
         }
+        cleanup_part_files(&job.destination, &latest_segs).await;
         job.total_bytes = Some(actual_len);
         job.downloaded_bytes = actual_len;
         job.eta_seconds = Some(0);
@@ -783,7 +806,18 @@ async fn download_segment_once(
                                 hit_end = true;
                             }
                         }
-                        speed_limiter.acquire(slice.len()).await;
+                        tokio::select! {
+                            _ = ctrl_rx.changed() => {
+                                if *ctrl_rx.borrow() != ControlSignal::Running {
+                                    file.flush().await?;
+                                    storage
+                                        .update_segment_progress(download_id, seg.segment_index, seg.downloaded_bytes, false)
+                                        .await?;
+                                    return Ok(());
+                                }
+                            }
+                            _ = speed_limiter.acquire(slice.len()) => {}
+                        }
                         file.write_all(slice).await?;
                         let len = slice.len() as u64;
                         seg.downloaded_bytes += len;
@@ -814,6 +848,23 @@ async fn download_segment_once(
     }
 
     file.flush().await?;
+    if let Some(end) = seg.end_byte {
+        let expected_len = end - seg.start_byte + 1;
+        if seg.downloaded_bytes < expected_len {
+            storage
+                .update_segment_progress(
+                    download_id,
+                    seg.segment_index,
+                    seg.downloaded_bytes,
+                    false,
+                )
+                .await?;
+            return Err(DownloadError::Other(format!(
+                "Premature EOF on segment {}: got {} of {} bytes",
+                seg.segment_index, seg.downloaded_bytes, expected_len
+            )));
+        }
+    }
     storage
         .update_segment_progress(download_id, seg.segment_index, seg.downloaded_bytes, true)
         .await?;
@@ -851,8 +902,6 @@ async fn merge_part_files(dest: &str, segments: &[SegmentRecord]) -> Result<(), 
         tokio::io::copy(&mut inp, &mut out).await?;
     }
     out.flush().await?;
-
-    cleanup_part_files(dest, segments).await;
     Ok(())
 }
 
