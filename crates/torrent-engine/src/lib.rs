@@ -146,9 +146,6 @@ impl TorrentEngine {
             .get_or_try_init(|| async {
                 let dir = self.output_dir.read().await.clone();
                 let _ = tokio::fs::create_dir_all(&dir).await;
-                // On mobile, UDP/DHT is blocked by carriers and incoming connections
-                // are impossible due to CGNAT. We use HTTP trackers only with no
-                // listener and no DHT.
                 let listen = if cfg!(target_os = "android") {
                     None // No listener - we can't receive incoming connections on mobile
                 } else {
@@ -162,12 +159,12 @@ impl TorrentEngine {
                     enable_tcp: true,
                     peer_opts: Some(PeerConnectionOptions {
                         connect_timeout: if cfg!(target_os = "android") {
-                            Some(Duration::from_secs(20))
+                            Some(Duration::from_secs(10))
                         } else {
                             Some(Duration::from_secs(12))
                         },
                         read_write_timeout: if cfg!(target_os = "android") {
-                            Some(Duration::from_secs(40))
+                            Some(Duration::from_secs(15))
                         } else {
                             Some(Duration::from_secs(20))
                         },
@@ -186,55 +183,11 @@ impl TorrentEngine {
                         }
                     })
                     .collect();
-                    SessionOptions {
-                        dht: None, // No DHT on mobile - UDP is blocked by carriers
-                        fastresume: false, // No fastresume on mobile - unreliable
-                        listen,
-                        connect: Some(connect),
-                        trackers,
-                        peer_limit: if cfg!(target_os = "android") {
-                            Some(100)
-                        } else {
-                            Some(300)
-                        },
-                        concurrent_init_limit: if cfg!(target_os = "android") {
-                            Some(4)
-                        } else {
-                            Some(16)
-                        },
-                        disable_local_service_discovery: true,
-                        ..Default::default()
-                    }
-                };
                 match Session::new_with_opts(dir.clone(), SessionOptions {
-                    dht: None,
-                    fastresume: false,
-                    listen: if cfg!(target_os = "android") {
-                        None
-                    } else {
-                        Some(ListenerOptions {
-                            mode: ListenerMode::TcpAndUtp,
-                            enable_upnp_port_forwarding: !cfg!(target_os = "android"),
-                            ..Default::default()
-                        })
-                    },
-                    connect: Some(ConnectionOptions {
-                        enable_tcp: true,
-                        peer_opts: Some(PeerConnectionOptions {
-                            connect_timeout: if cfg!(target_os = "android") {
-                                Some(Duration::from_secs(20))
-                            } else {
-                                Some(Duration::from_secs(12))
-                            },
-                            read_write_timeout: if cfg!(target_os = "android") {
-                                Some(Duration::from_secs(40))
-                            } else {
-                                Some(Duration::from_secs(20))
-                            },
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    }),
+                    dht: None, // No DHT on mobile - UDP is blocked by carriers
+                    fastresume: false, // No fastresume on mobile - unreliable
+                    listen,
+                    connect: Some(connect),
                     trackers,
                     peer_limit: if cfg!(target_os = "android") {
                         Some(100)
@@ -242,15 +195,21 @@ impl TorrentEngine {
                         Some(300)
                     },
                     concurrent_init_limit: if cfg!(target_os = "android") {
-                        Some(4)
+                        Some(16) // Was 4 - too low for mobile networks
                     } else {
                         Some(16)
                     },
                     disable_local_service_discovery: true,
                     ..Default::default()
                 }).await {
-                    Ok(s) => Ok(s),
-                    Err(e) => Err(TorrentError::Session(format!("{e}"))),
+                    Ok(s) => {
+                        eprintln!("[torrent-engine] Session created successfully");
+                        Ok(s)
+                    }
+                    Err(e) => {
+                        eprintln!("[torrent-engine] Session creation failed: {e}");
+                        Err(TorrentError::Session(format!("{e}")))
+                    }
                 }
             })
             .await
@@ -268,6 +227,7 @@ impl TorrentEngine {
         validate_torrent_source(source)?;
         let session = self.get_session().await?;
         let cleaned = normalize_torrent_source(source);
+        let is_magnet = is_magnet_uri(&cleaned);
 
         let fallback_dir = self.output_dir.read().await.clone();
         let target_dir = match custom_dir.map(str::trim).filter(|s| !s.is_empty()) {
@@ -286,7 +246,8 @@ impl TorrentEngine {
             }
         };
 
-        let add = if is_magnet_uri(&cleaned) {
+        let add = if is_magnet {
+            // On mobile, try fetching .torrent file from cache first (HTTP works when DHT doesn't)
             if let Some(bytes) = try_fetch_magnet_cache(&cleaned).await {
                 AddTorrent::TorrentFileBytes(bytes.into())
             } else {
@@ -315,12 +276,12 @@ impl TorrentEngine {
         })?
         .map_err(|e| TorrentError::Session(e.to_string()))?;
 
-        let handle = resp
+        let mut handle = resp
             .into_handle()
             .ok_or_else(|| TorrentError::Session("torrent handle unavailable".into()))?;
 
         // Poll handle.stats() for up to 90s waiting for metadata to arrive.
-        // On Android, DHT/trackers may be slow or blocked by mobile carriers,
+        // On mobile, DHT/trackers may be slow or blocked by carriers,
         // so give the session time to discover peers before giving up.
         let mut total = 0u64;
         let mut dl = 0u64;
@@ -339,9 +300,11 @@ impl TorrentEngine {
 
         // If metadata still hasn't arrived and this is a magnet, try fetching
         // the .torrent file directly from cache services, then re-add.
-        if total == 0 && is_magnet_uri(&cleaned) {
+        if total == 0 && is_magnet {
             if let Some(bytes) = try_fetch_magnet_cache(&cleaned).await {
-                let _ = session.delete(librqbit::api::TorrentIdOrHash::Id(handle.id()), false).await;
+                let _ = session
+                    .delete(librqbit::api::TorrentIdOrHash::Id(handle.id()), false)
+                    .await;
                 let add2 = AddTorrent::TorrentFileBytes(bytes.into());
                 let resp2 = tokio::time::timeout(
                     Duration::from_secs(180),
@@ -362,9 +325,9 @@ impl TorrentEngine {
                 let handle2 = resp2
                     .into_handle()
                     .ok_or_else(|| TorrentError::Session("torrent handle unavailable".into()))?;
-                // Poll handle2.stats() for up to 30s waiting for metadata from cache add.
+                // Poll again for up to 60s
                 let mut attempts2 = 0;
-                while attempts2 < 60 {
+                while attempts2 < 120 {
                     stats = handle2.stats();
                     total = stats.total_bytes;
                     dl = stats.progress_bytes;
@@ -374,6 +337,8 @@ impl TorrentEngine {
                     attempts2 += 1;
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 }
+                // Use handle2, not handle! handle.id() is stale after delete.
+                handle = handle2;
             }
         }
 
@@ -386,12 +351,12 @@ impl TorrentEngine {
         let speed_bps = stats
             .live
             .as_ref()
-            .map(|l| (l.download_speed.mbps * 1024.0 * 1024.0) as u64)
+            .map(|l| (l.download_speed.mbps * 125_000.0) as u64)
             .unwrap_or(0);
         let upload_bps = stats
             .live
             .as_ref()
-            .map(|l| (l.upload_speed.mbps * 1024.0 * 1024.0) as u64)
+            .map(|l| (l.upload_speed.mbps * 125_000.0) as u64)
             .unwrap_or(0);
         let peers = stats
             .live
@@ -607,4 +572,4 @@ mod tests {
         assert!(validate_torrent_source("/tmp/ubuntu.torrent").is_ok());
         assert!(validate_torrent_source("https://example.com/file.zip").is_err());
     }
-}
+}
