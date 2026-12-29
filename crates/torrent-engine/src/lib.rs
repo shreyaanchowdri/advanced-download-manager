@@ -239,17 +239,17 @@ impl TorrentEngine {
             if let Some(bytes) = try_fetch_magnet_cache(&cleaned).await {
                 AddTorrent::TorrentFileBytes(bytes.into())
             } else {
-                AddTorrent::from_url(cleaned)
+                AddTorrent::from_url(cleaned.clone())
             }
         } else if is_http_torrent_url(&cleaned) {
-            AddTorrent::from_url(cleaned)
+            AddTorrent::from_url(cleaned.clone())
         } else {
             AddTorrent::from_local_filename(&cleaned)
                 .map_err(|e| TorrentError::InvalidSource(e.to_string()))?
         };
 
         let opts = AddTorrentOptions {
-            output_folder: target_dir,
+            output_folder: target_dir.clone(),
             overwrite: true,
             ..Default::default()
         };
@@ -268,9 +268,64 @@ impl TorrentEngine {
             .into_handle()
             .ok_or_else(|| TorrentError::Session("torrent handle unavailable".into()))?;
 
-        let stats = handle.stats();
-        let total = stats.total_bytes;
-        let dl = stats.progress_bytes;
+        // Poll handle.stats() for up to 30s waiting for metadata to arrive.
+        // On Android, DHT/trackers may be slow or blocked by mobile carriers,
+        // so give the session time to discover peers before giving up.
+        let mut total = 0u64;
+        let mut dl = 0u64;
+        let mut stats = handle.stats();
+        let mut attempts = 0;
+        while attempts < 60 {
+            stats = handle.stats();
+            total = stats.total_bytes;
+            dl = stats.progress_bytes;
+            if total > 0 {
+                break; // metadata arrived
+            }
+            attempts += 1;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+
+        // If metadata still hasn't arrived and this is a magnet, try fetching
+        // the .torrent file directly from cache services, then re-add.
+        if total == 0 && is_magnet_uri(&cleaned) {
+            if let Some(bytes) = try_fetch_magnet_cache(&cleaned).await {
+                let _ = session.delete(librqbit::api::TorrentIdOrHash::Id(handle.id()), false).await;
+                let add2 = AddTorrent::TorrentFileBytes(bytes.into());
+                let resp2 = tokio::time::timeout(
+                    Duration::from_secs(180),
+                    session.add_torrent(
+                        add2,
+                        Some(AddTorrentOptions {
+                            output_folder: target_dir.clone(),
+                            overwrite: true,
+                            ..Default::default()
+                        }),
+                    ),
+                )
+                .await
+                .map_err(|_| {
+                    TorrentError::Session("Timed out after 180s adding torrent file".into())
+                })?
+                .map_err(|e| TorrentError::Session(e.to_string()))?;
+                let handle2 = resp2
+                    .into_handle()
+                    .ok_or_else(|| TorrentError::Session("torrent handle unavailable".into()))?;
+                // Poll handle2.stats() for up to 30s waiting for metadata from cache add.
+                let mut attempts2 = 0;
+                while attempts2 < 60 {
+                    stats = handle2.stats();
+                    total = stats.total_bytes;
+                    dl = stats.progress_bytes;
+                    if total > 0 {
+                        break;
+                    }
+                    attempts2 += 1;
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+            }
+        }
+
         let pct = if total > 0 {
             ((dl as f64 / total as f64) * 100.0).min(100.0)
         } else {
@@ -310,7 +365,11 @@ impl TorrentEngine {
             } else {
                 format!("{:?}", stats.state).to_lowercase()
             },
-            error: stats.error,
+            error: if total == 0 {
+                Some("Torrent metadata not received - no peers found. Check your internet connection or try a different magnet link.".into())
+            } else {
+                stats.error
+            },
         })
     }
 
