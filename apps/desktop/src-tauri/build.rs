@@ -19,6 +19,22 @@ fn patch_android_manifest() {
             let _ = std::fs::create_dir_all(&xml_dir);
             let _ = std::fs::write(&nsc_path, nsc_xml);
         }
+        let fp_path = xml_dir.join("file_paths.xml");
+        let fp_xml = concat!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n",
+            "<paths>\n",
+            "    <external-path name=\"external_files\" path=\".\" />\n",
+            "    <external-files-path name=\"external_app_files\" path=\".\" />\n",
+            "    <files-path name=\"app_files\" path=\".\" />\n",
+            "    <cache-path name=\"app_cache\" path=\".\" />\n",
+            "</paths>\n"
+        );
+        if res_main_dir.exists()
+            && std::fs::read_to_string(&fp_path).ok().as_deref() != Some(fp_xml)
+        {
+            let _ = std::fs::create_dir_all(&xml_dir);
+            let _ = std::fs::write(&fp_path, fp_xml);
+        }
     }
     let Ok(mut content) = std::fs::read_to_string(manifest_path) else {
         return;
@@ -56,6 +72,7 @@ fn patch_android_manifest() {
         "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
         "android.permission.POST_NOTIFICATIONS",
         "android.permission.WAKE_LOCK",
+        "android.permission.ACCESS_NETWORK_STATE",
     ] {
         if !content.contains(perm) {
             let tag = format!("    <uses-permission android:name=\"{perm}\" />\n");
@@ -69,6 +86,23 @@ fn patch_android_manifest() {
         let svc = "        <service android:name=\".DownloadForegroundService\" android:foregroundServiceType=\"dataSync\" android:exported=\"false\" />\n";
         if let Some(pos) = content.rfind("</application>") {
             content.insert_str(pos, svc);
+        }
+    }
+
+    if !content.contains("androidx.core.content.FileProvider") {
+        let provider = concat!(
+            "        <provider\n",
+            "            android:name=\"androidx.core.content.FileProvider\"\n",
+            "            android:authorities=\"${applicationId}.fileprovider\"\n",
+            "            android:exported=\"false\"\n",
+            "            android:grantUriPermissions=\"true\">\n",
+            "            <meta-data\n",
+            "                android:name=\"android.support.FILE_PROVIDER_PATHS\"\n",
+            "                android:resource=\"@xml/file_paths\" />\n",
+            "        </provider>\n"
+        );
+        if let Some(pos) = content.rfind("</application>") {
+            content.insert_str(pos, provider);
         }
     }
 
@@ -132,6 +166,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.MediaScannerConnection
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Environment
 import android.os.Handler
@@ -139,6 +175,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.provider.MediaStore
+import android.util.Log
 import android.webkit.MimeTypeMap
 import org.json.JSONObject
 import java.io.File
@@ -228,7 +265,24 @@ class DownloadForegroundService : Service() {
         isForeground = false
     }
 
+    private fun updateWifiState() {
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val onWifi = if (cm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                val net = cm.activeNetwork
+                val caps = if (net != null) cm.getNetworkCapabilities(net) else null
+                caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true ||
+                    caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true
+            } else {
+                true
+            }
+            File(filesDir, "adm_wifi_state.txt").writeText(if (onWifi) "wifi" else "metered")
+        } catch (_: Exception) {
+        }
+    }
+
     private fun updateNotificationFromStatus() {
+        updateWifiState()
         processMediaStoreQueueAsync()
         try {
             val f = File(filesDir, "adm_notify_status.json")
@@ -300,6 +354,34 @@ class DownloadForegroundService : Service() {
         }
     }
 
+    private fun admSubfolderForExt(ext: String): String {
+        return when (ext) {
+            "mp4", "mkv", "webm", "mov", "avi", "m4v", "flv", "3gp", "ts" -> "${Environment.DIRECTORY_DOWNLOADS}/ADM/Videos"
+            "mp3", "m4a", "aac", "flac", "wav", "ogg", "opus" -> "${Environment.DIRECTORY_DOWNLOADS}/ADM/Audio"
+            "vtt", "srt", "ass", "ssa", "sub" -> "${Environment.DIRECTORY_DOWNLOADS}/ADM/Subtitles"
+            "pdf", "doc", "docx", "ppt", "pptx", "xls", "xlsx", "epub", "txt", "csv" -> "${Environment.DIRECTORY_DOWNLOADS}/ADM/Documents"
+            else -> "${Environment.DIRECTORY_DOWNLOADS}/ADM"
+        }
+    }
+
+    private fun mimeForExt(ext: String): String {
+        return when (ext) {
+            "mp4", "m4v" -> "video/mp4"
+            "mkv" -> "video/x-matroska"
+            "webm" -> "video/webm"
+            "mov" -> "video/quicktime"
+            "mp3" -> "audio/mpeg"
+            "m4a" -> "audio/mp4"
+            "aac" -> "audio/aac"
+            "flac" -> "audio/flac"
+            "ogg", "opus" -> "audio/ogg"
+            "pdf" -> "application/pdf"
+            "srt" -> "application/x-subrip"
+            "vtt" -> "text/vtt"
+            else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+        }
+    }
+
     private fun processMediaStoreQueueAsync() {
         if (isExporting) return
         val qFile = File(filesDir, "adm_mediastore_queue.txt")
@@ -312,49 +394,82 @@ class DownloadForegroundService : Service() {
                 val lines = procFile.readLines().map { it.trim() }.filter { it.isNotEmpty() }.distinct()
                 procFile.delete()
                 @Suppress("DEPRECATION")
-                val publicDlPath = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)?.absolutePath
+                val publicDlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                val publicDlPath = publicDlDir?.absolutePath
                 val appPrivateRoot = filesDir?.absolutePath
-                for (path in lines) {
+                val exportedOut = File(filesDir, "adm_mediastore_exported.txt")
+                for (entry in lines) {
+                    val sep = entry.indexOf('|')
+                    val dlId = if (sep > 0) entry.substring(0, sep).trim() else ""
+                    val path = if (sep > 0) entry.substring(sep + 1).trim() else entry
                     val src = File(path)
-                    if (!src.exists() || !src.isFile) continue
+                    if (!src.exists() || !src.isFile) {
+                        Log.w("ADMStorage", "[storage] skip missing file: $path")
+                        continue
+                    }
+                    val expectedLen = src.length()
                     val ext = src.extension.lowercase()
-                    val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+                    val mime = mimeForExt(ext)
+                    val relSub = admSubfolderForExt(ext)
                     val alreadyPublic = publicDlPath != null && src.absolutePath.startsWith(publicDlPath)
                     if (alreadyPublic) {
                         MediaScannerConnection.scanFile(this, arrayOf(src.absolutePath), arrayOf(mime), null)
+                        Log.i("ADMStorage", "[storage] scanned public file ${src.name} ($expectedLen B)")
                         continue
                     }
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         val values = ContentValues().apply {
                             put(MediaStore.Downloads.DISPLAY_NAME, src.name)
                             put(MediaStore.Downloads.MIME_TYPE, mime)
-                            put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/ADM")
+                            put(MediaStore.Downloads.RELATIVE_PATH, relSub)
                             put(MediaStore.Downloads.IS_PENDING, 1)
                         }
                         val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                         if (uri != null) {
-                            var copied = false
+                            var copiedBytes = 0L
                             try {
                                 contentResolver.openOutputStream(uri)?.use { out ->
-                                    FileInputStream(src).use { inp -> inp.copyTo(out) }
+                                    FileInputStream(src).use { inp ->
+                                        copiedBytes = inp.copyTo(out)
+                                    }
                                     out.flush()
-                                    copied = true
                                 }
-                                values.clear()
-                                values.put(MediaStore.Downloads.IS_PENDING, 0)
-                                contentResolver.update(uri, values, null, null)
-                                if (copied && appPrivateRoot != null && src.absolutePath.startsWith(appPrivateRoot)) {
-                                    src.delete()
+                                if (copiedBytes == expectedLen && expectedLen > 0L) {
+                                    values.clear()
+                                    values.put(MediaStore.Downloads.IS_PENDING, 0)
+                                    contentResolver.update(uri, values, null, null)
+                                    val subSuffix = relSub.removePrefix("${Environment.DIRECTORY_DOWNLOADS}/")
+                                    val publicDest = if (publicDlDir != null) {
+                                        File(File(publicDlDir, subSuffix), src.name).absolutePath
+                                    } else {
+                                        uri.toString()
+                                    }
+                                    MediaScannerConnection.scanFile(this, arrayOf(publicDest), arrayOf(mime), null)
+                                    if (appPrivateRoot != null && src.absolutePath.startsWith(appPrivateRoot)) {
+                                        src.delete()
+                                    }
+                                    if (dlId.isNotEmpty()) {
+                                        exportedOut.appendText("$dlId|$publicDest\n")
+                                    }
+                                    Log.i("ADMStorage", "[storage] exported ${src.name} -> $relSub ($copiedBytes B)")
+                                } else {
+                                    try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}
+                                    Log.w("ADMStorage", "[storage] size mismatch for ${src.name}: copied=$copiedBytes expected=$expectedLen")
                                 }
-                            } catch (_: Exception) {
+                            } catch (e: Exception) {
                                 try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}
+                                Log.w("ADMStorage", "[storage] export error for ${src.name}: ${e.message}")
                             }
+                        } else {
+                            Log.w("ADMStorage", "[storage] MediaStore insert returned null for ${src.name}")
                         }
                     } else {
                         MediaScannerConnection.scanFile(this, arrayOf(src.absolutePath), arrayOf(mime), null)
+                        Log.i("ADMStorage", "[storage] legacy scan ${src.name} ($expectedLen B)")
                     }
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Log.w("ADMStorage", "[storage] queue error: ${e.message}")
             } finally {
                 isExporting = false
             }
@@ -394,6 +509,7 @@ class DownloadForegroundService : Service() {
     if main_act_path.exists() {
         let act_code = r##"package com.adm.desktop
 
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -408,6 +524,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.MimeTypeMap
 import android.webkit.SslErrorHandler
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -416,7 +533,9 @@ import android.webkit.WebSettings
 import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Toast
 import androidx.activity.enableEdgeToEdge
+import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -932,6 +1051,68 @@ class MainActivity : TauriActivity() {
     @JavascriptInterface
     fun logPillCount(count: Int) {
       Log.i(tag, "[capture] pill updated count=$count")
+    }
+
+    @JavascriptInterface
+    fun openFile(pathOrUri: String): Boolean {
+      return openCompletedFile(pathOrUri)
+    }
+  }
+
+  private fun openCompletedFile(pathOrUri: String): Boolean {
+    val trimmed = pathOrUri.trim()
+    if (trimmed.isEmpty()) return false
+    return try {
+      val uri: Uri
+      val mime: String
+      if (trimmed.startsWith("content://")) {
+        uri = Uri.parse(trimmed)
+        mime = contentResolver.getType(uri) ?: "*/*"
+      } else {
+        val file = File(trimmed)
+        if (!file.exists()) {
+          mainHandler.post {
+            Toast.makeText(this, "File not found: ${file.name}", Toast.LENGTH_SHORT).show()
+          }
+          return false
+        }
+        val ext = file.extension.lowercase()
+        mime = when (ext) {
+          "mp4", "m4v" -> "video/mp4"
+          "mkv" -> "video/x-matroska"
+          "webm" -> "video/webm"
+          "mov" -> "video/quicktime"
+          "mp3" -> "audio/mpeg"
+          "m4a" -> "audio/mp4"
+          "aac" -> "audio/aac"
+          "flac" -> "audio/flac"
+          "pdf" -> "application/pdf"
+          "srt" -> "application/x-subrip"
+          "vtt" -> "text/vtt"
+          else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+        }
+        uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", file)
+      }
+      val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+        setDataAndType(uri, mime)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+      mainHandler.post {
+        try {
+          startActivity(viewIntent)
+        } catch (_: ActivityNotFoundException) {
+          Toast.makeText(this, "No app installed to open this file type ($mime)", Toast.LENGTH_SHORT).show()
+        } catch (e: Exception) {
+          Toast.makeText(this, "Cannot open file: ${e.message}", Toast.LENGTH_SHORT).show()
+        }
+      }
+      true
+    } catch (e: Exception) {
+      Log.w("ADMStorage", "[storage] openFile failed for $trimmed: ${e.message}")
+      mainHandler.post {
+        Toast.makeText(this, "Cannot open file: ${e.message}", Toast.LENGTH_SHORT).show()
+      }
+      false
     }
   }
 

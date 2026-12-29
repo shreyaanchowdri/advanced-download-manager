@@ -3,6 +3,8 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { SpeedGraph } from './components/SpeedGraph';
 import { TorrentDetailsModal } from './components/TorrentDetailsModal';
+import { AddDownloadModal, type AddDownloadSheetData } from './components/AddDownloadModal';
+import { DownloadPropertiesModal } from './components/DownloadPropertiesModal';
 import type {
   AppSettings,
   DownloadCategory,
@@ -18,6 +20,15 @@ type StatusFilter = 'all' | 'downloading' | 'completed' | 'paused' | 'queued' | 
 type EngineFilter = 'all' | 'http' | 'torrent';
 type InspectorTab = 'speed' | 'general' | 'controls';
 
+interface StorageStats {
+  defaultPath: string;
+  freeBytes: number;
+  totalBytes: number;
+  admBytes: number;
+  tempBytes: number;
+  tempFilesCount: number;
+}
+
 interface MediaQuality {
   id: string;
   label: string;
@@ -25,6 +36,9 @@ interface MediaQuality {
   height?: number;
   bandwidth?: number;
   url: string;
+  durationSecs?: number;
+  estimatedSizeBytes?: number;
+  segmentsCount?: number;
 }
 
 interface MediaAudioTrack {
@@ -49,6 +63,8 @@ interface MediaAnalysis {
   audioTracks: MediaAudioTrack[];
   segmentsCount: number;
   protection: DrmReport;
+  durationSecs?: number;
+  estimatedSizeBytes?: number;
 }
 
 interface ScannedLink {
@@ -309,14 +325,18 @@ export default function App() {
   const [browserPaneActive, setBrowserPaneActive] = useState(false);
   const browserPaneRef = useRef<HTMLDivElement | null>(null);
   const [showCategoryDrawer, setShowCategoryDrawer] = useState(false);
-  const [downloadModal, setDownloadModal] = useState<{
-    url: string;
-    filename: string;
-    destination: string;
-    connections: number;
-    sequential: boolean;
-    wifiOnly: boolean;
-  } | null>(null);
+  const [addSheetData, setAddSheetData] = useState<AddDownloadSheetData | null>(null);
+  const [propertiesItem, setPropertiesItem] = useState<DownloadProgress | null>(null);
+  const [storageStats, setStorageStats] = useState<StorageStats | null>(null);
+  const [speedHistory, setSpeedHistory] = useState<number[]>(() => Array(60).fill(0));
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const isAndroid =
+    typeof navigator !== 'undefined' &&
+    (/android/i.test(navigator.userAgent) || settings.defaultDestination.startsWith('/storage/'));
+  const showToast = useCallback((msg: string) => {
+    setToastMsg(msg);
+    setTimeout(() => setToastMsg((prev) => (prev === msg ? null : prev)), 2500);
+  }, []);
   const [showFiltersModal, setShowFiltersModal] = useState(false);
   const [manualHostInput, setManualHostInput] = useState('');
 
@@ -463,12 +483,19 @@ export default function App() {
 
     const unlistenBrowserDl = listen<ScannedLink>('browser-download-requested', (event) => {
       const item = event.payload;
-      if (item.kind === 'hls' || item.kind === 'dash') {
-        setMediaUrl(item.url);
-        setView('media');
-      } else {
-        queueUrlRef.current(item.url).catch((err) => setErrorMsg(String(err)));
+      let host = '';
+      try {
+        host = new URL(item.url).hostname;
+      } catch {
+        host = '';
       }
+      void openAddSheetFromCapture({
+        url: item.url,
+        filename: item.url.split('/').pop()?.split('?')[0] || 'download',
+        kind: item.kind,
+        headers: {},
+        host,
+      }).catch((err) => setErrorMsg(String(err)));
     });
 
     const unlistenMagnet = listen<string>('browser-magnet-captured', () => {
@@ -567,7 +594,9 @@ export default function App() {
         meta:
           (t.peersConnected ?? 0) > 0 || (t.uploadSpeedBytesPerSecond ?? 0) > 0
             ? `${t.peersConnected ?? 0} peers • ↑ ${formatBytes(t.uploadSpeedBytesPerSecond ?? 0)}/s`
-            : 'BitTorrent',
+            : normalizeStatus(t.status) === 'completed'
+              ? '0 peers'
+              : 'Connecting to peers...',
         error: t.error,
         raw: t,
       };
@@ -611,9 +640,22 @@ export default function App() {
   );
 
   const totalSpeed = useMemo(
-    () => unifiedTransfers.reduce((acc, t) => acc + t.speedBytesPerSecond, 0),
+    () =>
+      unifiedTransfers.reduce((acc, t) => {
+        const s = normalizeStatus(t.status);
+        return s === 'downloading' ? acc + t.speedBytesPerSecond : acc;
+      }, 0),
     [unifiedTransfers]
   );
+
+  const totalSpeedRef = useRef(0);
+  totalSpeedRef.current = totalSpeed;
+  useEffect(() => {
+    const id = setInterval(() => {
+      setSpeedHistory((prev) => [...prev.slice(1), totalSpeedRef.current]);
+    }, 1000);
+    return () => clearInterval(id);
+  }, []);
 
   function guessFilenameFromUrl(rawUrl: string): string {
     try {
@@ -679,13 +721,12 @@ export default function App() {
     e.preventDefault();
     const raw = urlInput.trim();
     if (!raw || addingTransfer) return;
-    setDownloadModal({
+    void refreshStorageStats();
+    setAddSheetData({
       url: raw,
       filename: guessFilenameFromUrl(raw),
       destination: customDest.trim() || settings.defaultDestination,
-      connections: settings.defaultConnections,
-      sequential: false,
-      wifiOnly: false,
+      canResume: true,
     });
   }
 
@@ -773,9 +814,161 @@ export default function App() {
     try {
       await invoke('clear_completed_downloads');
       await refreshDownloads();
+      showToast('Cleared completed downloads');
     } catch (err) {
       setErrorMsg(String(err));
     }
+  }
+
+  async function refreshStorageStats() {
+    if (!isTauri) return;
+    try {
+      const stats = await invoke<StorageStats>('get_storage_stats');
+      setStorageStats(stats);
+    } catch {
+      // ignore
+    }
+  }
+
+  async function handleRetryFailed() {
+    if (!isTauri) return;
+    try {
+      const count = await invoke<number>('retry_failed_downloads');
+      await refreshDownloads();
+      showToast(count > 0 ? `Retrying ${count} failed download(s)` : 'No failed downloads');
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  }
+
+  async function handleOpenCompletedFile(item: DownloadProgress) {
+    try {
+      const win = window as unknown as {
+        AdmBridge?: { openFile?: (path: string) => boolean };
+      };
+      if (win.AdmBridge?.openFile) {
+        win.AdmBridge.openFile(item.destination);
+        return;
+      }
+      if (isTauri) {
+        await invoke('open_completed_file', { path: item.destination });
+      }
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  }
+
+  async function handleCleanTempFiles() {
+    if (!isTauri) return;
+    try {
+      const res = await invoke<{ removedCount: number; freedBytes: number }>('clean_temp_files');
+      await refreshStorageStats();
+      showToast(
+        res.removedCount > 0
+          ? `Cleaned ${res.removedCount} temp file(s) (${formatBytes(res.freedBytes)})`
+          : 'No temp files to clean'
+      );
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  }
+
+  function inferLangLabel(rawUrl: string, fname: string): string | undefined {
+    const s = `${rawUrl} ${fname}`.toLowerCase();
+    const map: [RegExp, string][] = [
+      [/\b(en|eng|english)\b|[._-](en|eng)[._-]/, 'English'],
+      [/\b(te|tel|telugu)\b|[._-](te|tel)[._-]/, 'Telugu'],
+      [/\b(hi|hin|hindi)\b|[._-](hi|hin)[._-]/, 'Hindi'],
+      [/\b(ta|tam|tamil)\b|[._-](ta|tam)[._-]/, 'Tamil'],
+      [/\b(es|spa|spanish)\b|[._-](es|spa)[._-]/, 'Spanish'],
+      [/\b(fr|fre|french)\b|[._-](fr|fre)[._-]/, 'French'],
+      [/\b(de|ger|german)\b|[._-](de|ger)[._-]/, 'German'],
+      [/\b(ja|jpn|japanese)\b|[._-](ja|jpn)[._-]/, 'Japanese'],
+      [/\b(ko|kor|korean)\b|[._-](ko|kor)[._-]/, 'Korean'],
+    ];
+    for (const [re, label] of map) {
+      if (re.test(s)) return label;
+    }
+    return undefined;
+  }
+
+  async function openAddSheetFromCapture(item: CapturedMediaItem) {
+    if (item.kind === 'torrent') {
+      await invoke('download_captured_item', {
+        url: item.url,
+        filename: item.filename || null,
+        kind: item.kind,
+        headers: item.headers || {},
+      });
+      setShowCapturedDrawer(false);
+      setView('transfers');
+      setEngineFilter('torrent');
+      await refreshTorrents();
+      return;
+    }
+    void refreshStorageStats();
+    const subs = scannedLinks
+      .filter((x) => x.kind === 'subtitle' && x.url !== item.url)
+      .map((s) => ({
+        url: s.url,
+        filename: s.filename || 'subtitle.srt',
+        label: s.filename || s.url.split('/').pop() || 'Subtitle',
+        langBadge: inferLangLabel(s.url, s.filename || ''),
+        headers: s.headers,
+      }));
+    const mediaType =
+      item.kind === 'hls'
+        ? 'HLS'
+        : item.kind === 'dash'
+          ? 'DASH'
+          : item.kind === 'directvideo'
+            ? 'VIDEO'
+            : item.kind === 'directaudio'
+              ? 'AUDIO'
+              : item.kind === 'document'
+                ? 'DOC'
+                : item.kind === 'subtitle'
+                  ? 'SUB'
+                  : 'FILE';
+    let resolution = item.quality || null;
+    let durationSecs: number | null = null;
+    let estimatedSizeBytes: number | null = item.sizeBytes ?? null;
+    let partsTotal: number | null = null;
+    let chosenUrl = item.url;
+    if (isTauri && (item.kind === 'hls' || item.kind === 'dash')) {
+      try {
+        const analysis = await invoke<MediaAnalysis>('analyze_media', {
+          url: item.url,
+          headers: item.headers || {},
+        });
+        durationSecs = analysis.durationSecs ?? null;
+        partsTotal = analysis.segmentsCount > 0 ? analysis.segmentsCount : null;
+        estimatedSizeBytes = analysis.estimatedSizeBytes ?? estimatedSizeBytes;
+        const bestQ = analysis.qualities?.[0];
+        if (bestQ) {
+          chosenUrl = bestQ.url || chosenUrl;
+          if (!resolution && bestQ.height) resolution = `${bestQ.height}p`;
+          if (bestQ.estimatedSizeBytes) estimatedSizeBytes = bestQ.estimatedSizeBytes;
+        }
+      } catch {
+        // fallback to basic capture metadata
+      }
+    }
+    setAddSheetData({
+      url: chosenUrl,
+      filename: item.filename || guessFilenameFromUrl(chosenUrl),
+      destination: settings.defaultDestination,
+      sourcePage: browserUrl || undefined,
+      pageTitle: typeof document !== 'undefined' ? document.title : undefined,
+      headers: item.headers,
+      mediaType,
+      estimatedSizeBytes,
+      partsTotal,
+      durationSecs,
+      resolution,
+      canResume: true,
+      subtitles: subs,
+    });
   }
 
   async function handleSaveSettings() {
@@ -1030,6 +1223,14 @@ export default function App() {
           </button>
           <button
             type="button"
+            onClick={handleRetryFailed}
+            className="rounded-md border border-neutral-700 bg-neutral-800/80 px-2 py-1 text-xs text-amber-300 hover:bg-neutral-700"
+            title="Retry all failed downloads"
+          >
+            Retry Failed
+          </button>
+          <button
+            type="button"
             onClick={handleClearCompleted}
             className="rounded-md border border-neutral-700 bg-neutral-800/80 px-2 py-1 text-xs text-neutral-400 hover:bg-neutral-700"
             title="Clear completed/cancelled HTTP downloads"
@@ -1216,6 +1417,13 @@ export default function App() {
                   </button>
                   <button
                     type="button"
+                    onClick={handleRetryFailed}
+                    className="rounded-md border border-neutral-800 bg-neutral-900 px-2 py-1.5 text-[11px] text-amber-300"
+                  >
+                    Retry
+                  </button>
+                  <button
+                    type="button"
                     onClick={handleClearCompleted}
                     className="rounded-md border border-neutral-800 bg-neutral-900 px-2 py-1.5 text-[11px] text-neutral-400"
                   >
@@ -1275,6 +1483,18 @@ export default function App() {
                     const isSelected = selectedKey === item.key;
                     const norm = normalizeStatus(item.status);
                     const pct = Math.max(0, Math.min(100, item.percentage));
+                    const typeBadge =
+                      item.kind === 'torrent'
+                        ? 'TORRENT'
+                        : item.raw.mediaType || 'FILE';
+                    const isPlayable =
+                      item.kind === 'http' &&
+                      (item.category === 'video' ||
+                        item.category === 'audio' ||
+                        typeBadge === 'HLS' ||
+                        typeBadge === 'DASH' ||
+                        typeBadge === 'VIDEO' ||
+                        typeBadge === 'AUDIO');
                     return (
                       <div
                         key={item.key}
@@ -1282,28 +1502,30 @@ export default function App() {
                           setSelectedKey(item.key);
                           if (item.kind === 'torrent') {
                             void openTorrentDetails(item.raw.id);
+                          } else {
+                            setPropertiesItem(item.raw);
                           }
                         }}
-                        className={`rounded-lg border p-3 ${
+                        className={`cursor-pointer rounded-xl border p-3 transition ${
                           isSelected
                             ? 'border-emerald-500/50 bg-emerald-600/10'
-                            : 'border-neutral-800 bg-neutral-900/80'
-                        } ${item.kind === 'torrent' ? 'cursor-pointer' : ''}`}
+                            : 'border-slate-800 bg-[#121821]'
+                        }`}
                       >
                         <div className="flex items-start justify-between gap-2">
                           <div className="min-w-0 flex-1">
-                            <div className="truncate text-xs font-semibold text-neutral-100">
+                            <div className="line-clamp-2 text-xs font-semibold text-slate-100">
                               {item.name}
                             </div>
-                            <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] text-neutral-400">
+                            <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] text-slate-400 tabular-nums">
                               <span
                                 className={`rounded px-1.5 py-0.5 font-semibold uppercase ${
                                   item.kind === 'torrent'
                                     ? 'bg-purple-500/15 text-purple-300'
-                                    : 'bg-cyan-500/15 text-cyan-300'
+                                    : 'bg-emerald-500/15 text-emerald-300'
                                 }`}
                               >
-                                {item.kind}
+                                {typeBadge}
                               </span>
                               <span
                                 className={`rounded border px-1.5 py-0.5 font-semibold uppercase ${statusBadgeClass(
@@ -1316,31 +1538,40 @@ export default function App() {
                                 {formatBytes(item.downloadedBytes)} /{' '}
                                 {item.totalBytes ? formatBytes(item.totalBytes) : 'Unknown'}
                               </span>
+                              {item.kind === 'http' && item.raw.partsTotal ? (
+                                <span className="text-slate-300">
+                                  Part {item.raw.partsDone ?? 0} of {item.raw.partsTotal}
+                                </span>
+                              ) : null}
                               {item.kind === 'torrent' && (
                                 <span className="text-purple-300/80">{item.meta}</span>
                               )}
                             </div>
                           </div>
-                          <div className="text-right text-[11px] font-semibold text-emerald-400">
-                            {item.speedBytesPerSecond > 0
-                              ? `${formatBytes(item.speedBytesPerSecond)}/s`
-                              : '0 B/s'}
-                            <div className="text-[10px] font-normal text-neutral-500">
-                              ETA {formatEta(item.etaSeconds)}
+                          <div className="text-right text-[11px] font-semibold text-emerald-400 tabular-nums">
+                            {norm === 'completed' || item.speedBytesPerSecond <= 0
+                              ? '0 B/s'
+                              : `${formatBytes(item.speedBytesPerSecond)}/s`}
+                            <div className="text-[10px] font-normal text-slate-500">
+                              {norm === 'completed'
+                                ? 'Completed'
+                                : norm === 'paused'
+                                  ? 'Paused'
+                                  : `ETA ${formatEta(item.etaSeconds)}`}
                             </div>
                           </div>
                         </div>
 
                         <div className="mt-2.5 flex items-center gap-2">
-                          <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-neutral-800">
+                          <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-slate-800">
                             <div
-                              className={`h-full w-full origin-left ${
+                              className={`h-full w-full origin-left transition-transform duration-150 ${
                                 item.kind === 'torrent' ? 'bg-purple-500' : 'bg-emerald-500'
                               }`}
                               style={{ transform: `scaleX(${pct / 100})` }}
                             />
                           </div>
-                          <span className="w-8 text-right text-[10px] text-neutral-400">
+                          <span className="w-8 text-right text-[10px] text-slate-400 tabular-nums">
                             {pct.toFixed(0)}%
                           </span>
                         </div>
@@ -1352,13 +1583,29 @@ export default function App() {
                         )}
 
                         <div
-                          className="mt-2.5 flex justify-end gap-2"
+                          className="mt-2.5 flex flex-wrap justify-end gap-2"
                           onClick={(e) => e.stopPropagation()}
                         >
+                          {item.kind === 'http' && norm === 'completed' && (
+                            <button
+                              onClick={() => handleOpenCompletedFile(item.raw)}
+                              className="rounded-lg bg-emerald-500 px-3 py-1 text-[11px] font-semibold text-slate-950 hover:bg-emerald-400"
+                            >
+                              {isPlayable ? 'Play' : 'Open'}
+                            </button>
+                          )}
+                          {item.kind === 'http' && (
+                            <button
+                              onClick={() => setPropertiesItem(item.raw)}
+                              className="rounded-lg border border-slate-700 px-2.5 py-1 text-[11px] text-slate-200 hover:bg-slate-800"
+                            >
+                              Properties
+                            </button>
+                          )}
                           {(norm === 'downloading' || (item.kind === 'http' && norm === 'queued')) && (
                             <button
                               onClick={() => handlePauseTransfer(item)}
-                              className="rounded border border-neutral-700 px-2.5 py-1 text-[11px] text-neutral-200"
+                              className="rounded-lg border border-slate-700 px-2.5 py-1 text-[11px] text-slate-200"
                             >
                               Pause
                             </button>
@@ -1366,14 +1613,14 @@ export default function App() {
                           {(norm === 'paused' || norm === 'failed') && (
                             <button
                               onClick={() => handleResumeTransfer(item)}
-                              className="rounded bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white"
+                              className="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white"
                             >
                               Resume
                             </button>
                           )}
                           <button
                             onClick={() => handleRemoveTransfer(item, false)}
-                            className="rounded border border-neutral-700 px-2.5 py-1 text-[11px] text-rose-400"
+                            className="rounded-lg border border-slate-700 px-2.5 py-1 text-[11px] text-rose-400"
                           >
                             Remove
                           </button>
@@ -1444,6 +1691,18 @@ export default function App() {
                       const isSelected = selectedKey === item.key;
                       const norm = normalizeStatus(item.status);
                       const pct = Math.max(0, Math.min(100, item.percentage));
+                      const typeBadge =
+                        item.kind === 'torrent'
+                          ? 'TORRENT'
+                          : item.raw.mediaType || 'FILE';
+                      const isPlayable =
+                        item.kind === 'http' &&
+                        (item.category === 'video' ||
+                          item.category === 'audio' ||
+                          typeBadge === 'HLS' ||
+                          typeBadge === 'DASH' ||
+                          typeBadge === 'VIDEO' ||
+                          typeBadge === 'AUDIO');
                       return (
                         <tr
                           key={item.key}
@@ -1451,15 +1710,17 @@ export default function App() {
                             setSelectedKey(item.key);
                             if (item.kind === 'torrent') {
                               void openTorrentDetails(item.raw.id);
+                            } else {
+                              setPropertiesItem(item.raw);
                             }
                           }}
                           className={`cursor-pointer transition-colors ${
                             isSelected
-                              ? 'bg-emerald-600/15 text-neutral-100'
-                              : 'hover:bg-neutral-900/80 text-neutral-300'
+                              ? 'bg-emerald-600/15 text-slate-100'
+                              : 'hover:bg-slate-900/80 text-slate-300'
                           }`}
                         >
-                          <td className="max-w-[260px] truncate px-3 py-2 font-medium text-neutral-100">
+                          <td className="max-w-[260px] truncate px-3 py-2 font-medium text-slate-100">
                             {item.name}
                           </td>
                           <td className="px-2 py-2">
@@ -1467,26 +1728,26 @@ export default function App() {
                               className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
                                 item.kind === 'torrent'
                                   ? 'bg-purple-500/15 text-purple-300'
-                                  : 'bg-cyan-500/15 text-cyan-300'
+                                  : 'bg-emerald-500/15 text-emerald-300'
                               }`}
                             >
-                              {item.kind}
+                              {typeBadge}
                             </span>
                           </td>
-                          <td className="px-2 py-2 text-neutral-400">
+                          <td className="px-2 py-2 text-slate-400 tabular-nums">
                             {item.totalBytes ? formatBytes(item.totalBytes) : formatBytes(item.downloadedBytes)}
                           </td>
                           <td className="px-2 py-2">
                             <div className="flex items-center gap-2">
-                              <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-neutral-800">
+                              <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-slate-800">
                                 <div
-                                  className={`h-full w-full origin-left ${
+                                  className={`h-full w-full origin-left transition-transform duration-150 ${
                                     item.kind === 'torrent' ? 'bg-purple-500' : 'bg-emerald-500'
                                   }`}
                                   style={{ transform: `scaleX(${pct / 100})` }}
                                 />
                               </div>
-                              <span className="w-9 text-right text-[11px] text-neutral-400">
+                              <span className="w-9 text-right text-[11px] text-slate-400 tabular-nums">
                                 {pct.toFixed(0)}%
                               </span>
                             </div>
@@ -1500,21 +1761,39 @@ export default function App() {
                               {item.status}
                             </span>
                           </td>
-                          <td className="px-2 py-2 font-medium text-emerald-400">
-                            {item.speedBytesPerSecond > 0
-                              ? `${formatBytes(item.speedBytesPerSecond)}/s`
-                              : '0 B/s'}
+                          <td className="px-2 py-2 font-medium text-emerald-400 tabular-nums">
+                            {norm === 'completed' || item.speedBytesPerSecond <= 0
+                              ? '0 B/s'
+                              : `${formatBytes(item.speedBytesPerSecond)}/s`}
                           </td>
-                          <td className="px-2 py-2 text-neutral-400">{formatEta(item.etaSeconds)}</td>
+                          <td className="px-2 py-2 text-slate-400 tabular-nums">
+                            {norm === 'completed' ? 'Completed' : formatEta(item.etaSeconds)}
+                          </td>
                           <td
                             className="px-2 py-2 text-right"
                             onClick={(e) => e.stopPropagation()}
                           >
                             <div className="inline-flex gap-1">
+                              {item.kind === 'http' && norm === 'completed' && (
+                                <button
+                                  onClick={() => handleOpenCompletedFile(item.raw)}
+                                  className="rounded bg-emerald-500 px-2 py-0.5 text-[11px] font-semibold text-slate-950 hover:bg-emerald-400"
+                                >
+                                  {isPlayable ? 'Play' : 'Open'}
+                                </button>
+                              )}
+                              {item.kind === 'http' && (
+                                <button
+                                  onClick={() => setPropertiesItem(item.raw)}
+                                  className="rounded border border-slate-700 px-1.5 py-0.5 text-[11px] text-slate-200 hover:bg-slate-800"
+                                >
+                                  Info
+                                </button>
+                              )}
                               {(norm === 'downloading' || (item.kind === 'http' && norm === 'queued')) && (
                                 <button
                                   onClick={() => handlePauseTransfer(item)}
-                                  className="rounded border border-neutral-700 px-1.5 py-0.5 text-[11px] hover:bg-neutral-800"
+                                  className="rounded border border-slate-700 px-1.5 py-0.5 text-[11px] hover:bg-slate-800"
                                 >
                                   Pause
                                 </button>
@@ -1529,7 +1808,7 @@ export default function App() {
                               )}
                               <button
                                 onClick={() => handleRemoveTransfer(item)}
-                                className="rounded border border-neutral-700 px-1.5 py-0.5 text-[11px] text-rose-400 hover:bg-neutral-800"
+                                className="rounded border border-slate-700 px-1.5 py-0.5 text-[11px] text-rose-400 hover:bg-slate-800"
                               >
                                 Del
                               </button>
@@ -1609,7 +1888,11 @@ export default function App() {
               {inspectorOpen && (
                 <div className="h-44 overflow-y-auto p-3">
                   {inspectorTab === 'speed' && (
-                    <SpeedGraph currentSpeedBps={totalSpeed} formatBytes={formatBytes} />
+                    <SpeedGraph
+                      currentSpeedBps={totalSpeed}
+                      samples={speedHistory}
+                      formatBytes={formatBytes}
+                    />
                   )}
 
                   {inspectorTab === 'general' && (
@@ -2125,25 +2408,10 @@ export default function App() {
                                     </div>
                                   </div>
                                   <button
-                                    onClick={async () => {
-                                      try {
-                                        await invoke('download_captured_item', {
-                                          url: l.url,
-                                          filename: l.filename || null,
-                                          kind: l.kind,
-                                          headers: l.headers || {},
-                                        });
-                                        setShowCapturedDrawer(false);
-                                        setView('transfers');
-                                        if (l.kind === 'torrent') {
-                                          setEngineFilter('torrent');
-                                          await refreshTorrents();
-                                        } else {
-                                          await refreshDownloads();
-                                        }
-                                      } catch (err) {
-                                        setErrorMsg(String(err));
-                                      }
+                                    onClick={() => {
+                                      void openAddSheetFromCapture(l).catch((err) =>
+                                        setErrorMsg(String(err))
+                                      );
                                     }}
                                     className={`shrink-0 rounded px-2.5 py-1 text-[11px] font-semibold text-white ${
                                       l.kind === 'torrent'
@@ -2342,7 +2610,7 @@ export default function App() {
                       setSettings({ ...settings, defaultDestination: e.target.value });
                       setDestError(null);
                     }}
-                    placeholder="e.g. /storage/emulated/0/ADM Downloads"
+                    placeholder={isAndroid ? 'e.g. /storage/emulated/0/Download/ADM' : 'e.g. C:\\Users\\...\\Downloads'}
                     className="flex-1 rounded-lg border border-neutral-700 bg-neutral-950 px-3 py-2 text-sm"
                   />
                   <button
@@ -2356,19 +2624,20 @@ export default function App() {
                 {destError && (
                   <p className="mt-1 text-xs text-red-400">{destError}</p>
                 )}
-                <p className="mt-1 text-xs text-neutral-500">
-                  Examples: <code className="text-emerald-400">/storage/emulated/0/ADM Downloads</code>,
-                  <code className="text-emerald-400">/storage/emulated/0/Download</code>,
-                  <code className="text-emerald-400">/storage/emulated/0/DCIM/Camera</code>
-                </p>
+                {isAndroid && (
+                  <p className="mt-1 text-xs text-neutral-500">
+                    Examples: <code className="text-emerald-400">/storage/emulated/0/Download/ADM</code>,{' '}
+                    <code className="text-emerald-400">/storage/emulated/0/Download</code>
+                  </p>
+                )}
               </div>
               <div className="grid grid-cols-2 gap-4">
                 <div>
-                  <label className="text-xs text-neutral-400">Max Concurrent Downloads</label>
+                  <label className="text-xs text-neutral-400">Max Concurrent Downloads (1–8)</label>
                   <input
                     type="number"
                     min={1}
-                    max={10}
+                    max={8}
                     value={settings.maxConcurrentDownloads}
                     onChange={(e) =>
                       setSettings({ ...settings, maxConcurrentDownloads: Number(e.target.value) })
@@ -2498,6 +2767,107 @@ export default function App() {
                     className="h-4 w-4 accent-emerald-500"
                   />
                 </label>
+                <label className="flex cursor-pointer items-center justify-between gap-3 text-xs text-neutral-300">
+                  <div>
+                    <div className="font-medium text-neutral-200">Wi-Fi Only Downloads</div>
+                    <div className="text-[11px] text-neutral-500">
+                      Pause/queue HTTP &amp; media downloads on cellular data
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.wifiOnly ?? false}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        wifiOnly: e.target.checked,
+                      })
+                    }
+                    className="h-4 w-4 accent-emerald-500"
+                  />
+                </label>
+              </div>
+              <div className="rounded-xl border border-neutral-800 bg-neutral-950/60 p-4 space-y-3">
+                <div className="text-xs font-semibold text-neutral-200">
+                  Speed Preset (Parallel Chunks &amp; Segments)
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  {(
+                    [
+                      ['turbo', 'Turbo', 24],
+                      ['balanced', 'Balanced', 16],
+                      ['saver', 'Saver', 4],
+                    ] as const
+                  ).map(([preset, label, conns]) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() =>
+                        setSettings({
+                          ...settings,
+                          speedPreset: preset,
+                          defaultConnections: conns,
+                        })
+                      }
+                      className={`rounded-lg border px-3 py-2 text-xs font-medium transition-colors ${
+                        (settings.speedPreset ?? 'balanced') === preset
+                          ? 'border-emerald-500 bg-emerald-600 text-white'
+                          : 'border-neutral-700 bg-neutral-950 text-neutral-300 hover:bg-neutral-800'
+                      }`}
+                    >
+                      {label} ({conns})
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="rounded-xl border border-neutral-800 bg-neutral-950/60 p-4 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <div className="text-xs font-semibold text-neutral-200">
+                    Storage &amp; Cache Manager
+                  </div>
+                  <button
+                    type="button"
+                    onClick={refreshStorageStats}
+                    className="rounded border border-neutral-700 px-2 py-1 text-[11px] text-neutral-300 hover:bg-neutral-800"
+                  >
+                    Refresh
+                  </button>
+                </div>
+                {storageStats ? (
+                  <div className="grid grid-cols-3 gap-2 text-[11px] tabular-nums">
+                    <div className="rounded-lg bg-neutral-900 p-2">
+                      <div className="text-neutral-500">Device Free</div>
+                      <div className="font-semibold text-emerald-400">
+                        {storageStats.totalBytes > 0
+                          ? `${formatBytes(storageStats.freeBytes)} / ${formatBytes(storageStats.totalBytes)}`
+                          : 'N/A'}
+                      </div>
+                    </div>
+                    <div className="rounded-lg bg-neutral-900 p-2">
+                      <div className="text-neutral-500">ADM Folder</div>
+                      <div className="font-semibold text-neutral-200">
+                        {formatBytes(storageStats.admBytes)}
+                      </div>
+                    </div>
+                    <div className="rounded-lg bg-neutral-900 p-2">
+                      <div className="text-neutral-500">Temp .part</div>
+                      <div className="font-semibold text-amber-300">
+                        {storageStats.tempFilesCount} ({formatBytes(storageStats.tempBytes)})
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="text-[11px] text-neutral-500">
+                    Click Refresh to inspect ADM folder &amp; temp `.part` usage.
+                  </div>
+                )}
+                <button
+                  type="button"
+                  onClick={handleCleanTempFiles}
+                  className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/20"
+                >
+                  Clean temp / failed .part files
+                </button>
               </div>
               <div className="flex items-center gap-3 pt-2">
                 <button
@@ -2518,6 +2888,8 @@ export default function App() {
                       backgroundDownloadsEnabled: true,
                       liveProgressNotifications: true,
                       completionNotifications: true,
+                      wifiOnly: false,
+                      speedPreset: 'balanced',
                     })
                   }
                   className="rounded-lg border border-neutral-700 bg-neutral-950 px-4 py-2 text-sm text-neutral-300 hover:bg-neutral-800"
@@ -2548,27 +2920,27 @@ export default function App() {
                   </button>
                 </div>
                 <div className="overflow-y-auto max-h-[60vh] space-y-1">
-                  {[
-                    ['/storage/emulated/0/ADM Downloads', 'ADM Downloads'],
-                    ['/storage/emulated/0/Download', 'Download'],
-                    ['/storage/emulated/0/DCIM/Camera', 'DCIM/Camera'],
-                    ['/storage/emulated/0/Documents', 'Documents'],
-                    ['/storage/emulated/0/Movies', 'Movies'],
-                    ['/storage/emulated/0/Music', 'Music'],
-                  ].map(([path, label]) => (
-                    <button
-                      key={path}
-                      type="button"
-                      onClick={() => {
-                        setSettings({ ...settings, defaultDestination: path });
-                        setFolderPickerOpen(false);
-                      }}
-                      className="w-full text-left rounded-lg border border-neutral-700 bg-neutral-950 px-3 py-2 text-sm text-neutral-300 hover:bg-neutral-800 hover:border-emerald-500/50"
-                    >
-                      <div className="font-medium">{label}</div>
-                      <div className="text-[10px] text-neutral-500">{path}</div>
-                    </button>
-                  ))}
+                  {isAndroid &&
+                    [
+                      ['/storage/emulated/0/Download/ADM', 'ADM (Public Downloads)'],
+                      ['/storage/emulated/0/Download', 'Download'],
+                      ['/storage/emulated/0/Movies', 'Movies'],
+                      ['/storage/emulated/0/Music', 'Music'],
+                      ['/storage/emulated/0/Documents', 'Documents'],
+                    ].map(([path, label]) => (
+                      <button
+                        key={path}
+                        type="button"
+                        onClick={() => {
+                          setSettings({ ...settings, defaultDestination: path });
+                          setFolderPickerOpen(false);
+                        }}
+                        className="w-full text-left rounded-lg border border-neutral-700 bg-neutral-950 px-3 py-2 text-sm text-neutral-300 hover:bg-neutral-800 hover:border-emerald-500/50"
+                      >
+                        <div className="font-medium">{label}</div>
+                        <div className="text-[10px] text-neutral-500">{path}</div>
+                      </button>
+                    ))}
                   <div className="mt-3 pt-3 border-t border-neutral-800">
                     <div className="text-xs font-semibold text-neutral-400 mb-2">Or type a custom path:</div>
                     <input
@@ -2866,134 +3238,68 @@ export default function App() {
         </div>
       )}
 
-      {/* 1DM-style "Download file!" Pre-Add Dialog */}
-      {downloadModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
-          <div className="w-full max-w-md rounded-2xl border border-neutral-800 bg-neutral-900 p-4 shadow-2xl">
-            <div className="mb-3 flex items-center justify-between border-b border-neutral-800 pb-2.5">
-              <h3 className="text-sm font-bold text-neutral-100">Download file!</h3>
-              <button
-                type="button"
-                onClick={() => navigator.clipboard?.writeText(downloadModal.url).catch(() => {})}
-                className="rounded-md border border-neutral-700 px-2 py-1 text-[11px] text-neutral-300 hover:bg-neutral-800"
-                title="Copy Link"
-              >
-                Copy Link
-              </button>
-            </div>
+      <AddDownloadModal
+        open={!!addSheetData}
+        data={addSheetData}
+        isAndroid={isAndroid}
+        storageStats={storageStats}
+        onClose={() => setAddSheetData(null)}
+        onSubmit={async (payload) => {
+          await invoke('queue_download_from_sheet', {
+            params: {
+              url: payload.url,
+              filename: payload.filename,
+              destination: payload.destination,
+              start_immediately: payload.startImmediately,
+              wifi_only: payload.wifiOnly,
+              source_page: payload.sourcePage ?? null,
+              headers: payload.headers ?? null,
+              media_type: payload.mediaType ?? null,
+              duration_secs: payload.durationSecs ?? null,
+              resolution: payload.resolution ?? null,
+              parts_total: payload.partsTotal ?? null,
+              can_resume: payload.canResume ?? null,
+              subtitles: payload.subtitles,
+            },
+          });
+          setAddSheetData(null);
+          setShowCapturedDrawer(false);
+          setUrlInput('');
+          setView('transfers');
+          await refreshDownloads();
+          showToast(payload.startImmediately ? 'Download started' : 'Added to Transfers');
+        }}
+        onCopy={(t) => {
+          navigator.clipboard?.writeText(t).catch(() => {});
+          showToast('Copied to clipboard');
+        }}
+        onPreview={(u) => {
+          setAddSheetData(null);
+          setBrowserUrl(u);
+          setView('browser');
+        }}
+        formatBytes={(b) => formatBytes(b ?? undefined)}
+      />
 
-            <div className="space-y-3 text-xs">
-              <div>
-                <label className="text-[11px] text-neutral-400">Link</label>
-                <input
-                  type="text"
-                  value={downloadModal.url}
-                  onChange={(e) => setDownloadModal({ ...downloadModal, url: e.target.value })}
-                  className="mt-1 w-full rounded-lg border border-neutral-700 bg-neutral-950 px-3 py-2 text-xs text-neutral-100 outline-none focus:border-emerald-500"
-                />
-              </div>
+      <DownloadPropertiesModal
+        item={propertiesItem}
+        onClose={() => setPropertiesItem(null)}
+        onCopy={(t) => {
+          navigator.clipboard?.writeText(t).catch(() => {});
+          showToast('Copied to clipboard');
+        }}
+        onOpenFile={handleOpenCompletedFile}
+        onToggleWifiOnly={async (id, wifiOnly) => {
+          await invoke('set_download_wifi_only', { id, wifiOnly });
+          await refreshDownloads();
+          setPropertiesItem((prev) => (prev && prev.id === id ? { ...prev, wifiOnly } : prev));
+        }}
+        formatBytes={formatBytes}
+      />
 
-              <div>
-                <label className="text-[11px] text-neutral-400">Save as</label>
-                <input
-                  type="text"
-                  value={downloadModal.filename}
-                  onChange={(e) =>
-                    setDownloadModal({ ...downloadModal, filename: e.target.value })
-                  }
-                  placeholder="Auto-detect from server/magnet"
-                  className="mt-1 w-full rounded-lg border border-neutral-700 bg-neutral-950 px-3 py-2 text-xs text-neutral-100 outline-none focus:border-emerald-500"
-                />
-              </div>
-
-              <div>
-                <label className="text-[11px] text-neutral-400">Destination folder</label>
-                <input
-                  type="text"
-                  value={downloadModal.destination}
-                  onChange={(e) =>
-                    setDownloadModal({ ...downloadModal, destination: e.target.value })
-                  }
-                  className="mt-1 w-full rounded-lg border border-neutral-700 bg-neutral-950 px-3 py-2 text-xs text-neutral-100 outline-none focus:border-emerald-500"
-                />
-              </div>
-
-              <div>
-                <div className="flex justify-between text-[11px] text-neutral-300">
-                  <span>Connections / Parts</span>
-                  <span className="font-semibold text-emerald-400">
-                    {downloadModal.connections}
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={1}
-                  max={32}
-                  value={downloadModal.connections}
-                  onChange={(e) =>
-                    setDownloadModal({ ...downloadModal, connections: Number(e.target.value) })
-                  }
-                  className="mt-1 w-full accent-emerald-500"
-                />
-              </div>
-
-              <div className="flex flex-wrap gap-4 pt-1 text-xs text-neutral-300">
-                <label className="flex items-center gap-1.5">
-                  <input
-                    type="checkbox"
-                    checked={downloadModal.sequential}
-                    onChange={(e) =>
-                      setDownloadModal({ ...downloadModal, sequential: e.target.checked })
-                    }
-                    className="accent-emerald-500"
-                  />
-                  Sequential download
-                </label>
-                <label className="flex items-center gap-1.5">
-                  <input
-                    type="checkbox"
-                    checked={downloadModal.wifiOnly}
-                    onChange={(e) =>
-                      setDownloadModal({ ...downloadModal, wifiOnly: e.target.checked })
-                    }
-                    className="accent-emerald-500"
-                  />
-                  Wi-Fi only
-                </label>
-              </div>
-            </div>
-
-            <div className="mt-4 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setDownloadModal(null)}
-                className="rounded-lg border border-neutral-700 px-3.5 py-1.5 text-xs text-neutral-300 hover:bg-neutral-800"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                disabled={addingTransfer || !downloadModal.url.trim()}
-                onClick={async () => {
-                  const modal = downloadModal;
-                  setDownloadModal(null);
-                  try {
-                    await queueUrl(modal.url, {
-                      filename: modal.filename,
-                      destination: modal.destination,
-                      connections: modal.connections,
-                    });
-                    setUrlInput('');
-                  } catch (err) {
-                    setErrorMsg(String(err));
-                  }
-                }}
-                className="rounded-lg bg-emerald-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
-              >
-                Start
-              </button>
-            </div>
-          </div>
+      {toastMsg && (
+        <div className="fixed bottom-20 left-1/2 z-[60] -translate-x-1/2 rounded-full border border-emerald-500/40 bg-neutral-900/95 px-4 py-1.5 text-xs font-medium text-emerald-300 shadow-lg backdrop-blur">
+          {toastMsg}
         </div>
       )}
       {/* Real Brave-Style Shields & Hosts Ad-Blocker Manager */}

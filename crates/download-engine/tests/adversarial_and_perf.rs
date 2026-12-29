@@ -84,6 +84,7 @@ async fn adv_01_server_returns_200_instead_of_206_on_resume() {
                 connections: Some(1),
                 priority: None,
                 headers: None,
+                ..Default::default()
             },
             &tmp_dir.to_string_lossy(),
             1,
@@ -151,6 +152,7 @@ async fn adv_02_truncated_body_fails_integrity_check() {
                 connections: Some(1),
                 priority: None,
                 headers: None,
+                ..Default::default()
             },
             &tmp_dir.to_string_lossy(),
             1,
@@ -200,6 +202,7 @@ async fn adv_03_unknown_content_length_downloads_cleanly() {
                 connections: Some(4),
                 priority: None,
                 headers: None,
+                ..Default::default()
             },
             &tmp_dir.to_string_lossy(),
             4,
@@ -239,6 +242,7 @@ async fn adv_04_changed_last_modified_rejects_resume() {
                 connections: Some(1),
                 priority: None,
                 headers: None,
+                ..Default::default()
             },
             &tmp_dir.to_string_lossy(),
             1,
@@ -299,6 +303,7 @@ async fn adv_05_redirect_loop_and_file_scheme_redirect_blocked() {
                 connections: Some(1),
                 priority: None,
                 headers: None,
+                ..Default::default()
             },
             &tmp_dir.to_string_lossy(),
             1,
@@ -322,6 +327,7 @@ async fn adv_05_redirect_loop_and_file_scheme_redirect_blocked() {
                 connections: Some(1),
                 priority: None,
                 headers: None,
+                ..Default::default()
             },
             &tmp_dir.to_string_lossy(),
             1,
@@ -388,6 +394,7 @@ async fn adv_06_retries_on_http_500_and_429_and_recovers() {
                 connections: Some(1),
                 priority: None,
                 headers: None,
+                ..Default::default()
             },
             &tmp_dir.to_string_lossy(),
             1,
@@ -503,6 +510,7 @@ async fn perf_01_concurrent_downloads_and_50_queued_sqlite_jobs() {
                     connections: Some(4),
                     priority: None,
                     headers: None,
+                    ..Default::default()
                 },
                 &tmp_dir.to_string_lossy(),
                 4,

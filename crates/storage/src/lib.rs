@@ -286,6 +286,8 @@ impl StorageRepository {
             background_downloads_enabled: true,
             live_progress_notifications: true,
             completion_notifications: true,
+            wifi_only: false,
+            speed_preset: Some("balanced".to_string()),
         };
 
         for row in rows {
@@ -320,6 +322,12 @@ impl StorageRepository {
                 "completion_notifications" => {
                     settings.completion_notifications = v != "false" && v != "0";
                 }
+                "wifi_only" => {
+                    settings.wifi_only = v == "true" || v == "1";
+                }
+                "speed_preset" if !v.trim().is_empty() => {
+                    settings.speed_preset = Some(v);
+                }
                 _ => {}
             }
         }
@@ -353,6 +361,14 @@ impl StorageRepository {
             (
                 "completion_notifications",
                 settings.completion_notifications.to_string(),
+            ),
+            ("wifi_only", settings.wifi_only.to_string()),
+            (
+                "speed_preset",
+                settings
+                    .speed_preset
+                    .clone()
+                    .unwrap_or_else(|| "balanced".to_string()),
             ),
         ];
         let mut tx = self.pool.begin().await?;
@@ -561,6 +577,15 @@ fn row_to_progress(row: &sqlx::sqlite::SqliteRow) -> DownloadProgress {
         category,
         status: parse_status(row.get::<String, _>("status").as_str()),
         error: row.get("error"),
+        media_type: None,
+        parts_done: None,
+        parts_total: None,
+        duration_secs: None,
+        resolution: None,
+        source_page: None,
+        date_added: None,
+        wifi_only: false,
+        can_resume: None,
     }
 }
 
@@ -608,6 +633,15 @@ mod tests {
             category: infer_category("file.zip"),
             status: DownloadStatus::Paused,
             error: None,
+            media_type: None,
+            parts_done: None,
+            parts_total: None,
+            duration_secs: None,
+            resolution: None,
+            source_page: None,
+            date_added: None,
+            wifi_only: false,
+            can_resume: None,
         };
 
         repo.upsert_download(&item).await.unwrap();

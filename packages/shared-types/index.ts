@@ -18,6 +18,8 @@ export interface DownloadRequest {
   connections?: number;
   priority?: DownloadPriority;
   headers?: Record<string, string>;
+  wifiOnly?: boolean;
+  sourcePage?: string;
 }
 
 export interface DownloadProgress {
@@ -35,6 +37,15 @@ export interface DownloadProgress {
   category: DownloadCategory;
   status: DownloadStatus;
   error?: string;
+  mediaType?: string;
+  partsDone?: number;
+  partsTotal?: number;
+  durationSecs?: number;
+  resolution?: string;
+  sourcePage?: string;
+  dateAdded?: string;
+  wifiOnly?: boolean;
+  canResume?: boolean;
 }
 
 export interface TorrentProgress {
@@ -92,4 +103,6 @@ export interface AppSettings {
   backgroundDownloadsEnabled?: boolean;
   liveProgressNotifications?: boolean;
   completionNotifications?: boolean;
+  wifiOnly?: boolean;
+  speedPreset?: 'turbo' | 'balanced' | 'saver';
 }

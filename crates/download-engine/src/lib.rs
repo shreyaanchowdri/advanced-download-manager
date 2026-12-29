@@ -172,6 +172,15 @@ impl DownloadEngine {
             category,
             status: DownloadStatus::Queued,
             error: None,
+            media_type: None,
+            parts_done: None,
+            parts_total: None,
+            duration_secs: None,
+            resolution: None,
+            source_page: req.source_page.clone(),
+            date_added: None,
+            wifi_only: req.wifi_only,
+            can_resume: None,
         };
 
         self.storage.upsert_download(&job).await?;
@@ -1080,6 +1089,7 @@ mod tests {
                     connections: Some(4),
                     priority: None,
                     headers: None,
+                    ..Default::default()
                 },
                 &tmp_dir.to_string_lossy(),
                 4,
@@ -1121,6 +1131,7 @@ mod tests {
                     connections: Some(8),
                     priority: None,
                     headers: None,
+                    ..Default::default()
                 },
                 &tmp_dir.to_string_lossy(),
                 8,
@@ -1158,6 +1169,7 @@ mod tests {
                     connections: Some(2),
                     priority: None,
                     headers: None,
+                    ..Default::default()
                 },
                 &tmp_dir.to_string_lossy(),
                 2,
@@ -1215,6 +1227,7 @@ mod tests {
                     connections: Some(4),
                     priority: None,
                     headers: None,
+                    ..Default::default()
                 },
                 &tmp_dir.to_string_lossy(),
                 4,
@@ -1248,6 +1261,7 @@ mod tests {
                     connections: Some(4),
                     priority: None,
                     headers: None,
+                    ..Default::default()
                 },
                 &tmp_dir.to_string_lossy(),
                 4,

@@ -98,6 +98,7 @@ async fn main() {
                     connections: Some(8),
                     priority: Some(DownloadPriority::Normal),
                     headers,
+                    ..Default::default()
                 };
                 match engine.create_job(req, &default_dest, 8).await {
                     Ok(job) => {

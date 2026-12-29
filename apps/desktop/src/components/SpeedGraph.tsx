@@ -2,6 +2,7 @@ import { memo, useEffect, useId, useRef, useState } from 'react';
 
 interface SpeedGraphProps {
   currentSpeedBps: number;
+  samples?: number[];
   formatBytes: (bytes?: number) => string;
 }
 
@@ -10,21 +11,24 @@ let persistedSamples: number[] = Array(MAX_SAMPLES).fill(0);
 
 export const SpeedGraph = memo(function SpeedGraph({
   currentSpeedBps,
+  samples: externalSamples,
   formatBytes,
 }: SpeedGraphProps) {
   const gradId = useId();
-  const [samples, setSamples] = useState<number[]>(() => [...persistedSamples]);
+  const [localSamples, setLocalSamples] = useState<number[]>(() => [...persistedSamples]);
   const latestSpeedRef = useRef(currentSpeedBps);
   latestSpeedRef.current = currentSpeedBps;
 
   useEffect(() => {
+    if (externalSamples) return;
     const id = setInterval(() => {
       persistedSamples = [...persistedSamples.slice(1), latestSpeedRef.current];
-      setSamples(persistedSamples);
+      setLocalSamples(persistedSamples);
     }, 1000);
     return () => clearInterval(id);
-  }, []);
+  }, [externalSamples]);
 
+  const samples = externalSamples && externalSamples.length > 0 ? externalSamples : localSamples;
   const max = Math.max(64 * 1024, ...samples);
   const peak = Math.max(0, ...samples);
   const avg = samples.reduce((a, b) => a + b, 0) / samples.length;

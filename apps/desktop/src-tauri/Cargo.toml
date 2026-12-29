@@ -24,6 +24,8 @@ download-engine = { path = "../../../crates/download-engine" }
 media-engine = { path = "../../../crates/media-engine" }
 security = { path = "../../../crates/security" }
 torrent-engine = { path = "../../../crates/torrent-engine" }
+md-5 = "0.10"
+sha2 = "0.10"
 
 [target.'cfg(target_os = "android")'.dependencies]
 rustls-platform-verifier = "0.7"

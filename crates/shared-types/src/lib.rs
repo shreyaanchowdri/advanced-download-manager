@@ -77,7 +77,7 @@ pub fn infer_category(filename: &str) -> DownloadCategory {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadRequest {
     pub url: String,
@@ -86,6 +86,10 @@ pub struct DownloadRequest {
     pub connections: Option<u8>,
     pub priority: Option<DownloadPriority>,
     pub headers: Option<HashMap<String, String>>,
+    #[serde(default)]
+    pub wifi_only: bool,
+    #[serde(default)]
+    pub source_page: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,6 +109,24 @@ pub struct DownloadProgress {
     pub category: DownloadCategory,
     pub status: DownloadStatus,
     pub error: Option<String>,
+    #[serde(default)]
+    pub media_type: Option<String>,
+    #[serde(default)]
+    pub parts_done: Option<usize>,
+    #[serde(default)]
+    pub parts_total: Option<usize>,
+    #[serde(default)]
+    pub duration_secs: Option<f64>,
+    #[serde(default)]
+    pub resolution: Option<String>,
+    #[serde(default)]
+    pub source_page: Option<String>,
+    #[serde(default)]
+    pub date_added: Option<String>,
+    #[serde(default)]
+    pub wifi_only: bool,
+    #[serde(default)]
+    pub can_resume: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -180,4 +202,8 @@ pub struct AppSettings {
     pub live_progress_notifications: bool,
     #[serde(default = "default_true")]
     pub completion_notifications: bool,
+    #[serde(default)]
+    pub wifi_only: bool,
+    #[serde(default)]
+    pub speed_preset: Option<String>,
 }
