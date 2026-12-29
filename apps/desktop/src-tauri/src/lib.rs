@@ -1691,6 +1691,27 @@ pub fn run() {
                     .await;
                 let _ = engine.set_proxy(settings.proxy_url.as_deref()).await;
             });
+            // Resume queued/paused downloads on startup so interrupted transfers
+            // continue instead of staying stuck after an app restart.
+            let app_handle_resume = app.handle().clone();
+            let engine_resume = Arc::clone(&engine);
+            tauri::async_runtime::spawn(async move {
+                if let Ok(list) = engine_resume.storage.list_downloads().await {
+                    for d in list {
+                        if matches!(
+                            d.status,
+                            DownloadStatus::Queued | DownloadStatus::Paused
+                        ) {
+                            let eng = Arc::clone(&engine_resume);
+                            let ah = app_handle_resume.clone();
+                            let id = d.id.clone();
+                            tokio::spawn(async move {
+                                spawn_download_task(ah, eng, id);
+                            });
+                        }
+                    }
+                }
+            });
             let torrents = Arc::new(TorrentEngine::new(PathBuf::from(
                 &settings.default_destination,
             )));
