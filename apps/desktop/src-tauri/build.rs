@@ -4,6 +4,7 @@ fn patch_android_manifest() {
     let Ok(mut content) = std::fs::read_to_string(manifest_path) else {
         return;
     };
+    let original = content.clone();
 
     if content.contains("android:usesCleartextTraffic=\"${usesCleartextTraffic}\"") {
         content = content.replace(
