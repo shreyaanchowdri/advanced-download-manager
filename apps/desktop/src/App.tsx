@@ -672,7 +672,7 @@ export default function App() {
   }
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-neutral-950 pt-9 text-neutral-100 select-none md:pt-0">
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-neutral-950 pt-[env(safe-area-inset-top)] pb-[max(env(safe-area-inset-bottom),0.65rem)] text-neutral-100 select-none md:pt-0 md:pb-0">
       {/* Top Toolbar (Desktop) / Clean Header (Mobile) */}
       <header className="flex shrink-0 items-center justify-between gap-2 border-b border-neutral-800 bg-neutral-900/95 px-3 py-2.5 md:py-2">
         <div className="flex min-w-0 items-center gap-2.5">

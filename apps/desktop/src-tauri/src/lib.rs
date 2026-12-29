@@ -509,7 +509,7 @@ async fn add_torrent(
     });
 
     Ok(TorrentProgress {
-        id: 0,
+        id: u32::MAX,
         name: "Fetching torrent metadata...".into(),
         info_hash: String::new(),
         downloaded_bytes: 0,
@@ -535,7 +535,7 @@ async fn list_torrents(state: State<'_, AppState>) -> Result<Vec<TorrentProgress
         list.insert(
             0,
             TorrentProgress {
-                id: idx,
+                id: u32::MAX as usize - idx - 1,
                 name: name.clone(),
                 info_hash: String::new(),
                 downloaded_bytes: 0,
