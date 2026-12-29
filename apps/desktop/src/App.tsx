@@ -74,6 +74,37 @@ interface BrowserTab {
   url: string;
 }
 
+interface CapturedMediaItem {
+  url: string;
+  kind: string;
+  filename: string;
+  contentType?: string | null;
+  sizeBytes?: number | null;
+  quality?: string | null;
+  host: string;
+  headers: Record<string, string>;
+}
+
+interface AdblockState {
+  shieldsEnabled: boolean;
+  customDomains: string[];
+  allowlistedSites: string[];
+  blockedCount: number;
+}
+
+function formatTabTitle(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return 'Start';
+  try {
+    const u = new URL(trimmed);
+    const host = u.hostname.replace(/^www\./, '');
+    const path = u.pathname && u.pathname !== '/' ? u.pathname : '';
+    return path ? `${host}${path}` : host || trimmed;
+  } catch {
+    return trimmed;
+  }
+}
+
 type UnifiedTransfer =
   | {
       key: string;
@@ -258,10 +289,16 @@ export default function App() {
   const [bookmarks, setBookmarks] = useState<string[]>(['https://example.com']);
   const [history, setHistory] = useState<string[]>([]);
   const [privateMode, setPrivateMode] = useState(false);
-  const [shieldsEnabled, setShieldsEnabled] = useState(true);
-  const [shieldsBlocked, setShieldsBlocked] = useState(0);
+  const [adblockState, setAdblockState] = useState<AdblockState>({
+    shieldsEnabled: true,
+    customDomains: [],
+    allowlistedSites: [],
+    blockedCount: 0,
+  });
+  const shieldsEnabled = adblockState.shieldsEnabled;
+  const shieldsBlocked = adblockState.blockedCount;
   const [historySearch, setHistorySearch] = useState('');
-  const [scannedLinks, setScannedLinks] = useState<ScannedLink[]>([]);
+  const [scannedLinks, setScannedLinks] = useState<CapturedMediaItem[]>([]);
   const [scanning, setScanning] = useState(false);
   const [browseResult, setBrowseResult] = useState<BrowsePageResult | null>(null);
   const [showCapturedDrawer, setShowCapturedDrawer] = useState(false);
@@ -278,41 +315,7 @@ export default function App() {
     wifiOnly: boolean;
   } | null>(null);
   const [showFiltersModal, setShowFiltersModal] = useState(false);
-  const [filterSearch, setFilterSearch] = useState('');
   const [manualHostInput, setManualHostInput] = useState('');
-  const [filterLists, setFilterLists] = useState<
-    { id: string; name: string; filters: number; size: string; enabled: boolean }[]
-  >(() => {
-    try {
-      const saved = localStorage.getItem('adm_filter_lists');
-      if (saved) return JSON.parse(saved);
-    } catch {
-      // ignore
-    }
-    return [
-      { id: 'adm-shields', name: 'ADM Built-in Shields (Trackers & Ads)', filters: 185, size: '24 KB', enabled: true },
-      { id: 'easylist', name: 'EasyList', filters: 77834, size: '706.7 KB', enabled: true },
-      { id: 'ublock', name: 'uBlock filters', filters: 5843, size: '114.5 KB', enabled: true },
-      { id: 'adguard-base', name: 'AdGuard Base filter', filters: 54114, size: '1.1 MB', enabled: true },
-      { id: 'easyprivacy', name: 'EasyPrivacy', filters: 56417, size: '438.7 KB', enabled: true },
-      { id: 'peter-lowe', name: "Peter Lowe's Ad & tracking server list", filters: 3559, size: '24.1 KB', enabled: true },
-      { id: 'adguard-popup', name: 'AdGuard Popup Overlays', filters: 22140, size: '444.6 KB', enabled: true },
-      { id: 'adguard-mobile', name: 'AdGuard Mobile Ads filter', filters: 7823, size: '152.5 KB', enabled: true },
-      { id: 'indianlist', name: 'IndianList', filters: 10691, size: '195.5 KB', enabled: true },
-      { id: 'adguard-annoy', name: 'AdGuard Annoyances', filters: 58987, size: '1.2 MB', enabled: true },
-      { id: 'fanboy-annoy', name: "Fanboy's Annoyance List", filters: 53745, size: '673.3 KB', enabled: true },
-      { id: 'ublock-cookie', name: 'uBlock filters – Cookie Notices', filters: 3502, size: '86.0 KB', enabled: false },
-      { id: 'manual', name: 'Manual filters (Custom Domains)', filters: 0, size: '0 KB', enabled: true },
-    ];
-  });
-
-  useEffect(() => {
-    try {
-      localStorage.setItem('adm_filter_lists', JSON.stringify(filterLists));
-    } catch {
-      // ignore
-    }
-  }, [filterLists]);
 
   const [themeMode, setThemeMode] = useState<'system' | 'dark' | 'light'>(() => {
     try {
@@ -394,10 +397,10 @@ export default function App() {
       .join('|');
     if (sig !== lastTorrentSigRef.current) {
       lastTorrentSigRef.current = sig;
-      setTorrents(list);
-      if (list.some((t) => t.id > 0)) {
-        setPendingTorrents((prev) => (prev.length > 0 && list.every((t) => t.id > 0) ? [] : prev));
-      }
+      const pending = list.filter((t) => t.id >= 4294957296 || t.status === 'initializing');
+      const active = list.filter((t) => t.id < 4294957296 && t.status !== 'initializing');
+      setTorrents(active);
+      setPendingTorrents(pending);
     }
   }, [isTauri]);
 
@@ -410,6 +413,14 @@ export default function App() {
     invoke<AppSettings>('get_settings')
       .then(setSettings)
       .catch((e) => setErrorMsg(String(e)));
+    invoke<AdblockState>('get_adblock_state')
+      .then(setAdblockState)
+      .catch(() => {});
+    invoke<CapturedMediaItem[]>('list_captured_media')
+      .then((items) => {
+        if (items.length > 0) setScannedLinks(items);
+      })
+      .catch(() => {});
     invoke<[string, string][]>('list_bookmarks')
       .then((rows) => {
         if (rows.length > 0) setBookmarks(rows.map(([u]) => u));
@@ -417,7 +428,13 @@ export default function App() {
       .catch(() => {});
     invoke<[string, string][]>('list_history')
       .then((rows) => {
-        if (rows.length > 0) setHistory(rows.map(([u]) => u));
+        if (rows.length > 0) {
+          setHistory(
+            rows
+              .map(([u]) => u)
+              .filter((u) => /^https?:\/\//i.test(u))
+          );
+        }
       })
       .catch(() => {});
 
@@ -434,12 +451,11 @@ export default function App() {
       });
     });
 
-    const unlistenCapture = listen<ScannedLink>('browser-media-captured', (event) => {
+    const unlistenCapture = listen<CapturedMediaItem>('browser-media-captured', (event) => {
       const captured = event.payload;
       setScannedLinks((prev) =>
         prev.some((x) => x.url === captured.url) ? prev : [captured, ...prev]
       );
-      setShowCapturedDrawer(true);
     });
 
     const unlistenBrowserDl = listen<ScannedLink>('browser-download-requested', (event) => {
@@ -459,12 +475,16 @@ export default function App() {
     });
 
     const unlistenShield = listen<number>('browser-shield-blocked', (event) => {
-      setShieldsBlocked((prev) => prev + (event.payload || 1));
+      const total = typeof event.payload === 'number' ? event.payload : 0;
+      setAdblockState((prev) => ({
+        ...prev,
+        blockedCount: total > 0 ? total : prev.blockedCount + 1,
+      }));
     });
 
     const unlistenTorrentErr = listen<string>('torrent-error', (event) => {
       setErrorMsg(event.payload);
-      setPendingTorrents([]);
+      refreshTorrents().catch(() => {});
     });
 
     const torrentPoll = setInterval(() => {
@@ -489,15 +509,16 @@ export default function App() {
       if (!url) return;
       setBrowserUrl(url);
       setScannedLinks([]);
+      invoke('clear_captured_media').catch(() => {});
       const currentTabId = activeTabIdRef.current;
       setTabs((prev) =>
         prev.map((t) =>
-          t.id === currentTabId ? { ...t, url, title: url.slice(0, 24) || 'Browser' } : t
+          t.id === currentTabId ? { ...t, url, title: formatTabTitle(url) } : t
         )
       );
-      if (!privateMode) {
+      if (!privateMode && /^https?:\/\//i.test(url)) {
         setHistory((prev) => [url, ...prev.filter((h) => h !== url)].slice(0, 30));
-        invoke('add_history', { url, title: url }).catch(() => {});
+        invoke('add_history', { url, title: formatTabTitle(url) }).catch(() => {});
       }
     });
     return () => {
@@ -522,7 +543,7 @@ export default function App() {
       raw: d,
     }));
 
-    const torrentItems: UnifiedTransfer[] = [...pendingTorrents, ...torrents].map((t, idx) => {
+    const torrentItems: UnifiedTransfer[] = [...pendingTorrents, ...torrents].map((t) => {
       const remaining =
         t.totalBytes > t.downloadedBytes ? t.totalBytes - t.downloadedBytes : 0;
       const eta =
@@ -530,7 +551,7 @@ export default function App() {
           ? Math.floor(remaining / t.speedBytesPerSecond)
           : undefined;
       return {
-        key: t.status === 'initializing' ? `torrent-pending:${idx}` : `torrent:${t.id}`,
+        key: t.status === 'initializing' ? `torrent-pending:${t.id}` : `torrent:${t.id}`,
         kind: 'torrent',
         name: t.name,
         status: t.status,
@@ -561,14 +582,14 @@ export default function App() {
       queued: 0,
       failed: 0,
       http: downloads.length,
-      torrent: torrents.length,
+      torrent: torrents.length + pendingTorrents.length,
     };
     for (const item of unifiedTransfers) {
       const s = normalizeStatus(item.status);
       if (s !== 'other') map[s]++;
     }
     return map;
-  }, [unifiedTransfers, downloads.length, torrents.length]);
+  }, [unifiedTransfers, downloads.length, torrents.length, pendingTorrents.length]);
 
   const filteredTransfers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -697,6 +718,9 @@ export default function App() {
 
   async function handleRemoveTransfer(item: UnifiedTransfer, deleteFiles = false) {
     if (!isTauri) return;
+    if (deleteFiles && !window.confirm(`Delete "${item.name}" and all downloaded files from disk?`)) {
+      return;
+    }
     try {
       if (item.kind === 'http') {
         const norm = normalizeStatus(item.status);
@@ -740,6 +764,9 @@ export default function App() {
 
   async function handleClearCompleted() {
     if (!isTauri) return;
+    if (!window.confirm('Clear all completed downloads from the list?')) {
+      return;
+    }
     try {
       await invoke('clear_completed_downloads');
       await refreshDownloads();
@@ -806,16 +833,16 @@ export default function App() {
     }
     setErrorMsg(null);
     setMediaBusy(true);
-    setMediaStatusMsg('Queued in Transfers...');
+    setMediaStatusMsg('Starting download in Transfers...');
     try {
       const aud = selectedAudioIdx >= 0 ? mediaAnalysis.audioTracks[selectedAudioIdx] : undefined;
-      const savedPath = await invoke<string>('download_media', {
+      await invoke<string>('download_media', {
         videoUrl: q.url,
         audioUrl: aud?.url ?? null,
         filename: mediaFilename.trim() || 'video.mp4',
         protectionStatus: mediaAnalysis.protection.status,
       });
-      setMediaStatusMsg(`Saved to ${savedPath}`);
+      setMediaStatusMsg('Downloading in Transfers...');
       setView('transfers');
     } catch (err) {
       setErrorMsg(String(err));
@@ -858,11 +885,11 @@ export default function App() {
       setBrowserPaneActive(true);
       setTabs((prev) =>
         prev.map((t) =>
-          t.id === tabId ? { ...t, url: query, title: query.slice(0, 24) || 'Browser' } : t
+          t.id === tabId ? { ...t, url: query, title: formatTabTitle(query) } : t
         )
       );
-      if (!privateMode) {
-        setHistory((prev) => [query, ...prev.filter((h) => h !== query)].slice(0, 20));
+      if (!privateMode && /^https?:\/\//i.test(query)) {
+        setHistory((prev) => [query, ...prev.filter((h) => h !== query)].slice(0, 30));
       }
     } catch (err) {
       setErrorMsg(String(err));
@@ -1325,7 +1352,7 @@ export default function App() {
                           className="mt-2.5 flex justify-end gap-2"
                           onClick={(e) => e.stopPropagation()}
                         >
-                          {norm === 'downloading' && (
+                          {(norm === 'downloading' || (item.kind === 'http' && norm === 'queued')) && (
                             <button
                               onClick={() => handlePauseTransfer(item)}
                               className="rounded border border-neutral-700 px-2.5 py-1 text-[11px] text-neutral-200"
@@ -1350,6 +1377,7 @@ export default function App() {
                           {item.kind === 'torrent' && (
                             <>
                               <button
+                                disabled={item.raw.status === 'initializing' || item.raw.id >= 4294957296}
                                 onClick={async () => {
                                   try {
                                     const files = await invoke<TorrentFileInfo[]>('list_torrent_files', {
@@ -1364,7 +1392,7 @@ export default function App() {
                                     setErrorMsg(String(e));
                                   }
                                 }}
-                                className="rounded border border-neutral-700 px-2 py-1 text-[11px] text-neutral-200"
+                                className="rounded border border-neutral-700 px-2 py-1 text-[11px] text-neutral-200 disabled:opacity-40"
                               >
                                 Files
                               </button>
@@ -1480,7 +1508,7 @@ export default function App() {
                             onClick={(e) => e.stopPropagation()}
                           >
                             <div className="inline-flex gap-1">
-                              {norm === 'downloading' && (
+                              {(norm === 'downloading' || (item.kind === 'http' && norm === 'queued')) && (
                                 <button
                                   onClick={() => handlePauseTransfer(item)}
                                   className="rounded border border-neutral-700 px-1.5 py-0.5 text-[11px] hover:bg-neutral-800"
@@ -1505,6 +1533,7 @@ export default function App() {
                               {item.kind === 'torrent' && (
                                 <>
                                   <button
+                                    disabled={item.raw.status === 'initializing' || item.raw.id >= 4294957296}
                                     onClick={async () => {
                                       try {
                                         const files = await invoke<TorrentFileInfo[]>('list_torrent_files', {
@@ -1519,7 +1548,7 @@ export default function App() {
                                         setErrorMsg(String(e));
                                       }
                                     }}
-                                    className="rounded border border-neutral-700 px-1.5 py-0.5 text-[11px] text-neutral-200 hover:bg-neutral-800"
+                                    className="rounded border border-neutral-700 px-1.5 py-0.5 text-[11px] text-neutral-200 hover:bg-neutral-800 disabled:opacity-40"
                                   >
                                     Files
                                   </button>
@@ -1877,16 +1906,18 @@ export default function App() {
                         <button
                           type="button"
                           onClick={() => {
+                            if (tab.id === activeTabId) return;
                             setActiveTabId(tab.id);
                             setBrowserUrl(tab.url);
                             if (!tab.url) {
                               setBrowseResult(null);
                               setBrowserPaneActive(false);
-                            } else {
+                            } else if (tab.url !== browserUrl || !browserPaneActive) {
                               navigateBrowser(tab.url, tab.id);
                             }
                           }}
-                          className="max-w-[140px] truncate text-left"
+                          className="max-w-[160px] truncate text-left"
+                          title={tab.url || tab.title}
                         >
                           {tab.title || 'Start'}
                         </button>
@@ -1932,7 +1963,20 @@ export default function App() {
                 <div className="flex flex-wrap items-center gap-2 rounded-xl border border-neutral-800 bg-neutral-900 p-2.5 text-xs">
                   <button
                     type="button"
-                    onClick={() => setShieldsEnabled(!shieldsEnabled)}
+                    onClick={async () => {
+                      const next = !shieldsEnabled;
+                      setAdblockState((prev) => ({ ...prev, shieldsEnabled: next }));
+                      if (isTauri) {
+                        try {
+                          const updated = await invoke<AdblockState>('set_shields_enabled', {
+                            enabled: next,
+                          });
+                          setAdblockState(updated);
+                        } catch (e) {
+                          setErrorMsg(String(e));
+                        }
+                      }
+                    }}
                     className={`rounded-lg border px-2.5 py-1 font-medium ${
                       shieldsEnabled
                         ? 'border-emerald-500/40 bg-emerald-500/20 text-emerald-300'
@@ -1970,9 +2014,10 @@ export default function App() {
                         prev.includes(browserUrl) ? prev : [...prev, browserUrl]
                       );
                       if (isTauri) {
-                        invoke('add_bookmark', { url: browserUrl, title: browserUrl }).catch(
-                          () => {}
-                        );
+                        invoke('add_bookmark', {
+                          url: browserUrl,
+                          title: formatTabTitle(browserUrl),
+                        }).catch(() => {});
                       }
                     }}
                     className="rounded-lg border border-neutral-700 bg-neutral-950 px-2.5 py-1 text-neutral-300 hover:bg-neutral-800"
@@ -1996,16 +2041,19 @@ export default function App() {
                 </div>
               )}
 
-              {/* ⬇ Captured Media, Subtitles, Audio, PDFs & Documents Drawer */}
+              {/* ⬇ Smart Capture Picker Drawer (Grouped by Type, User Always Chooses) */}
               {showCapturedDrawer && (
                 <div className="rounded-xl border border-emerald-500/30 bg-neutral-900 p-3">
                   <div className="mb-2 flex items-center justify-between">
                     <span className="text-xs font-semibold text-emerald-400">
-                      Captured Videos, Subtitles, Audio &amp; Files ({scannedLinks.length})
+                      Captured Files ({scannedLinks.length})
                     </span>
                     {scannedLinks.length > 0 && (
                       <button
-                        onClick={() => setScannedLinks([])}
+                        onClick={() => {
+                          setScannedLinks([]);
+                          if (isTauri) invoke('clear_captured_media').catch(() => {});
+                        }}
                         className="text-[11px] text-neutral-400 hover:text-neutral-200"
                       >
                         Clear
@@ -2014,36 +2062,99 @@ export default function App() {
                   </div>
                   {scannedLinks.length === 0 ? (
                     <div className="text-xs text-neutral-400">
-                      Nothing captured yet. Search or open any webpage with videos, subtitles (.vtt/.srt), audio, PDFs, or files.
+                      Nothing captured yet. Play a video or open a page with audio, PDFs, or archives to capture them here.
                     </div>
                   ) : (
-                    <div className="max-h-56 space-y-1.5 overflow-y-auto">
-                      {scannedLinks.map((l) => (
-                        <div
-                          key={l.url}
-                          className="flex items-center justify-between gap-2 rounded-lg border border-neutral-800 bg-neutral-950 p-2 text-xs"
-                        >
-                          <div className="min-w-0 flex-1">
-                            <span className="mr-2 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300 uppercase">
-                              {l.kind}
-                            </span>
-                            <span className="truncate text-neutral-300">{l.url}</span>
+                    <div className="max-h-64 space-y-3 overflow-y-auto pr-1">
+                      {(
+                        [
+                          {
+                            title: 'Video / Streams',
+                            items: scannedLinks.filter((l) =>
+                              ['directvideo', 'hls', 'dash'].includes(l.kind)
+                            ),
+                          },
+                          {
+                            title: 'Audio',
+                            items: scannedLinks.filter((l) => l.kind === 'directaudio'),
+                          },
+                          {
+                            title: 'Documents & Archives',
+                            items: scannedLinks.filter((l) =>
+                              ['document', 'archive', 'subtitle', 'unknown'].includes(l.kind)
+                            ),
+                          },
+                          {
+                            title: 'Torrents / Magnets',
+                            items: scannedLinks.filter((l) => l.kind === 'torrent'),
+                          },
+                        ] as const
+                      )
+                        .filter((g) => g.items.length > 0)
+                        .map((group) => (
+                          <div key={group.title}>
+                            <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-neutral-500">
+                              {group.title} ({group.items.length})
+                            </div>
+                            <div className="space-y-1.5">
+                              {group.items.map((l) => (
+                                <div
+                                  key={l.url}
+                                  className="flex items-center justify-between gap-2 rounded-lg border border-neutral-800 bg-neutral-950 p-2 text-xs"
+                                >
+                                  <div className="min-w-0 flex-1">
+                                    <div className="truncate font-medium text-neutral-100">
+                                      {l.filename || l.url}
+                                    </div>
+                                    <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] text-neutral-400">
+                                      <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-semibold uppercase text-emerald-300">
+                                        {l.kind}
+                                      </span>
+                                      {l.quality && (
+                                        <span className="rounded bg-purple-500/15 px-1.5 py-0.5 font-semibold text-purple-300">
+                                          {l.quality}
+                                        </span>
+                                      )}
+                                      {l.sizeBytes ? (
+                                        <span>{formatBytes(l.sizeBytes)}</span>
+                                      ) : null}
+                                      {l.host && <span className="truncate">{l.host}</span>}
+                                    </div>
+                                  </div>
+                                  <button
+                                    onClick={async () => {
+                                      try {
+                                        await invoke('download_captured_item', {
+                                          url: l.url,
+                                          filename: l.filename || null,
+                                          kind: l.kind,
+                                          headers: l.headers || {},
+                                        });
+                                        setShowCapturedDrawer(false);
+                                        setView('transfers');
+                                        if (l.kind === 'torrent') {
+                                          setEngineFilter('torrent');
+                                          await refreshTorrents();
+                                        } else {
+                                          await refreshDownloads();
+                                        }
+                                      } catch (err) {
+                                        setErrorMsg(String(err));
+                                      }
+                                    }}
+                                    className={`shrink-0 rounded px-2.5 py-1 text-[11px] font-semibold text-white ${
+                                      l.kind === 'torrent'
+                                        ? 'bg-purple-600 hover:bg-purple-500'
+                                        : 'bg-emerald-600 hover:bg-emerald-500'
+                                    }`}
+                                  >
+                                    {l.kind === 'torrent' ? 'Add Torrent' : 'Download'}
+                                  </button>
+                                </div>
+                              ))}
+                            </div>
                           </div>
-                          <button
-                            onClick={() => {
-                              if (l.kind === 'hls' || l.kind === 'dash') {
-                                setMediaUrl(l.url);
-                                setView('media');
-                              } else {
-                                queueUrl(l.url).catch((err) => setErrorMsg(String(err)));
-                              }
-                            }}
-                            className="shrink-0 rounded bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
-                          >
-                            {l.kind === 'hls' || l.kind === 'dash' ? 'Analyze' : 'Download'}
-                          </button>
-                        </div>
-                      ))}
+                        ))}
                     </div>
                   )}
                 </div>
@@ -2067,7 +2178,7 @@ export default function App() {
                       type="text"
                       value={browserUrl}
                       onChange={(e) => setBrowserUrl(e.target.value)}
-                      placeholder="Keywords or website URL..."
+                      placeholder="Keywords, URL, or magnet:?..."
                       className="min-w-0 flex-1 bg-transparent text-sm text-neutral-100 outline-none"
                     />
                     <button
@@ -2103,14 +2214,29 @@ export default function App() {
                       </div>
                       <div className="flex flex-wrap gap-1.5 text-[11px]">
                         {bookmarks.slice(0, 8).map((bm) => (
-                          <button
+                          <div
                             key={bm}
-                            type="button"
-                            onClick={() => navigateBrowser(bm)}
-                            className="max-w-[180px] truncate rounded-md border border-neutral-800 bg-neutral-950 px-2.5 py-1 text-neutral-300 hover:border-emerald-500/40"
+                            className="flex max-w-[200px] items-center gap-1 rounded-md border border-neutral-800 bg-neutral-950 px-2 py-1 text-neutral-300 hover:border-emerald-500/40"
                           >
-                            ★ {bm.replace(/^https?:\/\//, '')}
-                          </button>
+                            <button
+                              type="button"
+                              onClick={() => navigateBrowser(bm)}
+                              className="min-w-0 flex-1 truncate text-left"
+                            >
+                              ★ {bm.replace(/^https?:\/\//, '')}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setBookmarks((prev) => prev.filter((x) => x !== bm));
+                                if (isTauri) invoke('remove_bookmark', { url: bm }).catch(() => {});
+                              }}
+                              className="shrink-0 text-neutral-500 hover:text-rose-400"
+                              title="Delete Bookmark"
+                            >
+                              ×
+                            </button>
+                          </div>
                         ))}
                       </div>
                     </div>
@@ -2802,113 +2928,246 @@ export default function App() {
           </div>
         </div>
       )}
-      {/* 1DM-style Hosts & Ad-Block Filters Manager Modal */}
-      {showFiltersModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
-          <div className="flex max-h-[85vh] w-full max-w-lg flex-col rounded-2xl border border-neutral-800 bg-neutral-900 p-4 shadow-2xl">
-            <div className="mb-2 flex items-center justify-between border-b border-neutral-800 pb-2.5">
-              <div>
-                <h3 className="text-sm font-bold text-neutral-100">Hosts &amp; Filters</h3>
-                <p className="text-[11px] text-neutral-400">
-                  Total active filters:{' '}
-                  <span className="font-semibold text-emerald-400">
-                    {filterLists
-                      .filter((f) => f.enabled)
-                      .reduce((sum, f) => sum + f.filters, 0)
-                      .toLocaleString()}
-                  </span>
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowFiltersModal(false)}
-                className="rounded px-2 py-0.5 text-sm text-neutral-400 hover:bg-neutral-800"
-              >
-                ×
-              </button>
-            </div>
-
-            <div className="mb-2.5 flex gap-2">
-              <input
-                type="text"
-                value={filterSearch}
-                onChange={(e) => setFilterSearch(e.target.value)}
-                placeholder="Search filter lists..."
-                className="min-w-0 flex-1 rounded-lg border border-neutral-700 bg-neutral-950 px-3 py-1.5 text-xs text-neutral-100 outline-none focus:border-emerald-500"
-              />
-            </div>
-
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                const host = manualHostInput.trim();
-                if (!host) return;
-                setFilterLists((prev) =>
-                  prev.map((f) =>
-                    f.id === 'manual' ? { ...f, filters: f.filters + 1, enabled: true } : f
-                  )
-                );
-                setManualHostInput('');
-              }}
-              className="mb-3 flex gap-2"
-            >
-              <input
-                type="text"
-                value={manualHostInput}
-                onChange={(e) => setManualHostInput(e.target.value)}
-                placeholder="Add custom blocked domain (e.g. ads.example.com)"
-                className="min-w-0 flex-1 rounded-lg border border-neutral-700 bg-neutral-950 px-3 py-1.5 text-xs text-neutral-100 outline-none focus:border-purple-500"
-              />
-              <button
-                type="submit"
-                className="shrink-0 rounded-lg bg-purple-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-purple-500"
-              >
-                + Block
-              </button>
-            </form>
-
-            <div className="min-h-0 flex-1 space-y-2 overflow-y-auto pr-1">
-              {filterLists
-                .filter((f) => f.name.toLowerCase().includes(filterSearch.trim().toLowerCase()))
-                .map((item) => (
-                  <div
-                    key={item.id}
-                    className="flex items-center justify-between gap-3 rounded-xl border border-neutral-800 bg-neutral-950/70 px-3 py-2.5"
+      {/* Real Brave-Style Shields & Hosts Ad-Blocker Manager */}
+      {showFiltersModal && (() => {
+        let currentSiteHost = '';
+        try {
+          if (browserUrl.trim()) {
+            currentSiteHost = new URL(browserUrl.trim()).hostname.toLowerCase();
+          }
+        } catch {
+          // ignore
+        }
+        const siteAllowed =
+          !!currentSiteHost &&
+          adblockState.allowlistedSites.some(
+            (d) => currentSiteHost === d || currentSiteHost.endsWith(`.${d}`)
+          );
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+            <div className="flex max-h-[85vh] w-full max-w-lg flex-col rounded-2xl border border-neutral-800 bg-neutral-900 p-4 shadow-2xl">
+              <div className="mb-3 flex items-center justify-between border-b border-neutral-800 pb-2.5">
+                <div>
+                  <h3 className="text-sm font-bold text-neutral-100">Shields &amp; Ad-Blocker</h3>
+                  <p className="text-[11px] text-neutral-400">
+                    Requests blocked:{' '}
+                    <span className="font-semibold text-emerald-400">
+                      {adblockState.blockedCount.toLocaleString()}
+                    </span>
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (!isTauri) return;
+                      try {
+                        const updated = await invoke<AdblockState>('reset_adblock_stats');
+                        setAdblockState(updated);
+                      } catch (e) {
+                        setErrorMsg(String(e));
+                      }
+                    }}
+                    className="rounded border border-neutral-700 px-2 py-0.5 text-[11px] text-neutral-300 hover:bg-neutral-800"
                   >
-                    <div className="min-w-0 flex-1">
+                    Reset Count
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowFiltersModal(false)}
+                    className="rounded px-2 py-0.5 text-sm text-neutral-400 hover:bg-neutral-800"
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+
+              <div className="mb-3 space-y-2">
+                <div className="flex items-center justify-between rounded-xl border border-neutral-800 bg-neutral-950/70 px-3 py-2.5">
+                  <div>
+                    <div className="text-xs font-semibold text-neutral-100">
+                      Global ADM Shields
+                    </div>
+                    <div className="text-[11px] text-neutral-400">
+                      Blocks ad networks, trackers, popups &amp; ad containers
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const next = !adblockState.shieldsEnabled;
+                      setAdblockState((prev) => ({ ...prev, shieldsEnabled: next }));
+                      if (isTauri) {
+                        try {
+                          const updated = await invoke<AdblockState>('set_shields_enabled', {
+                            enabled: next,
+                          });
+                          setAdblockState(updated);
+                        } catch (e) {
+                          setErrorMsg(String(e));
+                        }
+                      }
+                    }}
+                    className={`relative h-6 w-11 shrink-0 rounded-full transition-colors ${
+                      adblockState.shieldsEnabled ? 'bg-emerald-600' : 'bg-neutral-700'
+                    }`}
+                  >
+                    <span
+                      className={`block h-4 w-4 rounded-full bg-white transition-transform ${
+                        adblockState.shieldsEnabled ? 'translate-x-6' : 'translate-x-1'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                {currentSiteHost && (
+                  <div className="flex items-center justify-between rounded-xl border border-neutral-800 bg-neutral-950/70 px-3 py-2.5">
+                    <div className="min-w-0 flex-1 pr-2">
                       <div className="truncate text-xs font-semibold text-neutral-100">
-                        {item.name}
+                        Site Shields: {currentSiteHost}
                       </div>
-                      <div className="mt-0.5 text-[11px] text-neutral-400">
-                        Filters: {item.filters.toLocaleString()} &nbsp;·&nbsp; Size: {item.size}
+                      <div className="text-[11px] text-neutral-400">
+                        {siteAllowed ? 'Allowlisted (Shields paused on this site)' : 'Protected'}
                       </div>
                     </div>
                     <button
                       type="button"
-                      onClick={() =>
-                        setFilterLists((prev) =>
-                          prev.map((f) =>
-                            f.id === item.id ? { ...f, enabled: !f.enabled } : f
-                          )
-                        )
-                      }
-                      className={`relative h-6 w-11 shrink-0 rounded-full transition-colors ${
-                        item.enabled ? 'bg-purple-600' : 'bg-neutral-700'
+                      onClick={async () => {
+                        if (!isTauri) return;
+                        try {
+                          const updated = await invoke<AdblockState>('toggle_site_allowlist', {
+                            host: currentSiteHost,
+                          });
+                          setAdblockState(updated);
+                        } catch (e) {
+                          setErrorMsg(String(e));
+                        }
+                      }}
+                      className={`shrink-0 rounded-lg border px-2.5 py-1 text-[11px] font-semibold ${
+                        siteAllowed
+                          ? 'border-amber-500/40 bg-amber-500/15 text-amber-300'
+                          : 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
                       }`}
-                      aria-label={`Toggle ${item.name}`}
                     >
-                      <span
-                        className={`block h-4 w-4 rounded-full bg-white transition-transform ${
-                          item.enabled ? 'translate-x-6' : 'translate-x-1'
-                        }`}
-                      />
+                      {siteAllowed ? 'Enable Shields' : 'Allow Site'}
                     </button>
                   </div>
-                ))}
+                )}
+              </div>
+
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  const host = manualHostInput.trim();
+                  if (!host || !isTauri) return;
+                  try {
+                    const updated = await invoke<AdblockState>('add_custom_ad_domain', {
+                      domain: host,
+                    });
+                    setAdblockState(updated);
+                    setManualHostInput('');
+                  } catch (err) {
+                    setErrorMsg(String(err));
+                  }
+                }}
+                className="mb-3 flex gap-2"
+              >
+                <input
+                  type="text"
+                  value={manualHostInput}
+                  onChange={(e) => setManualHostInput(e.target.value)}
+                  placeholder="Block custom domain (e.g. ads.example.com)"
+                  className="min-w-0 flex-1 rounded-lg border border-neutral-700 bg-neutral-950 px-3 py-1.5 text-xs text-neutral-100 outline-none focus:border-purple-500"
+                />
+                <button
+                  type="submit"
+                  className="shrink-0 rounded-lg bg-purple-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-purple-500"
+                >
+                  + Block
+                </button>
+              </form>
+
+              <div className="min-h-0 flex-1 space-y-3 overflow-y-auto pr-1">
+                <div>
+                  <div className="mb-1.5 text-[10px] font-bold uppercase tracking-wider text-neutral-500">
+                    Custom Blocked Domains ({adblockState.customDomains.length})
+                  </div>
+                  {adblockState.customDomains.length === 0 ? (
+                    <div className="rounded-lg border border-dashed border-neutral-800 px-3 py-3 text-center text-[11px] text-neutral-500">
+                      No custom domains added. Built-in tracker &amp; ad-network rules are active.
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {adblockState.customDomains.map((dom) => (
+                        <div
+                          key={dom}
+                          className="flex items-center justify-between gap-2 rounded-lg border border-neutral-800 bg-neutral-950/70 px-3 py-2 text-xs"
+                        >
+                          <span className="truncate font-mono text-neutral-200">{dom}</span>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              if (!isTauri) return;
+                              try {
+                                const updated = await invoke<AdblockState>(
+                                  'remove_custom_ad_domain',
+                                  { domain: dom }
+                                );
+                                setAdblockState(updated);
+                              } catch (err) {
+                                setErrorMsg(String(err));
+                              }
+                            }}
+                            className="shrink-0 rounded border border-rose-500/30 px-2 py-0.5 text-[11px] text-rose-300 hover:bg-rose-500/15"
+                          >
+                            Remove
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {adblockState.allowlistedSites.length > 0 && (
+                  <div>
+                    <div className="mb-1.5 text-[10px] font-bold uppercase tracking-wider text-neutral-500">
+                      Allowlisted Sites ({adblockState.allowlistedSites.length})
+                    </div>
+                    <div className="space-y-1.5">
+                      {adblockState.allowlistedSites.map((site) => (
+                        <div
+                          key={site}
+                          className="flex items-center justify-between gap-2 rounded-lg border border-neutral-800 bg-neutral-950/70 px-3 py-2 text-xs"
+                        >
+                          <span className="truncate font-mono text-amber-300">{site}</span>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              if (!isTauri) return;
+                              try {
+                                const updated = await invoke<AdblockState>(
+                                  'toggle_site_allowlist',
+                                  { host: site }
+                                );
+                                setAdblockState(updated);
+                              } catch (err) {
+                                setErrorMsg(String(err));
+                              }
+                            }}
+                            className="shrink-0 rounded border border-neutral-700 px-2 py-0.5 text-[11px] text-neutral-300 hover:bg-neutral-800"
+                          >
+                            Re-enable Shields
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
     </div>
   );
 }

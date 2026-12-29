@@ -281,10 +281,13 @@ import android.os.Build
 import android.os.Bundle
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.CookieManager
 import android.webkit.SslErrorHandler
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.enableEdgeToEdge
@@ -292,6 +295,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
@@ -302,8 +306,15 @@ import java.util.concurrent.Executors
 class MainActivity : TauriActivity() {
   private val captureExecutor = Executors.newSingleThreadExecutor()
   private val seenMedia = Collections.synchronizedSet(HashSet<String>())
-  private var bridgePort: Int = 0
-  private var bridgeToken: String = ""
+  @Volatile private var bridgePort: Int = 0
+  @Volatile private var bridgeToken: String = ""
+  @Volatile private var shieldsEnabled: Boolean = true
+  @Volatile private var incognitoMode: Boolean = false
+  @Volatile private var adHosts: Set<String> = emptySet()
+  @Volatile private var customDomains: Set<String> = emptySet()
+  @Volatile private var allowlist: Set<String> = emptySet()
+  @Volatile private var currentPageHost: String = ""
+  @Volatile private var lastBridgeLoadMs: Long = 0L
   private var pickedFolder: String = ""
 
   override fun onCreate(savedInstanceState: Bundle?) {
@@ -353,8 +364,21 @@ class MainActivity : TauriActivity() {
     return null
   }
 
-  private fun loadBridgeInfo(): Pair<Int, String>? {
-    if (bridgePort > 0 && bridgeToken.isNotEmpty()) return Pair(bridgePort, bridgeToken)
+  private fun jsonArrayToSet(obj: JSONObject, key: String): Set<String> {
+    val arr = obj.optJSONArray(key) ?: return emptySet()
+    val out = HashSet<String>(arr.length())
+    for (i in 0 until arr.length()) {
+      val v = arr.optString(i, "").trim().lowercase()
+      if (v.isNotEmpty()) out.add(v)
+    }
+    return out
+  }
+
+  private fun loadBridgeInfo(force: Boolean = false): Pair<Int, String>? {
+    val now = System.currentTimeMillis()
+    if (!force && bridgePort > 0 && bridgeToken.isNotEmpty() && (now - lastBridgeLoadMs) < 1500L) {
+      return Pair(bridgePort, bridgeToken)
+    }
     val candidates = listOfNotNull(
       filesDir?.let { File(it, "adm_capture_bridge.json") },
       getExternalFilesDir(null)?.let { File(it, "adm_capture_bridge.json") }
@@ -368,13 +392,64 @@ class MainActivity : TauriActivity() {
           if (p > 0 && t.isNotEmpty()) {
             bridgePort = p
             bridgeToken = t
+            shieldsEnabled = obj.optBoolean("shields", true)
+            incognitoMode = obj.optBoolean("incognito", false)
+            val parsedAd = jsonArrayToSet(obj, "adHosts")
+            if (parsedAd.isNotEmpty()) adHosts = parsedAd
+            customDomains = jsonArrayToSet(obj, "customDomains")
+            allowlist = jsonArrayToSet(obj, "allowlist")
+            lastBridgeLoadMs = now
             return Pair(p, t)
           }
         } catch (_: Exception) {
         }
       }
     }
-    return null
+    return if (bridgePort > 0 && bridgeToken.isNotEmpty()) Pair(bridgePort, bridgeToken) else null
+  }
+
+  private fun hostMatchesSet(host: String, set: Set<String>): Boolean {
+    if (host.isEmpty() || set.isEmpty()) return false
+    if (set.contains(host)) return true
+    var idx = host.indexOf('.')
+    while (idx >= 0 && idx + 1 < host.length) {
+      val suffix = host.substring(idx + 1)
+      if (set.contains(suffix)) return true
+      idx = host.indexOf('.', idx + 1)
+    }
+    return false
+  }
+
+  private fun isAdUrl(url: String): Boolean {
+    if (!shieldsEnabled) return false
+    if (hostMatchesSet(currentPageHost, allowlist)) return false
+    return try {
+      val host = URL(url).host.lowercase()
+      if (host == "127.0.0.1" || host == "localhost" || host == "tauri.localhost") return false
+      hostMatchesSet(host, customDomains) || hostMatchesSet(host, adHosts)
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  private fun reportShieldBlocked() {
+    captureExecutor.execute {
+      val info = loadBridgeInfo() ?: return@execute
+      try {
+        val sb = StringBuilder("http://127.0.0.1:")
+          .append(info.first)
+          .append("/capture?token=")
+          .append(URLEncoder.encode(info.second, "UTF-8"))
+          .append("&blocked=1")
+        val conn = URL(sb.toString()).openConnection() as HttpURLConnection
+        conn.connectTimeout = 1000
+        conn.readTimeout = 1000
+        conn.requestMethod = "GET"
+        conn.responseCode
+        conn.disconnect()
+      } catch (_: Exception) {
+      }
+    }
   }
 
   private fun looksLikeMediaUrl(url: String): Boolean {
@@ -382,7 +457,8 @@ class MainActivity : TauriActivity() {
     if (!low.startsWith("http://") && !low.startsWith("https://")) return false
     if (low.contains("127.0.0.1") || low.contains("tauri.localhost")) return false
     if (Regex("\\.(js|mjs|css|png|jpe?g|gif|svg|webp|ico|woff2?|ttf|eot|otf|ts|m4s|wasm)(\\?|$)").containsMatchIn(low)) return false
-    return Regex("\\.(m3u8|mpd|mp4|webm|mkv|mov|avi|m4v|mp3|m4a|aac|flac|wav|ogg|opus|vtt|srt|ass|ssa|pdf|zip|rar|7z|apk|torrent)(\\?|$)").containsMatchIn(low) ||
+    if (Regex("(preview|thumb|thumbnail|teaser|ad_clip|vast|vmap)").containsMatchIn(low)) return false
+    return Regex("\\.(m3u8|mpd|mp4|webm|mkv|mov|avi|m4v|mp3|m4a|aac|flac|wav|ogg|opus|vtt|srt|ass|ssa|pdf|doc|docx|ppt|pptx|xls|xlsx|epub|zip|rar|7z|tar\\.gz|tgz|iso|exe|msi|apk|torrent)(\\?|$)").containsMatchIn(low) ||
       low.contains("/videoplayback") ||
       low.contains("/api/timedtext") ||
       low.contains("mime=video") ||
@@ -393,49 +469,128 @@ class MainActivity : TauriActivity() {
       low.contains(".mpd")
   }
 
-  private fun forwardMediaUrl(url: String, referer: String?, ua: String?) {
-    if (!looksLikeMediaUrl(url)) return
+  private fun isExtensionlessProbeCandidate(url: String, accept: String?): Boolean {
+    val low = url.lowercase()
+    if (!low.startsWith("http://") && !low.startsWith("https://")) return false
+    if (low.contains("127.0.0.1") || low.contains("tauri.localhost")) return false
+    if (Regex("\\.(js|mjs|css|png|jpe?g|gif|svg|webp|ico|woff2?|ttf|eot|otf|html?|xml|json|wasm)(\\?|$)").containsMatchIn(low)) return false
+    val acc = accept?.lowercase() ?: ""
+    if (acc.contains("video/") || acc.contains("audio/") || acc.contains("mpegurl") || acc.contains("dash+xml")) return true
+    return low.contains("stream") || low.contains("playlist") || low.contains("manifest") || low.contains("video")
+  }
+
+  private fun sendToBridge(
+    url: String,
+    referer: String?,
+    origin: String?,
+    ua: String?,
+    cookie: String?,
+    ct: String? = null
+  ) {
+    val info = loadBridgeInfo() ?: return
+    try {
+      val sb = StringBuilder("http://127.0.0.1:")
+        .append(info.first)
+        .append("/capture?token=")
+        .append(URLEncoder.encode(info.second, "UTF-8"))
+        .append("&url=")
+        .append(URLEncoder.encode(url, "UTF-8"))
+      if (!referer.isNullOrEmpty()) sb.append("&ref=").append(URLEncoder.encode(referer, "UTF-8"))
+      if (!origin.isNullOrEmpty()) sb.append("&origin=").append(URLEncoder.encode(origin, "UTF-8"))
+      if (!ua.isNullOrEmpty()) sb.append("&ua=").append(URLEncoder.encode(ua, "UTF-8"))
+      if (!cookie.isNullOrEmpty() && cookie.length <= 2048) sb.append("&cookie=").append(URLEncoder.encode(cookie, "UTF-8"))
+      if (!ct.isNullOrEmpty()) sb.append("&ct=").append(URLEncoder.encode(ct, "UTF-8"))
+      val conn = URL(sb.toString()).openConnection() as HttpURLConnection
+      conn.connectTimeout = 1500
+      conn.readTimeout = 1500
+      conn.requestMethod = "GET"
+      conn.responseCode
+      conn.disconnect()
+    } catch (_: Exception) {
+    }
+  }
+
+  private fun forwardMediaUrl(
+    url: String,
+    referer: String?,
+    origin: String?,
+    ua: String?,
+    cookie: String?,
+    accept: String?
+  ) {
+    val direct = looksLikeMediaUrl(url)
+    val probe = !direct && isExtensionlessProbeCandidate(url, accept)
+    if (!direct && !probe) return
     synchronized(seenMedia) {
       if (seenMedia.contains(url)) return
       if (seenMedia.size > 500) seenMedia.clear()
       seenMedia.add(url)
     }
     captureExecutor.execute {
-      val info = loadBridgeInfo() ?: return@execute
+      if (direct) {
+        sendToBridge(url, referer, origin, ua, cookie)
+        return@execute
+      }
       try {
-        val sb = StringBuilder("http://127.0.0.1:")
-          .append(info.first)
-          .append("/capture?token=")
-          .append(URLEncoder.encode(info.second, "UTF-8"))
-          .append("&url=")
-          .append(URLEncoder.encode(url, "UTF-8"))
-        if (!referer.isNullOrEmpty()) {
-          sb.append("&ref=").append(URLEncoder.encode(referer, "UTF-8"))
+        val head = URL(url).openConnection() as HttpURLConnection
+        head.requestMethod = "HEAD"
+        head.connectTimeout = 1500
+        head.readTimeout = 1500
+        if (!referer.isNullOrEmpty()) head.setRequestProperty("Referer", referer)
+        if (!origin.isNullOrEmpty()) head.setRequestProperty("Origin", origin)
+        if (!ua.isNullOrEmpty()) head.setRequestProperty("User-Agent", ua)
+        if (!cookie.isNullOrEmpty()) head.setRequestProperty("Cookie", cookie)
+        val ct = head.contentType?.lowercase() ?: ""
+        head.disconnect()
+        if (ct.startsWith("video/") || ct.startsWith("audio/") || ct.contains("mpegurl") || ct.contains("dash+xml") || ct.contains("application/pdf")) {
+          sendToBridge(url, referer, origin, ua, cookie, ct)
         }
-        if (!ua.isNullOrEmpty()) {
-          sb.append("&ua=").append(URLEncoder.encode(ua, "UTF-8"))
-        }
-        val conn = URL(sb.toString()).openConnection() as HttpURLConnection
-        conn.connectTimeout = 1500
-        conn.readTimeout = 1500
-        conn.requestMethod = "GET"
-        conn.responseCode
-        conn.disconnect()
       } catch (_: Exception) {
       }
     }
   }
 
+  private fun applyIncognitoMode(view: WebView?) {
+    if (view == null) return
+    try {
+      val cm = CookieManager.getInstance()
+      if (incognitoMode) {
+        cm?.setAcceptCookie(false)
+        cm?.removeSessionCookies(null)
+        view.settings.saveFormData = false
+        view.settings.cacheMode = WebSettings.LOAD_NO_CACHE
+        WebStorage.getInstance().deleteAllData()
+      } else {
+        cm?.setAcceptCookie(true)
+        view.settings.cacheMode = WebSettings.LOAD_DEFAULT
+      }
+    } catch (_: Exception) {
+    }
+  }
+
   private fun installCaptureWebViewClient() {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+    loadBridgeInfo(true)
     val wv = findWebView(window.decorView) ?: return
     val orig = wv.webViewClient
     wv.webViewClient = object : WebViewClient() {
       override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
         if (request != null) {
           val u = request.url?.toString() ?: ""
+          if (!request.isForMainFrame && isAdUrl(u)) {
+            reportShieldBlocked()
+            return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+          }
           val hdrs = request.requestHeaders
-          forwardMediaUrl(u, hdrs?.get("Referer"), hdrs?.get("User-Agent"))
+          val reqCookie = hdrs?.get("Cookie") ?: try { CookieManager.getInstance()?.getCookie(u) } catch (_: Exception) { null }
+          forwardMediaUrl(
+            u,
+            hdrs?.get("Referer"),
+            hdrs?.get("Origin"),
+            hdrs?.get("User-Agent"),
+            reqCookie,
+            hdrs?.get("Accept")
+          )
         }
         return orig.shouldInterceptRequest(view, request)
       }
@@ -450,6 +605,14 @@ class MainActivity : TauriActivity() {
       }
 
       override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+        loadBridgeInfo(true)
+        try {
+          if (url != null && (url.startsWith("http://") || url.startsWith("https://"))) {
+            currentPageHost = URL(url).host.lowercase()
+          }
+        } catch (_: Exception) {
+        }
+        applyIncognitoMode(view)
         orig.onPageStarted(view, url, favicon)
       }
 

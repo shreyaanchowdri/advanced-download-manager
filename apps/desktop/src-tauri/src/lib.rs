@@ -1,15 +1,17 @@
 use download_engine::DownloadEngine;
 #[cfg(not(target_os = "android"))]
-use media_engine::download_and_mux_with_ffmpeg;
+use media_engine::download_and_mux_with_ffmpeg_with_headers;
 use media_engine::{
-    analyze_media_url, download_dash_to_file, download_hls_to_file, extract_browse_result,
-    scan_page_links, BrowsePageResult, MediaAnalysis, MediaKind, ProtectionStatus, ScannedLink,
+    analyze_media_url_with_headers, download_dash_to_file_with_headers,
+    download_hls_to_file_with_headers, extract_browse_result, scan_page_links, BrowsePageResult,
+    MediaAnalysis, MediaKind, ProtectionStatus, ScannedLink,
 };
 use security::{safe_destination_path, validate_download_url};
 use shared_types::{
     infer_category, AppSettings, DownloadPriority, DownloadProgress, DownloadRequest,
     DownloadStatus, TorrentProgress,
 };
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use storage::{SavedTorrent, StorageRepository};
@@ -19,14 +21,149 @@ use torrent_engine::TorrentEngine;
 
 const PENDING_TORRENT_ID_START: usize = (u32::MAX as usize) - 10_000;
 
+const DEFAULT_AD_HOSTS: &[&str] = &[
+    "doubleclick.net",
+    "googlesyndication.com",
+    "googleadservices.com",
+    "google-analytics.com",
+    "googletagmanager.com",
+    "googletagservices.com",
+    "analytics.google.com",
+    "adnxs.com",
+    "criteo.com",
+    "taboola.com",
+    "outbrain.com",
+    "popads.net",
+    "popcash.net",
+    "propellerads.com",
+    "amazon-adsystem.com",
+    "scorecardresearch.com",
+    "moatads.com",
+    "adform.net",
+    "adtechus.com",
+    "advertising.com",
+    "appnexus.com",
+    "atdmt.com",
+    "bidswitch.net",
+    "buysellads.com",
+    "casalemedia.com",
+    "contextweb.com",
+    "doubleverify.com",
+    "emxdgt.com",
+    "exoclick.com",
+    "eyeota.com",
+    "gumgum.com",
+    "imrworldwide.com",
+    "juicyads.com",
+    "liveramp.com",
+    "lotame.com",
+    "media.net",
+    "medianet.com",
+    "mookie1.com",
+    "nr-data.net",
+    "omnitagjs.com",
+    "openx.com",
+    "pubmatic.com",
+    "quantserve.com",
+    "rubiconproject.com",
+    "smartadserver.com",
+    "sovrn.com",
+    "statcounter.com",
+    "tapad.com",
+    "turn.com",
+    "yieldbot.com",
+    "yieldmo.com",
+    "zedo.com",
+    "adition.com",
+    "adsafeprotected.com",
+    "adtelligent.com",
+    "advertserve.com",
+    "applovin.com",
+    "appnext.com",
+    "appsflyer.com",
+    "chartbeat.com",
+    "clickcease.com",
+    "flashtalking.com",
+    "heapanalytics.com",
+    "hotjar.com",
+    "hs-analytics.net",
+    "improvedigital.com",
+    "integralads.com",
+    "kissmetrics.com",
+    "liverail.com",
+    "mediaplex.com",
+    "mopub.com",
+    "nielsen.com",
+    "omniture.com",
+    "openadstream.com",
+    "pangle.com",
+    "permutive.com",
+    "pixel.adsafeprotected.com",
+    "pixel.quantserve.com",
+    "popin.cc",
+    "pubmine.com",
+    "revcontent.com",
+    "rtbidder.com",
+    "samsungads.com",
+    "sharethis.com",
+    "smaato.com",
+    "stackadapt.com",
+    "steelhousemedia.com",
+    "teads.tv",
+    "tealiumiq.com",
+    "track.adform.net",
+    "track.criteo.com",
+    "trafficjunky.com",
+    "trafficfactory.com",
+    "xaxis.com",
+    "zeotap.com",
+];
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CapturedMediaItem {
+    url: String,
+    kind: MediaKind,
+    filename: String,
+    content_type: Option<String>,
+    size_bytes: Option<u64>,
+    quality: Option<String>,
+    host: String,
+    headers: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AdblockConfig {
+    shields_enabled: bool,
+    custom_domains: Vec<String>,
+    allowlisted_sites: Vec<String>,
+    blocked_count: u64,
+}
+
+impl Default for AdblockConfig {
+    fn default() -> Self {
+        Self {
+            shields_enabled: true,
+            custom_domains: Vec::new(),
+            allowlisted_sites: Vec::new(),
+            blocked_count: 0,
+        }
+    }
+}
+
 struct AppState {
     engine: Arc<DownloadEngine>,
     torrents: Arc<TorrentEngine>,
     default_dest: String,
+    data_dir: PathBuf,
     capture_port: u16,
     capture_token: String,
     adm_home_url: std::sync::Mutex<Option<String>>,
     mobile_shields: std::sync::atomic::AtomicBool,
+    mobile_incognito: std::sync::atomic::AtomicBool,
+    adblock_config: Arc<tokio::sync::RwLock<AdblockConfig>>,
+    captured_items: Arc<tokio::sync::Mutex<Vec<CapturedMediaItem>>>,
     pending_torrents: Arc<tokio::sync::Mutex<Vec<(usize, String)>>>,
     pending_next_id: std::sync::atomic::AtomicUsize,
 }
@@ -244,11 +381,38 @@ async fn open_external_url(url: String) -> Result<(), String> {
     Ok(())
 }
 
+fn unique_destination_path(dir: &Path, filename: &str) -> Result<PathBuf, String> {
+    let base = safe_destination_path(dir, filename).map_err(|e| e.to_string())?;
+    if !base.exists() {
+        return Ok(base);
+    }
+    let stem = base
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("download");
+    let ext = base
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|e| format!(".{e}"))
+        .unwrap_or_default();
+    for idx in 1..1000u32 {
+        let candidate = dir.join(format!("{stem}_{idx}{ext}"));
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Ok(dir.join(format!("{stem}_{}{ext}", uuid::Uuid::new_v4().simple())))
+}
+
 #[tauri::command]
-async fn analyze_media(state: State<'_, AppState>, url: String) -> Result<MediaAnalysis, String> {
+async fn analyze_media(
+    state: State<'_, AppState>,
+    url: String,
+    headers: Option<HashMap<String, String>>,
+) -> Result<MediaAnalysis, String> {
     validate_download_url(&url).map_err(|e| e.to_string())?;
     let client = state.engine.network_client().await;
-    analyze_media_url(&client, &url)
+    analyze_media_url_with_headers(&client, &url, headers.as_ref())
         .await
         .map_err(|e| e.to_string())
 }
@@ -261,17 +425,15 @@ async fn download_media(
     audio_url: Option<String>,
     filename: String,
     protection_status: ProtectionStatus,
+    headers: Option<HashMap<String, String>>,
 ) -> Result<String, String> {
     validate_download_url(&video_url).map_err(|e| e.to_string())?;
     if let Some(ref aud) = audio_url {
         validate_download_url(aud).map_err(|e| e.to_string())?;
     }
-    if matches!(
-        protection_status,
-        ProtectionStatus::DrmProtectedMedia | ProtectionStatus::EncryptedMedia
-    ) {
+    if matches!(protection_status, ProtectionStatus::DrmProtectedMedia) {
         return Err(
-            "Stream contains encryption/DRM signaling; only unencrypted authorized media is supported."
+            "Stream contains DRM protection signaling; only unencrypted or AES-128 authorized media is supported."
                 .into(),
         );
     }
@@ -283,8 +445,7 @@ async fn download_media(
         .await
         .map_err(|e| e.to_string())?;
 
-    let dest = safe_destination_path(Path::new(&settings.default_destination), &filename)
-        .map_err(|e| e.to_string())?;
+    let dest = unique_destination_path(Path::new(&settings.default_destination), &filename)?;
     let dest_str = dest.to_string_lossy().to_string();
     let final_name = dest
         .file_name()
@@ -319,10 +480,33 @@ async fn download_media(
     let storage = state.engine.storage.clone();
     let engine_ref = Arc::clone(&state.engine);
     let app_bg = app.clone();
+    let hdrs_bg = headers.clone();
+    let default_dest_bg = settings.default_destination.clone();
+    let default_conns = settings.default_connections;
     tauri::async_runtime::spawn(async move {
         #[cfg(target_os = "android")]
         {
-            let _ = audio_url;
+            if let Some(aud) = audio_url.filter(|a| a != &video_url) {
+                let aud_stem = Path::new(&final_name)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("audio");
+                let aud_name = format!("{aud_stem}_audio.m4a");
+                let aud_req = DownloadRequest {
+                    url: aud,
+                    filename: Some(aud_name),
+                    destination: Some(default_dest_bg.clone()),
+                    connections: None,
+                    priority: None,
+                    headers: hdrs_bg.clone(),
+                };
+                if let Ok(aud_job) = engine_ref
+                    .create_job(aud_req, &default_dest_bg, default_conns)
+                    .await
+                {
+                    spawn_download_task(app_bg.clone(), Arc::clone(&engine_ref), aud_job.id);
+                }
+            }
             let client = engine_ref.network_client().await;
             let mut last_emit = std::time::Instant::now();
             let start_time = std::time::Instant::now();
@@ -340,28 +524,40 @@ async fn download_media(
                 return;
             }
             let res = if lower_v.contains(".mpd") {
-                download_dash_to_file(&client, &video_url, &dest, |bytes, done, total| {
-                    if last_emit.elapsed().as_millis() >= 400 || done == total {
-                        last_emit = std::time::Instant::now();
-                        let secs = start_time.elapsed().as_secs_f64().max(0.2);
-                        job.downloaded_bytes = bytes;
-                        job.speed_bytes_per_second = (bytes as f64 / secs) as u64;
-                        job.percentage = Some((done as f64 / total.max(1) as f64) * 100.0);
-                        let _ = app_bg.emit("download-progress", job.clone());
-                    }
-                })
+                download_dash_to_file_with_headers(
+                    &client,
+                    &video_url,
+                    &dest,
+                    hdrs_bg.as_ref(),
+                    |bytes, done, total| {
+                        if last_emit.elapsed().as_millis() >= 400 || done == total {
+                            last_emit = std::time::Instant::now();
+                            let secs = start_time.elapsed().as_secs_f64().max(0.2);
+                            job.downloaded_bytes = bytes;
+                            job.speed_bytes_per_second = (bytes as f64 / secs) as u64;
+                            job.percentage = Some((done as f64 / total.max(1) as f64) * 100.0);
+                            let _ = app_bg.emit("download-progress", job.clone());
+                        }
+                    },
+                )
                 .await
             } else {
-                download_hls_to_file(&client, &video_url, &dest, |bytes, done, total| {
-                    if last_emit.elapsed().as_millis() >= 400 || done == total {
-                        last_emit = std::time::Instant::now();
-                        let secs = start_time.elapsed().as_secs_f64().max(0.2);
-                        job.downloaded_bytes = bytes;
-                        job.speed_bytes_per_second = (bytes as f64 / secs) as u64;
-                        job.percentage = Some((done as f64 / total.max(1) as f64) * 100.0);
-                        let _ = app_bg.emit("download-progress", job.clone());
-                    }
-                })
+                download_hls_to_file_with_headers(
+                    &client,
+                    &video_url,
+                    &dest,
+                    hdrs_bg.as_ref(),
+                    |bytes, done, total| {
+                        if last_emit.elapsed().as_millis() >= 400 || done == total {
+                            last_emit = std::time::Instant::now();
+                            let secs = start_time.elapsed().as_secs_f64().max(0.2);
+                            job.downloaded_bytes = bytes;
+                            job.speed_bytes_per_second = (bytes as f64 / secs) as u64;
+                            job.percentage = Some((done as f64 / total.max(1) as f64) * 100.0);
+                            let _ = app_bg.emit("download-progress", job.clone());
+                        }
+                    },
+                )
                 .await
             };
             match res {
@@ -379,26 +575,62 @@ async fn download_media(
         }
         #[cfg(not(target_os = "android"))]
         {
-            let _ = engine_ref;
-            match download_and_mux_with_ffmpeg(
-                &video_url,
-                audio_url.as_deref(),
-                &dest,
-                protection_status,
-            )
-            .await
-            {
-                Ok(()) => {
-                    if let Ok(meta) = tokio::fs::metadata(&dest).await {
-                        job.total_bytes = Some(meta.len());
-                        job.downloaded_bytes = meta.len();
+            let _ = (default_dest_bg, default_conns);
+            if matches!(protection_status, ProtectionStatus::EncryptedMedia) {
+                let client = engine_ref.network_client().await;
+                let mut last_emit = std::time::Instant::now();
+                let start_time = std::time::Instant::now();
+                let res = download_hls_to_file_with_headers(
+                    &client,
+                    &video_url,
+                    &dest,
+                    hdrs_bg.as_ref(),
+                    |bytes, done, total| {
+                        if last_emit.elapsed().as_millis() >= 400 || done == total {
+                            last_emit = std::time::Instant::now();
+                            let secs = start_time.elapsed().as_secs_f64().max(0.2);
+                            job.downloaded_bytes = bytes;
+                            job.speed_bytes_per_second = (bytes as f64 / secs) as u64;
+                            job.percentage = Some((done as f64 / total.max(1) as f64) * 100.0);
+                            let _ = app_bg.emit("download-progress", job.clone());
+                        }
+                    },
+                )
+                .await;
+                match res {
+                    Ok(total_bytes) => {
+                        job.total_bytes = Some(total_bytes);
+                        job.downloaded_bytes = total_bytes;
+                        job.percentage = Some(100.0);
+                        job.status = DownloadStatus::Completed;
                     }
-                    job.percentage = Some(100.0);
-                    job.status = DownloadStatus::Completed;
+                    Err(e) => {
+                        job.status = DownloadStatus::Failed;
+                        job.error = Some(e.to_string());
+                    }
                 }
-                Err(e) => {
-                    job.status = DownloadStatus::Failed;
-                    job.error = Some(e.to_string());
+            } else {
+                match download_and_mux_with_ffmpeg_with_headers(
+                    &video_url,
+                    audio_url.as_deref(),
+                    &dest,
+                    protection_status,
+                    hdrs_bg.as_ref(),
+                )
+                .await
+                {
+                    Ok(()) => {
+                        if let Ok(meta) = tokio::fs::metadata(&dest).await {
+                            job.total_bytes = Some(meta.len());
+                            job.downloaded_bytes = meta.len();
+                        }
+                        job.percentage = Some(100.0);
+                        job.status = DownloadStatus::Completed;
+                    }
+                    Err(e) => {
+                        job.status = DownloadStatus::Failed;
+                        job.error = Some(e.to_string());
+                    }
                 }
             }
         }
@@ -753,21 +985,282 @@ async fn set_torrent_selected_files(
         .map_err(|e| e.to_string())
 }
 
+fn load_adblock_config(data_dir: &Path) -> AdblockConfig {
+    let path = data_dir.join("adblock_config.json");
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        if let Ok(cfg) = serde_json::from_str::<AdblockConfig>(&raw) {
+            return cfg;
+        }
+    }
+    AdblockConfig::default()
+}
+
+fn save_adblock_config(data_dir: &Path, cfg: &AdblockConfig) {
+    let path = data_dir.join("adblock_config.json");
+    if let Ok(json) = serde_json::to_string_pretty(cfg) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+fn sync_android_bridge_file_with(
+    data_dir: &Path,
+    port: u16,
+    token: &str,
+    incognito: bool,
+    cfg: &AdblockConfig,
+) {
+    if !cfg!(target_os = "android") {
+        return;
+    }
+    let bridge_info = serde_json::json!({
+        "port": port,
+        "token": token,
+        "shields": cfg.shields_enabled,
+        "incognito": incognito,
+        "customDomains": cfg.custom_domains,
+        "allowlist": cfg.allowlisted_sites,
+        "adHosts": DEFAULT_AD_HOSTS,
+    });
+    let _ = std::fs::write(
+        data_dir.join("adm_capture_bridge.json"),
+        bridge_info.to_string(),
+    );
+}
+
+async fn sync_android_bridge_from_state(state: &AppState) {
+    let cfg = state.adblock_config.read().await.clone();
+    let inc = state
+        .mobile_incognito
+        .load(std::sync::atomic::Ordering::Relaxed);
+    sync_android_bridge_file_with(
+        &state.data_dir,
+        state.capture_port,
+        &state.capture_token,
+        inc,
+        &cfg,
+    );
+}
+
+fn infer_capture_filename(url: &str, custom_name: Option<&str>, ct: Option<&str>) -> String {
+    if let Some(name) = custom_name {
+        let t = name.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    if url.to_lowercase().starts_with("magnet:?") {
+        if let Ok(u) = url::Url::parse(url) {
+            if let Some(dn) = u.query_pairs().find(|(k, _)| k == "dn").map(|(_, v)| v) {
+                let s = dn.trim();
+                if !s.is_empty() {
+                    return s.to_string();
+                }
+            }
+        }
+        return "Torrent Magnet".to_string();
+    }
+    if let Ok(u) = url::Url::parse(url) {
+        if let Some(seg) = u.path_segments().and_then(|s| s.last()) {
+            let clean = seg.trim();
+            if !clean.is_empty() && clean.contains('.') {
+                return clean.to_string();
+            }
+        }
+        let host = u.host_str().unwrap_or("file");
+        let ext = match ct.unwrap_or("").to_lowercase().as_str() {
+            c if c.contains("mpegurl") => "mp4",
+            c if c.contains("dash+xml") => "mp4",
+            c if c.contains("video/webm") => "webm",
+            c if c.contains("video/") => "mp4",
+            c if c.contains("audio/mpeg") => "mp3",
+            c if c.contains("audio/") => "m4a",
+            c if c.contains("application/pdf") => "pdf",
+            _ => "bin",
+        };
+        return format!("{}_{}.{ext}", host.replace('.', "_"), "media");
+    }
+    "captured_file".to_string()
+}
+
+#[tauri::command]
+async fn get_adblock_state(state: State<'_, AppState>) -> Result<AdblockConfig, String> {
+    Ok(state.adblock_config.read().await.clone())
+}
+
+#[tauri::command]
+async fn set_shields_enabled(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<AdblockConfig, String> {
+    state
+        .mobile_shields
+        .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    let cfg = {
+        let mut guard = state.adblock_config.write().await;
+        guard.shields_enabled = enabled;
+        save_adblock_config(&state.data_dir, &guard);
+        guard.clone()
+    };
+    sync_android_bridge_from_state(&state).await;
+    Ok(cfg)
+}
+
+#[tauri::command]
+async fn toggle_site_allowlist(
+    state: State<'_, AppState>,
+    host: String,
+) -> Result<AdblockConfig, String> {
+    let clean = host.trim().to_ascii_lowercase();
+    if clean.is_empty() {
+        return Ok(state.adblock_config.read().await.clone());
+    }
+    let cfg = {
+        let mut guard = state.adblock_config.write().await;
+        if let Some(pos) = guard.allowlisted_sites.iter().position(|h| h == &clean) {
+            guard.allowlisted_sites.remove(pos);
+        } else {
+            guard.allowlisted_sites.push(clean);
+        }
+        save_adblock_config(&state.data_dir, &guard);
+        guard.clone()
+    };
+    sync_android_bridge_from_state(&state).await;
+    Ok(cfg)
+}
+
+#[tauri::command]
+async fn add_custom_ad_domain(
+    state: State<'_, AppState>,
+    domain: String,
+) -> Result<AdblockConfig, String> {
+    let clean = domain
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if clean.is_empty() || !clean.contains('.') {
+        return Err("Enter a valid domain such as ads.example.com".into());
+    }
+    let cfg = {
+        let mut guard = state.adblock_config.write().await;
+        if !guard.custom_domains.iter().any(|d| d == &clean) {
+            guard.custom_domains.push(clean);
+        }
+        save_adblock_config(&state.data_dir, &guard);
+        guard.clone()
+    };
+    sync_android_bridge_from_state(&state).await;
+    Ok(cfg)
+}
+
+#[tauri::command]
+async fn remove_custom_ad_domain(
+    state: State<'_, AppState>,
+    domain: String,
+) -> Result<AdblockConfig, String> {
+    let clean = domain.trim().to_ascii_lowercase();
+    let cfg = {
+        let mut guard = state.adblock_config.write().await;
+        guard.custom_domains.retain(|d| d != &clean);
+        save_adblock_config(&state.data_dir, &guard);
+        guard.clone()
+    };
+    sync_android_bridge_from_state(&state).await;
+    Ok(cfg)
+}
+
+#[tauri::command]
+async fn reset_adblock_stats(state: State<'_, AppState>) -> Result<AdblockConfig, String> {
+    let cfg = {
+        let mut guard = state.adblock_config.write().await;
+        guard.blocked_count = 0;
+        save_adblock_config(&state.data_dir, &guard);
+        guard.clone()
+    };
+    Ok(cfg)
+}
+
+#[tauri::command]
+async fn list_captured_media(state: State<'_, AppState>) -> Result<Vec<CapturedMediaItem>, String> {
+    Ok(state.captured_items.lock().await.clone())
+}
+
+#[tauri::command]
+async fn clear_captured_media(state: State<'_, AppState>) -> Result<(), String> {
+    state.captured_items.lock().await.clear();
+    Ok(())
+}
+
+#[tauri::command]
+async fn download_captured_item(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    url: String,
+    filename: Option<String>,
+    kind: Option<MediaKind>,
+    headers: Option<HashMap<String, String>>,
+) -> Result<String, String> {
+    let low = url.to_lowercase();
+    if low.starts_with("magnet:?") || low.ends_with(".torrent") || low.contains(".torrent?") {
+        add_torrent(app, state, url).await?;
+        return Ok("torrent".into());
+    }
+    let resolved_kind = kind.unwrap_or_else(|| media_engine::classify_url(&url, None));
+    if matches!(resolved_kind, MediaKind::Hls | MediaKind::Dash)
+        || low.contains(".m3u8")
+        || low.contains(".mpd")
+    {
+        let fname = infer_capture_filename(&url, filename.as_deref(), None);
+        return download_media(
+            app,
+            state,
+            url,
+            None,
+            fname,
+            ProtectionStatus::UnencryptedMedia,
+            headers,
+        )
+        .await;
+    }
+    let req = DownloadRequest {
+        url: url.clone(),
+        filename,
+        destination: None,
+        connections: None,
+        priority: None,
+        headers,
+    };
+    let job = create_download(app, state, req).await?;
+    Ok(job.id)
+}
+
 async fn push_captured_item(
-    captured_items: &tokio::sync::Mutex<Vec<ScannedLink>>,
+    captured_items: &tokio::sync::Mutex<Vec<CapturedMediaItem>>,
     app: &AppHandle,
-    item: ScannedLink,
+    item: CapturedMediaItem,
 ) {
     let inserted = {
         let mut guard = captured_items.lock().await;
-        if !guard.iter().any(|x| x.url == item.url) {
+        if let Some(existing) = guard.iter_mut().find(|x| x.url == item.url) {
+            if !item.headers.is_empty() && existing.headers.is_empty() {
+                existing.headers = item.headers.clone();
+            }
+            if existing.size_bytes.is_none() && item.size_bytes.is_some() {
+                existing.size_bytes = item.size_bytes;
+            }
+            if existing.quality.is_none() && item.quality.is_some() {
+                existing.quality = item.quality.clone();
+            }
+            false
+        } else {
             guard.insert(0, item.clone());
-            if guard.len() > 80 {
-                guard.truncate(80);
+            if guard.len() > 100 {
+                guard.truncate(100);
             }
             true
-        } else {
-            false
         }
     };
     if inserted {
@@ -775,13 +1268,15 @@ async fn push_captured_item(
     }
 }
 
-async fn start_capture_bridge(app: AppHandle, expected_token: String) -> u16 {
+async fn start_capture_bridge(
+    app: AppHandle,
+    expected_token: String,
+    captured_items: Arc<tokio::sync::Mutex<Vec<CapturedMediaItem>>>,
+) -> u16 {
     let Ok(listener) = tokio::net::TcpListener::bind("127.0.0.1:0").await else {
         return 0;
     };
     let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
-    let captured_items: Arc<tokio::sync::Mutex<Vec<ScannedLink>>> =
-        Arc::new(tokio::sync::Mutex::new(Vec::new()));
 
     tauri::async_runtime::spawn(async move {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -820,6 +1315,10 @@ async fn start_capture_bridge(app: AppHandle, expected_token: String) -> u16 {
                     let mut ref_hdr = None;
                     let mut origin_hdr = None;
                     let mut ua_hdr = None;
+                    let mut cookie_hdr = None;
+                    let mut ct_param = None;
+                    let mut size_param = None;
+                    let mut quality_param = None;
                     let mut blocked_flag = false;
                     let mut dl_flag = false;
                     let mut frame_flag = false;
@@ -848,6 +1347,25 @@ async fn start_capture_bridge(app: AppHandle, expected_token: String) -> u16 {
                             if !trimmed.is_empty() {
                                 ua_hdr = Some(trimmed.to_string());
                             }
+                        } else if k == "cookie" {
+                            let trimmed = v.trim();
+                            if !trimmed.is_empty() {
+                                cookie_hdr = Some(trimmed.to_string());
+                            }
+                        } else if k == "ct" {
+                            let trimmed = v.trim();
+                            if !trimmed.is_empty() {
+                                ct_param = Some(trimmed.to_string());
+                            }
+                        } else if k == "size" {
+                            if let Ok(sz) = v.trim().parse::<u64>() {
+                                size_param = Some(sz);
+                            }
+                        } else if k == "quality" {
+                            let trimmed = v.trim();
+                            if !trimmed.is_empty() {
+                                quality_param = Some(trimmed.to_string());
+                            }
                         } else if k == "blocked" && v == "1" {
                             blocked_flag = true;
                         } else if k == "dl" && v == "1" {
@@ -875,15 +1393,22 @@ async fn start_capture_bridge(app: AppHandle, expected_token: String) -> u16 {
                         let _ = socket.write_all(resp.as_bytes()).await;
                         return;
                     } else if blocked_flag {
-                        let _ = app.emit("browser-shield-blocked", 1u32);
+                        let state = app.state::<AppState>();
+                        let total_blocked = {
+                            let mut guard = state.adblock_config.write().await;
+                            guard.blocked_count = guard.blocked_count.saturating_add(1);
+                            save_adblock_config(&state.data_dir, &guard);
+                            guard.blocked_count
+                        };
+                        let _ = app.emit("browser-shield-blocked", total_blocked);
                     } else if let Some(target) = captured_url {
                         let low_src = target.to_lowercase();
                         let is_torrent_src = low_src.starts_with("magnet:?")
                             || low_src.ends_with(".torrent")
                             || low_src.contains(".torrent?");
                         if is_torrent_src || validate_download_url(&target).is_ok() {
-                            let kind = media_engine::classify_url(&target, None);
-                            let mut fwd_headers = std::collections::HashMap::new();
+                            let kind = media_engine::classify_url(&target, ct_param.as_deref());
+                            let mut fwd_headers = HashMap::new();
                             if let Some(r) = ref_hdr.clone() {
                                 fwd_headers.insert("Referer".to_string(), r);
                             }
@@ -893,10 +1418,13 @@ async fn start_capture_bridge(app: AppHandle, expected_token: String) -> u16 {
                             if let Some(u) = ua_hdr.clone() {
                                 fwd_headers.insert("User-Agent".to_string(), u);
                             }
+                            if let Some(c) = cookie_hdr.clone() {
+                                fwd_headers.insert("Cookie".to_string(), c);
+                            }
                             let fwd_headers_opt = if fwd_headers.is_empty() {
                                 None
                             } else {
-                                Some(fwd_headers)
+                                Some(fwd_headers.clone())
                             };
                             if dl_flag {
                                 let app_dl = app.clone();
@@ -1004,7 +1532,7 @@ async fn start_capture_bridge(app: AppHandle, expected_token: String) -> u16 {
                                                     .collect::<String>()
                                             )
                                         });
-                                        let Ok(dest) = safe_destination_path(
+                                        let Ok(dest) = unique_destination_path(
                                             Path::new(&settings.default_destination),
                                             &base_name,
                                         ) else {
@@ -1038,10 +1566,11 @@ async fn start_capture_bridge(app: AppHandle, expected_token: String) -> u16 {
                                         let mut last_emit = std::time::Instant::now();
                                         let start_time = std::time::Instant::now();
                                         let res = if is_dash {
-                                            download_dash_to_file(
+                                            download_dash_to_file_with_headers(
                                                 &client,
                                                 &url_dl,
                                                 &dest,
+                                                fwd_headers_opt.as_ref(),
                                                 |bytes, done, total| {
                                                     if last_emit.elapsed().as_millis() >= 400
                                                         || done == total
@@ -1065,10 +1594,11 @@ async fn start_capture_bridge(app: AppHandle, expected_token: String) -> u16 {
                                             )
                                             .await
                                         } else {
-                                            download_hls_to_file(
+                                            download_hls_to_file_with_headers(
                                                 &client,
                                                 &url_dl,
                                                 &dest,
+                                                fwd_headers_opt.as_ref(),
                                                 |bytes, done, total| {
                                                     if last_emit.elapsed().as_millis() >= 400
                                                         || done == total
@@ -1144,18 +1674,81 @@ async fn start_capture_bridge(app: AppHandle, expected_token: String) -> u16 {
                                 let app_fr = app.clone();
                                 let items_fr = Arc::clone(&items);
                                 let frame_url = target.clone();
+                                let frame_hdrs = fwd_headers_opt.clone();
                                 tauri::async_runtime::spawn(async move {
                                     let state = app_fr.state::<AppState>();
                                     let client = state.engine.network_client().await;
-                                    if let Ok(html) = client.get_text(&frame_url).await {
+                                    let html_opt = if let Some(ref h) = frame_hdrs {
+                                        client
+                                            .get_range_with_headers(&frame_url, None, Some(h))
+                                            .await
+                                            .ok()
+                                            .and_then(|r| {
+                                                if r.status().is_success() {
+                                                    Some(r)
+                                                } else {
+                                                    None
+                                                }
+                                            })
+                                    } else {
+                                        None
+                                    };
+                                    let html = if let Some(r) = html_opt {
+                                        r.text().await.ok()
+                                    } else {
+                                        client.get_text(&frame_url).await.ok()
+                                    };
+                                    if let Some(html) = html {
                                         for found in scan_page_links(&html, &frame_url) {
-                                            push_captured_item(&items_fr, &app_fr, found).await;
+                                            let host = url::Url::parse(&found.url)
+                                                .ok()
+                                                .and_then(|u| u.host_str().map(str::to_string))
+                                                .unwrap_or_default();
+                                            let fname =
+                                                infer_capture_filename(&found.url, None, None);
+                                            push_captured_item(
+                                                &items_fr,
+                                                &app_fr,
+                                                CapturedMediaItem {
+                                                    url: found.url,
+                                                    kind: found.kind,
+                                                    filename: fname,
+                                                    content_type: None,
+                                                    size_bytes: None,
+                                                    quality: None,
+                                                    host,
+                                                    headers: frame_hdrs.clone().unwrap_or_default(),
+                                                },
+                                            )
+                                            .await;
                                         }
                                     }
                                 });
                             } else {
-                                push_captured_item(&items, &app, ScannedLink { url: target, kind })
-                                    .await;
+                                let host = url::Url::parse(&target)
+                                    .ok()
+                                    .and_then(|u| u.host_str().map(str::to_string))
+                                    .unwrap_or_default();
+                                let fname = infer_capture_filename(
+                                    &target,
+                                    custom_name.as_deref(),
+                                    ct_param.as_deref(),
+                                );
+                                push_captured_item(
+                                    &items,
+                                    &app,
+                                    CapturedMediaItem {
+                                        url: target,
+                                        kind,
+                                        filename: fname,
+                                        content_type: ct_param,
+                                        size_bytes: size_param,
+                                        quality: quality_param,
+                                        host,
+                                        headers: fwd_headers,
+                                    },
+                                )
+                                .await;
                             }
                         }
                     }
@@ -1180,11 +1773,23 @@ fn is_local_app_url(url: &url::Url) -> bool {
     )
 }
 
-fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option<&str>) -> String {
+fn build_browser_init_js(
+    port: u16,
+    token: &str,
+    cfg: &AdblockConfig,
+    home_url: Option<&str>,
+) -> String {
     if port == 0 {
         return String::new();
     }
     let home_json = serde_json::to_string(&home_url).unwrap_or_else(|_| "null".to_string());
+    let ad_hosts_json =
+        serde_json::to_string(DEFAULT_AD_HOSTS).unwrap_or_else(|_| "[]".to_string());
+    let custom_hosts_json =
+        serde_json::to_string(&cfg.custom_domains).unwrap_or_else(|_| "[]".to_string());
+    let allowlist_json =
+        serde_json::to_string(&cfg.allowlisted_sites).unwrap_or_else(|_| "[]".to_string());
+    let shields = cfg.shields_enabled;
     format!(
         r#"(function() {{
   if (!document.documentElement || window.__admInitDone) return;
@@ -1196,13 +1801,19 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
   const SHIELD_PING = "http://127.0.0.1:{port}/capture?token={token}&blocked=1";
   const SHIELDS = {shields};
   const HOME_URL = {home_json};
-  const AD_HOSTS = ["doubleclick.net","googlesyndication.com","googleadservices.com","google-analytics.com","adnxs.com","criteo.com","taboola.com","outbrain.com","popads.net","popcash.net","propellerads.com","amazon-adsystem.com","scorecardresearch.com","moatads.com","adform.net","adtechus.com","advertising.com","aolsvc.com","appnexus.com","atdmt.com","bidswitch.net","buysellads.com","casalemedia.com","connexity.com","contextweb.com","demandbase.com","doubleverify.com","emxdgt.com","exoclick.com","eyeota.com","flite.com","gumgum.com","imdb.com","imrworldwide.com","juicyads.com","liveramp.com","lotame.com","media.net","medianet.com","microad.com","mookie1.com","nexacore.com","nexstar.com","nr-data.net","omnitagjs.com","openx.com","outbrain.com","pingdom.com","pubmatic.com","quantserve.com","rubiconproject.com","rudderstack.com","segment.com","servedby-pulseapp.com","simpla.fyi","smartadserver.com","sovrn.com","statcounter.com","tapad.com","themojito.com","tracked.com","turn.com","underarmour.com","yieldbot.com","yieldmo.com","yieldmanager.com","z5x.net","zedo.com","zonos.com","adition.com","adk2x.com","adledge.com","admixer.co","adsafeprotected.com","adtelligent.com","advertserve.com","amazon-adsystem.com","analytics.google.com","applovin.com","appnext.com","appsflyer.com","analytics.yahoo.com","appdynamics.com","atlassian.net","audience1st.com","auditoriummedia.com","bidswitch.com","binari.com","bizographics.com","bluecava.com","bnrate.com","britecore.com","chartbeat.com","choicestream.com","clickagy.com","clickcease.com","clickfunnels.com","cloudflareinsights.com","criteo.com","crowdcontrolharmony.com","cruxdata.io","datadoghq.com","dataxu.com","decisionmark.com","drip.com","emsdvr.com","everestjs.com","extole.com","facebook.com","fbcdn.net","flashtalking.com","fortune.com","ga.js","geotrust.com","gigya.com","googleadservices.com","googletagservices.com","heapanalytics.com","hotjar.com","hs-analytics.net","ibillboard.com","ifachina.com","imworldwide.com","improvedigital.com","inner-active.com","inspectlet.com","integralads.com","ipredictive.com","jivan.io","kawanza.com","kissmetrics.com","liverail.com","lomadee.com","mashable.com","media6degrees.com","mediaplex.com","mobileadnetwork.com","mopub.com","nativepxl.com","nielsen.com","omniture.com","one.all.com","one.all.com","one.all.com","openadstream.com","optimove.net","pangle.com","partnerads.com","permutive.com","pinterest.com","pingdom.io","pixel.adsafeprotected.com","pixel.quantserve.com","plist.com","pmdstatic.com","popin.cc","pubexchange.com","pubmine.com","pubnub.com","pushcrew.com","quantummetric.com","qubit.com","reactful.com","reddit.com","retargetly.com","revcontent.com","richmetrics.com","rtbidder.com","rubiconproject.com","salesforce.com","samsungads.com","sharethis.com","simple-reach.com","siteheart.com","smaato.com","snapchat.com","spreadshirt.com","stackadapt.com","statcounter.com","steelhousemedia.com","stumbleupon.com","taboola.com","tapad.com","teads.tv","tealiumiq.com","tinypulse.com","tmg.com","track.adform.net","track.criteo.com","tracking.google.com","trackjs.com","trafficjunky.com","trafficfactory.com","tripadvisor.com","truste.com","twitch.tv","twitter.com","unbxd.com","upworthy.com","usertracking.com","veinteractive.com","verisign.com","versus.com","vft.com","vwcdn.com","webengage.com","webmasterprofi.com","webtrends.com","wemakeprice.com","wired.com","wpxyz.com","xaxis.com","xmlsocial.com","xonomy.com","yahoo.com","yimg.com","yotpo.com","youtube.com","zeotap.com","zscaler.com"];
+  const AD_HOSTS = {ad_hosts_json};
+  const CUSTOM_AD_HOSTS = {custom_hosts_json};
+  const SITE_ALLOWLIST = {allowlist_json};
+  const PAGE_HOST = (location.hostname || '').toLowerCase();
+  const SITE_ALLOWED = SITE_ALLOWLIST.some((d) => PAGE_HOST === d || PAGE_HOST.endsWith('.' + d));
+  const ACTIVE_SHIELDS = SHIELDS && !SITE_ALLOWED;
   const VIDEO_HOSTS = ["googlevideo.com","youtube.com","ytimg.com","vimeo.com","dailymotion.com","netflix.com","twitch.tv","facebook.com","instagram.com","tiktok.com","akamaihd.net","cloudfront.net","azureedge.net","fastly.net","jwpltx.com","vimeocdn.com","brightcove.com","brightcove.net"];
   function isAd(u) {{
     try {{
       const h = new URL(u, location.href).hostname.toLowerCase();
-      if (VIDEO_HOSTS.some((d) => h === d || h.endsWith("." + d))) return false;
-      return AD_HOSTS.some((d) => h === d || h.endsWith("." + d));
+      if (CUSTOM_AD_HOSTS.some((d) => h === d || h.endsWith('.' + d))) return true;
+      if (VIDEO_HOSTS.some((d) => h === d || h.endsWith('.' + d))) return false;
+      return AD_HOSTS.some((d) => h === d || h.endsWith('.' + d));
     }} catch (_) {{ return false; }}
   }}
   const IS_CHALLENGE_PAGE = /cloudflare\.com$/i.test(location.hostname) || location.pathname.startsWith('/cdn-cgi/');
@@ -1213,7 +1824,14 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
   const seen = new Set();
   const seenFrames = new Set();
   const captured = [];
+  const VIDEO_STREAM_RE = /\.(m3u8|mpd|mp4|webm|mkv|mov|avi|m4v)(\?|$)/i;
   const MEDIA_RE = /\.(m3u8|mpd|mp4|webm|mkv|mov|avi|m4v|m4s|ts|m2ts|flv|vob|3gp|ogv|mp3|m4a|aac|flac|wav|ogg|opus|m4b|wma|amr|vtt|srt|ass|ssa|sub|pdf|doc|docx|ppt|pptx|xls|xlsx|epub|zip|rar|7z|tar\.gz|iso|exe|msi|apk|torrent)(\?|$)/i;
+  const PREVIEW_NOISE_RE = /(preview|thumb|thumbnail|teaser|ad_clip|vast|vmap|doubleclick|googlesyndication)/i;
+  function isVideoOrStreamUrl(abs) {{
+    if (VIDEO_STREAM_RE.test(abs)) return true;
+    const low = abs.toLowerCase();
+    return low.includes('/videoplayback') || low.includes('mime=video') || low.includes('mime%3dvideo') || low.includes('.m3u8') || low.includes('.mpd');
+  }}
   function isMediaUrl(abs) {{
     if (MEDIA_RE.test(abs)) return true;
     const low = abs.toLowerCase();
@@ -1223,7 +1841,7 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
     try {{
       if (abs.toLowerCase().startsWith('magnet:?')) {{
         const dn = new URL(abs).searchParams.get('dn') || 'Torrent Magnet';
-        return {{ url: abs, key: abs, label: '🧲 ' + dn, filename: '' }};
+        return {{ url: abs, key: abs, label: '🧲 ' + dn, filename: '', isTorrent: true }};
       }}
       const u = new URL(abs);
       if (u.pathname.includes('/videoplayback')) {{
@@ -1238,22 +1856,23 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
         const key = 'yt:' + vid + ':' + (itag || mime) + ':' + u.pathname;
         const label = (isAud ? '🔊 Audio' : '🎬 Video') + ' (' + ext.toUpperCase() + (itag ? ' · #' + itag : '') + ')';
         const filename = (isAud ? 'audio_' : 'video_') + (itag || 'stream') + '.' + ext;
-        return {{ url: u.toString(), key, label, filename }};
+        return {{ url: u.toString(), key, label, filename, isTorrent: false }};
       }}
       if (u.pathname.includes('/api/timedtext')) {{
         const lang = u.searchParams.get('lang') || 'sub';
-        return {{ url: abs, key: abs, label: '📝 Subtitle (' + lang + ')', filename: 'subtitle_' + lang + '.vtt' }};
+        return {{ url: abs, key: abs, label: '📝 Subtitle (' + lang + ')', filename: 'subtitle_' + lang + '.vtt', isTorrent: false }};
       }}
       const tail = u.pathname.split('/').pop() || u.hostname;
+      const isTor = /\.torrent(\?|$)/i.test(abs);
       let icon = '⬇ ';
       if (/\.(m3u8|mpd|mp4|webm|mkv|mov|avi|m4v)(\?|$)/i.test(abs)) icon = '🎬 ';
       else if (/\.(mp3|m4a|aac|flac|wav|ogg|opus)(\?|$)/i.test(abs)) icon = '🔊 ';
       else if (/\.(vtt|srt|ass|ssa|sub)(\?|$)/i.test(abs)) icon = '📝 ';
       else if (/\.(pdf|doc|docx|ppt|pptx|xls|xlsx|epub)(\?|$)/i.test(abs)) icon = '📄 ';
-      else if (/\.(zip|rar|7z|iso|apk|exe|torrent)(\?|$)/i.test(abs)) icon = '📦 ';
-      return {{ url: abs, key: abs, label: icon + tail, filename: '' }};
+      else if (/\.(zip|rar|7z|iso|apk|exe|torrent)(\?|$)/i.test(abs)) icon = isTor ? '🧲 ' : '📦 ';
+      return {{ url: abs, key: abs, label: icon + tail, filename: '', isTorrent: isTor }};
     }} catch (_) {{
-      return {{ url: abs, key: abs, label: abs, filename: '' }};
+      return {{ url: abs, key: abs, label: abs, filename: '', isTorrent: false }};
     }}
   }}
   const NON_MEDIA_EXT_RE = /\.(js|mjs|css|png|jpe?g|gif|svg|webp|ico|woff2?|ttf|eot|otf|json|html?|xml|wasm)(\?|$)/i;
@@ -1270,9 +1889,14 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
     let q = '&ref=' + encodeURIComponent(location.href);
     if (location.origin && location.origin !== 'null') q += '&origin=' + encodeURIComponent(location.origin);
     if (navigator.userAgent) q += '&ua=' + encodeURIComponent(navigator.userAgent);
+    try {{
+      if (document.cookie && document.cookie.length <= 2048) {{
+        q += '&cookie=' + encodeURIComponent(document.cookie);
+      }}
+    }} catch (_) {{}}
     return q;
   }}
-  function report(u, force) {{
+  function report(u, force, isVideoPlay, extraCt) {{
     try {{
       if (u && typeof u === 'object' && typeof u.href === 'string') u = u.href;
       if (!u || typeof u !== 'string') return;
@@ -1281,24 +1905,26 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
       if (abs.startsWith("http://127.0.0.1:{port}/")) return;
       if (!/^(https?:\/\/|magnet:\?)/i.test(abs)) return;
       if (isAd(abs)) return;
-      if (abs.toLowerCase().startsWith('magnet:?') || /\.torrent(\?|$)/i.test(abs)) {{
-        origFetchRef(DL_ENDPOINT + encodeURIComponent(abs) + hdrQuery()).catch(() => {{}});
-        return;
-      }}
+      // Only capture video/stream URLs when triggered by actual playback or manifest/video response
+      if (isVideoOrStreamUrl(abs) && !isVideoPlay) return;
+      if (isVideoPlay && PREVIEW_NOISE_RE.test(abs)) return;
       const info = addCapturedItem(abs, !!force);
       if (info) {{
         if (window !== window.top) {{
           try {{ window.top.postMessage({{ __admCapture: true, url: info.url }}, '*'); }} catch (_) {{}}
         }}
-        origFetchRef(ENDPOINT + encodeURIComponent(info.url) + hdrQuery()).catch(() => {{}});
+        let q = ENDPOINT + encodeURIComponent(info.url) + hdrQuery();
+        if (extraCt) q += '&ct=' + encodeURIComponent(extraCt);
+        origFetchRef(q).catch(() => {{}});
       }}
     }} catch (_) {{}}
   }}
   if (window === window.top) {{
     window.addEventListener('message', (e) => {{
       try {{
-        if (e && e.data && e.data.__admCapture && e.data.url) {{
-          report(e.data.url, true);
+        if (!e || !e.source || e.origin === 'null') return;
+        if (e.data && e.data.__admCapture === true && typeof e.data.url === 'string') {{
+          report(e.data.url, true, true);
         }}
       }} catch (_) {{}}
     }});
@@ -1306,42 +1932,53 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
   function isMediaContentType(ct) {{
     if (!ct) return false;
     const low = ct.toLowerCase();
-    return low.startsWith('video/') || low.startsWith('audio/') || low.includes('mpegurl') || low.includes('dash+xml');
+    return low.startsWith('video/') || low.startsWith('audio/') || low.includes('mpegurl') || low.includes('dash+xml') || low.includes('application/pdf');
   }}
   function inspectManifestPayload(url, ct, txt) {{
     if (!txt || typeof txt !== 'string') return;
     const head = txt.slice(0, 256);
     if (/^\s*(#EXTM3U|<MPD\b)/i.test(head)) {{
-      report(url, true);
+      report(url, true, true, ct);
       return;
     }}
     if (ct && ct.toLowerCase().includes('json') && txt.length <= 65536) {{
       const matches = txt.match(/https?:\\?\/\\?\/[^\s"'<>\\]+(?:\.m3u8|\.mpd|\.mp4)(?:[^\s"'<>\\]*)/gi);
       if (matches) {{
         for (let i = 0; i < Math.min(matches.length, 8); i++) {{
-          report(matches[i].replace(/\\\//g, '/'), true);
+          report(matches[i].replace(/\\\//g, '/'), true, true);
         }}
       }}
     }}
   }}
   if (!IS_CHALLENGE_PAGE) {{
+    // Block ad popups / redirects via window.open when Shields are active
+    const origWinOpen = window.open;
+    window.open = function(u) {{
+      try {{
+        if (ACTIVE_SHIELDS && (!u || isAd(String(u)))) {{
+          origFetchRef(SHIELD_PING).catch(() => {{}});
+          return null;
+        }}
+      }} catch (_) {{}}
+      return origWinOpen.apply(this, arguments);
+    }};
     const origFetch = window.fetch;
     window.fetch = function(input, init) {{
       const u = typeof input === 'string' ? input : (input instanceof URL ? input.href : input?.url);
       if (u && u.startsWith("http://127.0.0.1:{port}/")) {{
         return origFetch.apply(this, arguments);
       }}
-      if (SHIELDS && u && isAd(u)) {{
+      if (ACTIVE_SHIELDS && u && isAd(u)) {{
         origFetchRef(SHIELD_PING).catch(() => {{}});
         return Promise.reject(new Error("Blocked by ADM Shields"));
       }}
-      report(u, false);
+      report(u, false, false);
       return origFetch.apply(this, arguments).then((res) => {{
         try {{
           const ct = res && res.headers ? (res.headers.get('content-type') || '') : '';
           const resUrl = res.url || u;
           if (isMediaContentType(ct)) {{
-            report(resUrl, true);
+            report(resUrl, true, true, ct);
           }} else if (!ct || /text\/|octet-stream|xml|json/i.test(ct)) {{
             res.clone().text().then((txt) => inspectManifestPayload(resUrl, ct, txt)).catch(() => {{}});
           }}
@@ -1352,14 +1989,14 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
     const origOpen = XMLHttpRequest.prototype.open;
     const origSend = XMLHttpRequest.prototype.send;
     XMLHttpRequest.prototype.open = function(method, u) {{
-      if (SHIELDS && u && isAd(u)) {{
+      if (ACTIVE_SHIELDS && u && isAd(u)) {{
         origFetchRef(SHIELD_PING).catch(() => {{}});
         const args = Array.prototype.slice.call(arguments);
         args[1] = 'about:blank';
         return origOpen.apply(this, args);
       }}
       try {{ this.__admUrl = typeof u === 'string' ? u : (u?.href || ''); }} catch (_) {{}}
-      report(u, false);
+      report(u, false, false);
       return origOpen.apply(this, arguments);
     }};
     XMLHttpRequest.prototype.send = function() {{
@@ -1369,7 +2006,7 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
             const ct = (this.getResponseHeader && this.getResponseHeader('content-type')) || '';
             const resUrl = this.responseURL || this.__admUrl;
             if (isMediaContentType(ct)) {{
-              report(resUrl, true);
+              report(resUrl, true, true, ct);
             }} else if ((!this.responseType || this.responseType === 'text') && typeof this.responseText === 'string') {{
               inspectManifestPayload(resUrl, ct, this.responseText);
             }} else if (this.responseType === 'arraybuffer' && this.response instanceof ArrayBuffer && this.response.byteLength > 0 && this.response.byteLength < 1048576) {{
@@ -1390,7 +2027,7 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
           enumerable: true,
           get: origImgSrc.get,
           set(u) {{
-            if (SHIELDS && typeof u === 'string' && isAd(u)) {{
+            if (ACTIVE_SHIELDS && typeof u === 'string' && isAd(u)) {{
               origFetchRef(SHIELD_PING).catch(() => {{}});
               origImgSrc.set.call(this, 'about:blank');
               return;
@@ -1406,7 +2043,7 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
           enumerable: true,
           get: origIframeSrc.get,
           set(u) {{
-            if (SHIELDS && typeof u === 'string' && isAd(u)) {{
+            if (ACTIVE_SHIELDS && typeof u === 'string' && isAd(u)) {{
               origFetchRef(SHIELD_PING).catch(() => {{}});
               origIframeSrc.set.call(this, 'about:blank');
               return;
@@ -1416,77 +2053,68 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
         }});
       }}
     }} catch (_) {{}}
-    // Hide common ad element selectors via CSS (specific enough to avoid non-ad content)
-    try {{
-      const style = document.createElement('style');
-      style.textContent = `
-        [id*="ad-banner" i], [class*="ad-banner" i],
-        [id*="ad-container" i], [class*="ad-container" i],
-        [id*="ad-unit" i], [class*="ad-unit" i],
-        [id*="ad-slot" i], [class*="ad-slot" i],
-        [id*="ad-placeholder" i], [class*="ad-placeholder" i],
-        [id*="doubleclick" i], [class*="doubleclick" i],
-        [id*="googlesyndication" i], [class*="googlesyndication" i],
-        [id*="taboola" i], [class*="taboola" i],
-        [id*="outbrain" i], [class*="outbrain" i],
-        [id*="amazon-adsystem" i], [class*="amazon-adsystem" i],
-        .ad-banner, .ad-container, .ad-unit, .ad-slot, .ad-placeholder,
-        .adbox, .adslot, .adsbygoogle, .google-ad, .ad-label, .ad-text,
-        .advertisement-banner, .ad-network-banner, .ad-network
-        {{ display: none !important; visibility: hidden !important; }}
-      `;
-      document.documentElement?.appendChild(style);
-    }} catch (_) {{}}
+    // Hide common ad element selectors via CSS when Shields are active
+    if (ACTIVE_SHIELDS) {{
+      try {{
+        const style = document.createElement('style');
+        style.textContent = `
+          [id*="ad-banner" i], [class*="ad-banner" i],
+          [id*="ad-container" i], [class*="ad-container" i],
+          [id*="ad-unit" i], [class*="ad-unit" i],
+          [id*="ad-slot" i], [class*="ad-slot" i],
+          [id*="ad-placeholder" i], [class*="ad-placeholder" i],
+          [id*="doubleclick" i], [class*="doubleclick" i],
+          [id*="googlesyndication" i], [class*="googlesyndication" i],
+          [id*="taboola" i], [class*="taboola" i],
+          [id*="outbrain" i], [class*="outbrain" i],
+          [id*="amazon-adsystem" i], [class*="amazon-adsystem" i],
+          .ad-banner, .ad-container, .ad-unit, .ad-slot, .ad-placeholder,
+          .adbox, .adslot, .adsbygoogle, .google-ad, .ad-label, .ad-text,
+          .advertisement-banner, .ad-network-banner, .ad-network
+          {{ display: none !important; visibility: hidden !important; }}
+        `;
+        document.documentElement?.appendChild(style);
+      }} catch (_) {{}}
+    }}
     try {{
       if (performance.setResourceTimingBufferSize) performance.setResourceTimingBufferSize(1000);
       const po = new PerformanceObserver((list) => {{
         const entries = list.getEntries();
-        for (let i = 0; i < entries.length; i++) report(entries[i].name);
+        for (let i = 0; i < entries.length; i++) report(entries[i].name, false, false);
       }});
       po.observe({{ type: 'resource' }});
     }} catch (_) {{}}
-    // Capture media exactly when a video/audio element starts playing.
-    // This is lightweight, passive, and works for streamed/HLS/DASH media too.
+    // Capture video/audio only when actually played (ignoring tiny muted hover-preview thumbnails)
+    function isRealMediaElement(el) {{
+      if (!el) return false;
+      if (el.tagName === 'AUDIO') return true;
+      try {{
+        const rect = el.getBoundingClientRect();
+        if (el.muted && el.loop && (rect.width < 160 || rect.height < 100)) return false;
+        if (rect.width > 0 && rect.width < 80 && rect.height > 0 && rect.height < 60) return false;
+      }} catch (_) {{}}
+      return true;
+    }}
     try {{
       const origPlay = HTMLMediaElement.prototype.play;
       HTMLMediaElement.prototype.play = function() {{
         try {{
-          report(this.currentSrc || this.src, true);
-          if (this.querySelectorAll) {{
-            this.querySelectorAll('source[src]').forEach((s) => report(s.src, true));
+          if (isRealMediaElement(this)) {{
+            report(this.currentSrc || this.src, true, true);
+            if (this.querySelectorAll) {{
+              this.querySelectorAll('source[src]').forEach((s) => report(s.src, true, true));
+            }}
           }}
         }} catch (_) {{}}
         return origPlay.apply(this, arguments);
       }};
-      const origLoad = HTMLMediaElement.prototype.load;
-      HTMLMediaElement.prototype.load = function() {{
-        try {{
-          report(this.currentSrc || this.src, true);
-          if (this.querySelectorAll) {{
-            this.querySelectorAll('source[src]').forEach((s) => report(s.src, true));
-          }}
-        }} catch (_) {{}}
-        return origLoad.apply(this, arguments);
-      }};
-      const origMediaSrc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
-      if (origMediaSrc && origMediaSrc.set && origMediaSrc.get) {{
-        Object.defineProperty(HTMLMediaElement.prototype, 'src', {{
-          configurable: true,
-          enumerable: true,
-          get: origMediaSrc.get,
-          set(u) {{
-            try {{ report(u, true); }} catch (_) {{}}
-            origMediaSrc.set.call(this, u);
-          }}
-        }});
-      }}
-      ['play', 'playing', 'loadedmetadata', 'loadstart'].forEach((ev) => {{
+      ['play', 'playing'].forEach((ev) => {{
         document.addEventListener(ev, (e) => {{
           const el = e && e.target;
-          if (el && (el.tagName === 'VIDEO' || el.tagName === 'AUDIO')) {{
-            report(el.currentSrc || el.src, true);
+          if (el && (el.tagName === 'VIDEO' || el.tagName === 'AUDIO') && isRealMediaElement(el)) {{
+            report(el.currentSrc || el.src, true, true);
             if (el.querySelectorAll) {{
-              el.querySelectorAll('source[src]').forEach((s) => report(s.src, true));
+              el.querySelectorAll('source[src]').forEach((s) => report(s.src, true, true));
             }}
           }}
         }}, true);
@@ -1497,22 +2125,30 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
     try {{
       if (!data || typeof data !== 'object') return;
       if (data.streamingData) {{
-        (data.streamingData.formats || []).forEach((f) => f && f.url && report(f.url, true));
-        (data.streamingData.adaptiveFormats || []).forEach((f) => f && f.url && report(f.url, true));
+        (data.streamingData.formats || []).forEach((f) => f && f.url && report(f.url, true, true));
+        (data.streamingData.adaptiveFormats || []).forEach((f) => f && f.url && report(f.url, true, true));
       }}
       if (data.captions && data.captions.playerCaptionsTracklistRenderer) {{
-        (data.captions.playerCaptionsTracklistRenderer.captionTracks || []).forEach((c) => c && c.baseUrl && report(c.baseUrl, true));
+        (data.captions.playerCaptionsTracklistRenderer.captionTracks || []).forEach((c) => c && c.baseUrl && report(c.baseUrl, true, false));
       }}
     }} catch (_) {{}}
   }}
   function scanDom(includeLinks) {{
     if (IS_CHALLENGE_PAGE) return;
-    document.querySelectorAll('video, audio, source, track').forEach((el) => {{
-      report(el.currentSrc || el.src || el.href, true);
+    document.querySelectorAll('video, audio').forEach((el) => {{
+      if (!el.paused && !el.ended) {{
+        report(el.currentSrc || el.src, true, true);
+        if (el.querySelectorAll) {{
+          el.querySelectorAll('source[src]').forEach((s) => report(s.src, true, true));
+        }}
+      }}
+    }});
+    document.querySelectorAll('track[src]').forEach((el) => {{
+      report(el.src, true, false);
     }});
     if (includeLinks) {{
       document.querySelectorAll('a[href]').forEach((el) => {{
-        report(el.href, false);
+        report(el.href, false, false);
       }});
     }}
     document.querySelectorAll('iframe[src]').forEach((fr) => {{
@@ -1521,13 +2157,13 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
         const low = abs.toLowerCase();
         if (/^https?:\/\//i.test(abs) && !low.includes('cloudflare.com') && !low.includes('/cdn-cgi/') && !low.includes('recaptcha') && !low.includes('hcaptcha') && !seenFrames.has(abs)) {{
           seenFrames.add(abs);
-          origFetchRef(ENDPOINT + encodeURIComponent(abs) + '&frame=1').catch(() => {{}});
+          origFetchRef(ENDPOINT + encodeURIComponent(abs) + '&frame=1' + hdrQuery()).catch(() => {{}});
         }}
       }} catch (_) {{}}
     }});
     try {{
       const entries = performance.getEntriesByType('resource');
-      entries.forEach((entry) => report(entry.name, false));
+      entries.forEach((entry) => report(entry.name, false, false));
     }} catch (_) {{}}
     scanPlayerData(window.ytInitialPlayerResponse);
   }}
@@ -1595,6 +2231,7 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
         .row {{ display:flex; align-items:center; justify-content:space-between; gap:8px; padding:7px 0; border-bottom:1px solid #222; font-size:12px; color:#e5e5e5; }}
         .row span {{ overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }}
         .dl {{ background:#10b981; color:#fff; border:none; border-radius:6px; padding:5px 10px; font-size:11px; font-weight:700; cursor:pointer; flex-shrink:0; }}
+        .dl.tor {{ background:#9333ea; }}
       </style>
       <div class="wrap">
         <div class="drawer" id="d"></div>
@@ -1602,7 +2239,7 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
           <button id="b" title="Back">←</button>
           <button id="f" title="Forward">→</button>
           <button id="r" title="Reload">↻</button>
-          <input id="u" type="text" placeholder="Search Google or type URL..." />
+          <input id="u" type="text" placeholder="Search Google, type URL, or magnet:?..." />
         </div>
         <div class="pill-dock">
           ${{admBtn}}
@@ -1630,10 +2267,10 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
     function triggerDownload(item, btn) {{
       let target = DL_ENDPOINT + encodeURIComponent(item.url) + hdrQuery();
       if (item.filename) target += '&name=' + encodeURIComponent(item.filename);
-      btn.textContent = 'Queuing...';
+      btn.textContent = item.isTorrent ? 'Adding...' : 'Queuing...';
       origFetchRef(target).then((r) => {{
         if (r.ok || r.status === 204) {{
-          btn.textContent = 'Queued ✓';
+          btn.textContent = item.isTorrent ? 'Added ✓' : 'Queued ✓';
         }} else {{
           btn.textContent = 'Retry';
         }}
@@ -1653,8 +2290,8 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
         const lbl = document.createElement('span');
         lbl.textContent = item.label;
         const btn = document.createElement('button');
-        btn.className = 'dl';
-        btn.textContent = 'Download';
+        btn.className = item.isTorrent ? 'dl tor' : 'dl';
+        btn.textContent = item.isTorrent ? 'Add Torrent' : 'Download';
         btn.onclick = () => triggerDownload(item, btn);
         row.appendChild(lbl);
         row.appendChild(btn);
@@ -1685,6 +2322,10 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
         const v = u.value.trim();
         if (!v) return;
         nav.classList.remove('open');
+        if (/^magnet:\?/i.test(v)) {{
+          origFetchRef(DL_ENDPOINT + encodeURIComponent(v) + hdrQuery()).catch(() => {{}});
+          return;
+        }}
         if (/^https?:\/\//i.test(v)) location.href = v;
         else if (/^[^\s]+\.[^\s]{{2,}}$/.test(v)) location.href = 'https://' + v;
         else location.href = 'https://www.google.com/search?q=' + encodeURIComponent(v);
@@ -1758,6 +2399,10 @@ async fn open_live_browser(
     private_mode: Option<bool>,
     bounds: Option<BrowserBounds>,
 ) -> Result<(), String> {
+    if url.trim().to_ascii_lowercase().starts_with("magnet:?") {
+        add_torrent(app, state, url.trim().to_string()).await?;
+        return Ok(());
+    }
     let target = resolve_search_or_url(&url, "https://www.google.com/search?q=");
     let parsed = validate_download_url(&target).map_err(|e| e.to_string())?;
     let shields = shields_enabled.unwrap_or(true);
@@ -1765,10 +2410,21 @@ async fn open_live_browser(
 
     #[cfg(mobile)]
     {
-        let _ = (incognito, bounds);
+        let _ = bounds;
         state
             .mobile_shields
             .store(shields, std::sync::atomic::Ordering::Relaxed);
+        state
+            .mobile_incognito
+            .store(incognito, std::sync::atomic::Ordering::Relaxed);
+        {
+            let mut guard = state.adblock_config.write().await;
+            if guard.shields_enabled != shields {
+                guard.shields_enabled = shields;
+                save_adblock_config(&state.data_dir, &guard);
+            }
+        }
+        sync_android_bridge_from_state(&state).await;
         let Some(win) = app.get_webview_window("main") else {
             return Err("Main mobile webview is unavailable".into());
         };
@@ -1819,7 +2475,9 @@ async fn open_live_browser(
 
         let port = state.capture_port;
         let token = state.capture_token.clone();
-        let init_js = build_browser_init_js(port, &token, shields, None);
+        let mut cfg = state.adblock_config.read().await.clone();
+        cfg.shields_enabled = shields;
+        let init_js = build_browser_init_js(port, &token, &cfg, None);
 
         let app_nav = app.clone();
         let torrents = Arc::clone(&state.torrents);
@@ -2136,20 +2794,23 @@ pub fn run() {
                 }
             });
 
+            let adblock_cfg = load_adblock_config(&data_dir);
+            let captured_items: Arc<tokio::sync::Mutex<Vec<CapturedMediaItem>>> =
+                Arc::new(tokio::sync::Mutex::new(Vec::new()));
             let capture_token = uuid::Uuid::new_v4().to_string();
             let capture_port = tauri::async_runtime::block_on(start_capture_bridge(
                 app.handle().clone(),
                 capture_token.clone(),
+                Arc::clone(&captured_items),
             ));
 
             if cfg!(target_os = "android") {
-                let bridge_info = serde_json::json!({
-                    "port": capture_port,
-                    "token": capture_token,
-                });
-                let _ = std::fs::write(
-                    data_dir.join("adm_capture_bridge.json"),
-                    bridge_info.to_string(),
+                sync_android_bridge_file_with(
+                    &data_dir,
+                    capture_port,
+                    &capture_token,
+                    false,
+                    &adblock_cfg,
                 );
                 let engine_notify = Arc::clone(&engine);
                 let torrents_notify = Arc::clone(&torrents);
@@ -2256,24 +2917,26 @@ pub fn run() {
                 });
             }
 
+            let initial_shields = adblock_cfg.shields_enabled;
             app.manage(AppState {
                 engine,
                 torrents,
                 default_dest,
+                data_dir,
                 capture_port,
                 capture_token,
                 adm_home_url: std::sync::Mutex::new(None),
-                mobile_shields: std::sync::atomic::AtomicBool::new(true),
+                mobile_shields: std::sync::atomic::AtomicBool::new(initial_shields),
+                mobile_incognito: std::sync::atomic::AtomicBool::new(false),
+                adblock_config: Arc::new(tokio::sync::RwLock::new(adblock_cfg)),
+                captured_items,
                 pending_torrents: Arc::new(tokio::sync::Mutex::new(Vec::new())),
                 pending_next_id: std::sync::atomic::AtomicUsize::new(PENDING_TORRENT_ID_START),
             });
             Ok(())
         })
         .on_page_load(|webview, payload| {
-            if !matches!(
-                payload.event(),
-                tauri::webview::PageLoadEvent::Started | tauri::webview::PageLoadEvent::Finished
-            ) {
+            if payload.event() != tauri::webview::PageLoadEvent::Finished {
                 return;
             }
             if webview.label() != "main" {
@@ -2285,7 +2948,12 @@ pub fn run() {
             }
             let app = webview.app_handle();
             let state = app.state::<AppState>();
-            let shields = state
+            let mut cfg = state
+                .adblock_config
+                .try_read()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            cfg.shields_enabled = state
                 .mobile_shields
                 .load(std::sync::atomic::Ordering::Relaxed);
             let home_url = state
@@ -2297,13 +2965,11 @@ pub fn run() {
             let js = build_browser_init_js(
                 state.capture_port,
                 &state.capture_token,
-                shields,
+                &cfg,
                 Some(&home_url),
             );
             let _ = webview.eval(&js);
-            if payload.event() == tauri::webview::PageLoadEvent::Finished {
-                let _ = app.emit("browser-navigated", url.to_string());
-            }
+            let _ = app.emit("browser-navigated", url.to_string());
         })
         .invoke_handler(tauri::generate_handler![
             create_download,
@@ -2329,6 +2995,15 @@ pub fn run() {
             open_live_browser,
             set_browser_bounds,
             browser_control,
+            get_adblock_state,
+            set_shields_enabled,
+            toggle_site_allowlist,
+            add_custom_ad_domain,
+            remove_custom_ad_domain,
+            reset_adblock_stats,
+            list_captured_media,
+            clear_captured_media,
+            download_captured_item,
             add_torrent,
             list_torrents,
             pause_torrent,

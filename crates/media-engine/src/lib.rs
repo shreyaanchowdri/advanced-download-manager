@@ -220,15 +220,27 @@ fn resolve_url(target: &str, base: &str) -> String {
 
 fn parse_attr(line: &str, key: &str) -> Option<String> {
     let needle = format!("{key}=");
-    let idx = line.find(&needle)?;
-    let rest = &line[idx + needle.len()..];
-    if let Some(stripped) = rest.strip_prefix('"') {
-        let end = stripped.find('"')?;
-        Some(stripped[..end].to_string())
-    } else {
-        let end = rest.find(',').unwrap_or(rest.len());
-        Some(rest[..end].trim().to_string())
+    let mut pos = 0usize;
+    while let Some(rel) = line[pos..].find(&needle) {
+        let idx = pos + rel;
+        let boundary_ok =
+            idx == 0 || matches!(line.as_bytes()[idx - 1], b',' | b':' | b' ' | b'\t' | b';');
+        if boundary_ok {
+            let rest = &line[idx + needle.len()..];
+            if let Some(stripped) = rest.strip_prefix('"') {
+                let end = stripped.find('"')?;
+                return Some(stripped[..end].to_string());
+            } else if let Some(stripped) = rest.strip_prefix('\'') {
+                let end = stripped.find('\'')?;
+                return Some(stripped[..end].to_string());
+            } else {
+                let end = rest.find(',').unwrap_or(rest.len());
+                return Some(rest[..end].trim().to_string());
+            }
+        }
+        pos = idx + 1;
     }
+    None
 }
 
 pub fn parse_hls_manifest(content: &str, base_url: &str) -> MediaAnalysis {
@@ -320,9 +332,57 @@ pub fn parse_hls_manifest(content: &str, base_url: &str) -> MediaAnalysis {
     }
 }
 
+fn count_dash_segments(scope: &str, mpd_xml: &str) -> usize {
+    let seg_urls = scope.split("<SegmentURL").count().saturating_sub(1);
+    if seg_urls > 0 {
+        return seg_urls;
+    }
+    if let Some(tl) = scope.split("<SegmentTimeline>").nth(1) {
+        let tl_end = tl.find("</SegmentTimeline>").unwrap_or(tl.len());
+        let mut count = 0usize;
+        for s_tag in tl[..tl_end].split("<S ").skip(1) {
+            let repeat = extract_xml_attr(s_tag, "r")
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(0)
+                .max(0) as usize;
+            count += 1 + repeat;
+        }
+        if count > 0 {
+            return count;
+        }
+    }
+    if let Some(tmpl_part) = scope.split("<SegmentTemplate").nth(1) {
+        let tag_end = tmpl_part.find('>').unwrap_or(tmpl_part.len());
+        let attrs = &tmpl_part[..tag_end];
+        let timescale = extract_xml_attr(attrs, "timescale")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(1)
+            .max(1);
+        let seg_dur = extract_xml_attr(attrs, "duration")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        if seg_dur > 0 {
+            if let Some(total_secs) = extract_xml_attr(mpd_xml, "mediaPresentationDuration")
+                .and_then(|raw| parse_iso8601_duration_secs(&raw))
+            {
+                return ((total_secs * timescale as f64) / seg_dur as f64)
+                    .ceil()
+                    .max(1.0) as usize;
+            }
+        }
+    }
+    0
+}
+
 pub fn parse_dash_mpd(content: &str, base_url: &str) -> MediaAnalysis {
     let mut qualities = Vec::new();
     let mut audio_tracks = Vec::new();
+    let mut total_segments_count = 0usize;
+
+    let pre_aset = content.split("<AdaptationSet").next().unwrap_or(content);
+    let mpd_base = extract_xml_tag(pre_aset, "BaseURL")
+        .map(|u| resolve_url(&u, base_url))
+        .unwrap_or_else(|| base_url.to_string());
 
     let adaptation_blocks: Vec<&str> = if content.contains("<AdaptationSet") {
         content.split("<AdaptationSet").skip(1).collect()
@@ -336,7 +396,16 @@ pub fn parse_dash_mpd(content: &str, base_url: &str) -> MediaAnalysis {
         let aset_mime = extract_xml_attr(aset_attrs, "mimeType")
             .unwrap_or_default()
             .to_lowercase();
+        let aset_lang = extract_xml_attr(aset_attrs, "lang");
         let aset_body = aset.split("</AdaptationSet>").next().unwrap_or(aset);
+        let aset_pre_rep = aset_body
+            .split("<Representation")
+            .next()
+            .unwrap_or(aset_body);
+        let aset_base = extract_xml_tag(aset_pre_rep, "BaseURL")
+            .map(|u| resolve_url(&u, &mpd_base))
+            .unwrap_or_else(|| mpd_base.clone());
+        let aset_seg_count = count_dash_segments(aset_body, content);
 
         for chunk in aset_body.split("<Representation").skip(1) {
             let tag_end = chunk.find('>').unwrap_or(chunk.len());
@@ -358,10 +427,26 @@ pub fn parse_dash_mpd(content: &str, base_url: &str) -> MediaAnalysis {
             let mime = extract_xml_attr(attrs, "mimeType")
                 .map(|m| m.to_lowercase())
                 .unwrap_or_else(|| aset_mime.clone());
+            let lang = extract_xml_attr(attrs, "lang")
+                .or_else(|| aset_lang.clone())
+                .unwrap_or_else(|| "und".into());
 
-            let direct_url = extract_xml_tag(rep_body, "BaseURL")
-                .map(|u| resolve_url(&u, base_url))
-                .unwrap_or_else(|| base_url.to_string());
+            let rep_base_tag = extract_xml_tag(rep_body, "BaseURL");
+            let direct_url = rep_base_tag
+                .as_ref()
+                .map(|u| resolve_url(u, &aset_base))
+                .unwrap_or_else(|| aset_base.clone());
+
+            let rep_segs = count_dash_segments(rep_body, content);
+            if total_segments_count == 0 {
+                if rep_segs > 0 {
+                    total_segments_count = rep_segs;
+                } else if aset_seg_count > 0 {
+                    total_segments_count = aset_seg_count;
+                } else if rep_base_tag.is_some() {
+                    total_segments_count = 1;
+                }
+            }
 
             if width.is_some() || height.is_some() || mime.starts_with("video") {
                 let label = match (height, bw) {
@@ -386,7 +471,7 @@ pub fn parse_dash_mpd(content: &str, base_url: &str) -> MediaAnalysis {
                         bw.map(|b| format!("{} kbps", b / 1000))
                             .unwrap_or_else(|| "track".into())
                     ),
-                    language: "und".into(),
+                    language: lang,
                     url: Some(direct_url),
                 });
             }
@@ -416,23 +501,26 @@ pub fn parse_dash_mpd(content: &str, base_url: &str) -> MediaAnalysis {
         master_url: base_url.to_string(),
         qualities,
         audio_tracks,
-        segments_count: 0,
+        segments_count: total_segments_count,
         protection: inspect_manifest_protection(content),
     }
 }
 
 fn extract_xml_attr(attrs: &str, key: &str) -> Option<String> {
-    let needle = format!("{key}=\"");
-    let mut pos = 0usize;
-    while let Some(rel) = attrs[pos..].find(&needle) {
-        let idx = pos + rel;
-        let boundary_ok = idx == 0 || attrs.as_bytes()[idx - 1].is_ascii_whitespace();
-        if boundary_ok {
-            let start = idx + needle.len();
-            let end = attrs[start..].find('"')?;
-            return Some(attrs[start..start + end].to_string());
+    for quote in ['"', '\''] {
+        let needle = format!("{key}={quote}");
+        let mut pos = 0usize;
+        while let Some(rel) = attrs[pos..].find(&needle) {
+            let idx = pos + rel;
+            let boundary_ok = idx == 0 || attrs.as_bytes()[idx - 1].is_ascii_whitespace();
+            if boundary_ok {
+                let start = idx + needle.len();
+                if let Some(end) = attrs[start..].find(quote) {
+                    return Some(attrs[start..start + end].to_string());
+                }
+            }
+            pos = idx + 1;
         }
-        pos = idx + 1;
     }
     None
 }
@@ -446,9 +534,60 @@ fn extract_xml_tag(body: &str, tag: &str) -> Option<String> {
     Some(body[gt..end].trim().to_string())
 }
 
+async fn fetch_text_with_headers(
+    client: &NetworkClient,
+    url: &str,
+    headers: Option<&std::collections::HashMap<String, String>>,
+) -> Result<String, MediaError> {
+    if let Some(hdrs) = headers.filter(|h| !h.is_empty()) {
+        let resp = client.get_range_with_headers(url, None, Some(hdrs)).await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(MediaError::Ffmpeg(format!(
+                "HTTP {status} fetching media manifest"
+            )));
+        }
+        return resp
+            .text()
+            .await
+            .map_err(|e| MediaError::Ffmpeg(e.to_string()));
+    }
+    Ok(client.get_text(url).await?)
+}
+
+async fn fetch_bytes_with_headers(
+    client: &NetworkClient,
+    url: &str,
+    headers: Option<&std::collections::HashMap<String, String>>,
+) -> Result<Vec<u8>, MediaError> {
+    if let Some(hdrs) = headers.filter(|h| !h.is_empty()) {
+        let resp = client.get_range_with_headers(url, None, Some(hdrs)).await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(MediaError::Ffmpeg(format!(
+                "HTTP {status} fetching media bytes"
+            )));
+        }
+        return resp
+            .bytes()
+            .await
+            .map(|b| b.to_vec())
+            .map_err(|e| MediaError::Ffmpeg(e.to_string()));
+    }
+    Ok(client.get_bytes(url).await?)
+}
+
 pub async fn analyze_media_url(
     client: &NetworkClient,
     url: &str,
+) -> Result<MediaAnalysis, MediaError> {
+    analyze_media_url_with_headers(client, url, None).await
+}
+
+pub async fn analyze_media_url_with_headers(
+    client: &NetworkClient,
+    url: &str,
+    headers: Option<&std::collections::HashMap<String, String>>,
 ) -> Result<MediaAnalysis, MediaError> {
     let kind = classify_url(url, None);
     if matches!(
@@ -478,7 +617,7 @@ pub async fn analyze_media_url(
         });
     }
 
-    let text = client.get_text(url).await?;
+    let text = fetch_text_with_headers(client, url, headers).await?;
     if text.contains("#EXTM3U") {
         return Ok(parse_hls_manifest(&text, url));
     }
@@ -581,9 +720,9 @@ pub fn scan_page_links(html: &str, base_url: &str) -> Vec<ScannedLink> {
         }
     }
 
-    // Also scan inline JSON/JS strings (including escaped https:\/\/ URLs)
+    // Also scan inline JSON/JS strings (including escaped https:\/\/ URLs and magnet:? links)
     let normalized = html.replace("\\/", "/");
-    for scheme in ["https://", "http://"] {
+    for scheme in ["https://", "http://", "magnet:?"] {
         for part in normalized.split(scheme).skip(1) {
             let end = part
                 .find(|c: char| {
@@ -724,6 +863,24 @@ pub async fn download_and_mux_with_ffmpeg(
     output_path: &Path,
     protection_status: ProtectionStatus,
 ) -> Result<(), MediaError> {
+    download_and_mux_with_ffmpeg_with_headers(
+        video_url,
+        audio_url,
+        output_path,
+        protection_status,
+        None,
+    )
+    .await
+}
+
+/// Downloads an unencrypted HLS/DASH stream or muxes separate video+audio via FFmpeg with HTTP headers.
+pub async fn download_and_mux_with_ffmpeg_with_headers(
+    video_url: &str,
+    audio_url: Option<&str>,
+    output_path: &Path,
+    protection_status: ProtectionStatus,
+    headers: Option<&std::collections::HashMap<String, String>>,
+) -> Result<(), MediaError> {
     if matches!(
         protection_status,
         ProtectionStatus::DrmProtectedMedia | ProtectionStatus::EncryptedMedia
@@ -740,7 +897,7 @@ pub async fn download_and_mux_with_ffmpeg(
 
     #[cfg(target_os = "android")]
     {
-        let _ = (video_url, audio_url, output_path);
+        let _ = (video_url, audio_url, output_path, headers);
         return Err(MediaError::Ffmpeg(
             "FFmpeg CLI muxing is available on desktop (Windows/Linux/macOS); Android requires bundled FFmpegKit.".into(),
         ));
@@ -753,9 +910,30 @@ pub async fn download_and_mux_with_ffmpeg(
         } else {
             "ffmpeg"
         };
+        let mut user_agent: Option<String> = None;
+        let mut header_lines = String::new();
+        if let Some(hdrs) = headers {
+            for (k, v) in hdrs {
+                if k.eq_ignore_ascii_case("user-agent") {
+                    user_agent = Some(v.clone());
+                } else if !v.is_empty() {
+                    header_lines.push_str(k);
+                    header_lines.push_str(": ");
+                    header_lines.push_str(v);
+                    header_lines.push_str("\r\n");
+                }
+            }
+        }
+
         let mut cmd = Command::new(ffmpeg_bin);
+        cmd.arg("-y");
+        if let Some(ua) = &user_agent {
+            cmd.args(["-user_agent", ua]);
+        }
+        if !header_lines.is_empty() {
+            cmd.args(["-headers", &header_lines]);
+        }
         cmd.args([
-            "-y",
             "-http_persistent",
             "1",
             "-multiple_requests",
@@ -764,6 +942,12 @@ pub async fn download_and_mux_with_ffmpeg(
             video_url,
         ]);
         if let Some(aud) = audio_url {
+            if let Some(ua) = &user_agent {
+                cmd.args(["-user_agent", ua]);
+            }
+            if !header_lines.is_empty() {
+                cmd.args(["-headers", &header_lines]);
+            }
             cmd.args([
                 "-http_persistent",
                 "1",
@@ -838,12 +1022,52 @@ struct HlsKeySpec {
     explicit_iv: Option<[u8; 16]>,
 }
 
+type ByteRange = (u64, Option<u64>);
+type HlsInitMap = (String, Option<ByteRange>);
+
+fn parse_hls_byterange(raw: &str, prev_end: &mut u64) -> Option<ByteRange> {
+    let mut parts = raw.trim().split('@');
+    let len = parts.next()?.parse::<u64>().ok()?;
+    let offset = parts
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(*prev_end);
+    if len == 0 {
+        return None;
+    }
+    let end = offset + len - 1;
+    *prev_end = end + 1;
+    Some((offset, Some(end)))
+}
+
+fn parse_hls_map_tag(map_attrs: &str, base_url: &str) -> Option<HlsInitMap> {
+    let uri = parse_attr(map_attrs, "URI")?;
+    let mut dummy_prev = 0u64;
+    let br = parse_attr(map_attrs, "BYTERANGE")
+        .and_then(|raw| parse_hls_byterange(&raw, &mut dummy_prev));
+    Some((resolve_url(&uri, base_url), br))
+}
+
 /// Pure-Rust HLS (.m3u8) segment downloader (supports unencrypted and AES-128 clear-key streams)
 /// that works on Android and Desktop without FFmpeg.
 pub async fn download_hls_to_file<F>(
     client: &NetworkClient,
     m3u8_url: &str,
     output_path: &Path,
+    on_progress: F,
+) -> Result<u64, MediaError>
+where
+    F: FnMut(u64, usize, usize),
+{
+    download_hls_to_file_with_headers(client, m3u8_url, output_path, None, on_progress).await
+}
+
+/// Pure-Rust HLS (.m3u8) segment downloader with custom HTTP headers (`Referer`, `Origin`, `Cookie`, `User-Agent`).
+pub async fn download_hls_to_file_with_headers<F>(
+    client: &NetworkClient,
+    m3u8_url: &str,
+    output_path: &Path,
+    headers: Option<&std::collections::HashMap<String, String>>,
     mut on_progress: F,
 ) -> Result<u64, MediaError>
 where
@@ -853,8 +1077,7 @@ where
     use tokio::io::AsyncWriteExt;
 
     let mut playlist_url = m3u8_url.to_string();
-    let mut text = client
-        .get_text(&playlist_url)
+    let mut text = fetch_text_with_headers(client, &playlist_url, headers)
         .await
         .map_err(|e| MediaError::Ffmpeg(e.to_string()))?;
 
@@ -877,8 +1100,7 @@ where
             .max_by_key(|q| q.bandwidth.unwrap_or(0))
         {
             playlist_url = best.url.clone();
-            text = client
-                .get_text(&playlist_url)
+            text = fetch_text_with_headers(client, &playlist_url, headers)
                 .await
                 .map_err(|e| MediaError::Ffmpeg(e.to_string()))?;
             let variant_prot = inspect_manifest_protection(&text);
@@ -895,14 +1117,14 @@ where
         url: String,
         seq: u64,
         key: Option<HlsKeySpec>,
-        init_uri: Option<String>,
-        byte_range: Option<(u64, Option<u64>)>,
+        init: Option<HlsInitMap>,
+        byte_range: Option<ByteRange>,
     }
 
     let mut media_sequence: u64 = 0;
     let mut current_key: Option<HlsKeySpec> = None;
-    let mut current_init: Option<String> = None;
-    let mut next_byterange: Option<(u64, Option<u64>)> = None;
+    let mut current_init: Option<HlsInitMap> = None;
+    let mut next_byterange: Option<ByteRange> = None;
     let mut prev_range_end: u64 = 0;
     let mut segments: Vec<HlsSeg> = Vec::new();
     let mut seg_idx: u64 = 0;
@@ -940,23 +1162,14 @@ where
             continue;
         }
         if let Some(map_attrs) = line.strip_prefix("#EXT-X-MAP:") {
-            if let Some(uri) = parse_attr(map_attrs, "URI") {
-                current_init = Some(resolve_url(&uri, &playlist_url));
+            if let Some(parsed_map) = parse_hls_map_tag(map_attrs, &playlist_url) {
+                current_init = Some(parsed_map);
             }
             continue;
         }
         if let Some(br) = line.strip_prefix("#EXT-X-BYTERANGE:") {
-            let mut parts = br.trim().split('@');
-            if let Some(len) = parts.next().and_then(|s| s.parse::<u64>().ok()) {
-                let offset = parts
-                    .next()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(prev_range_end);
-                if len > 0 {
-                    let end = offset + len - 1;
-                    prev_range_end = end + 1;
-                    next_byterange = Some((offset, Some(end)));
-                }
+            if let Some(range) = parse_hls_byterange(br, &mut prev_range_end) {
+                next_byterange = Some(range);
             }
             continue;
         }
@@ -967,7 +1180,7 @@ where
             url: resolve_url(line, &playlist_url),
             seq: media_sequence + seg_idx,
             key: current_key.clone(),
-            init_uri: current_init.clone(),
+            init: current_init.clone(),
             byte_range: next_byterange.take(),
         });
         seg_idx += 1;
@@ -984,8 +1197,7 @@ where
     for seg in &segments {
         if let Some(spec) = &seg.key {
             if !key_cache.contains_key(&spec.key_uri) {
-                let key_bytes = client
-                    .get_bytes(&spec.key_uri)
+                let key_bytes = fetch_bytes_with_headers(client, &spec.key_uri, headers)
                     .await
                     .map_err(|e| MediaError::Ffmpeg(format!("Failed to fetch HLS key: {e}")))?;
                 let key_arr: [u8; 16] = key_bytes.as_slice().try_into().map_err(|_| {
@@ -1002,84 +1214,108 @@ where
     if let Some(parent) = output_path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
-    let raw_file = tokio::fs::File::create(output_path).await?;
-    let mut file = tokio::io::BufWriter::with_capacity(1024 * 1024, raw_file);
-    let mut total_bytes: u64 = 0;
 
-    let total_segs = segments.len();
-    let mut done_segs = 0usize;
-    let mut last_written_init: Option<String> = None;
+    let hdrs_owned = headers.cloned();
+    let res: Result<u64, MediaError> = async {
+        let raw_file = tokio::fs::File::create(output_path).await?;
+        let mut file = tokio::io::BufWriter::with_capacity(1024 * 1024, raw_file);
+        let mut total_bytes: u64 = 0;
 
-    for chunk in segments.chunks(12) {
-        let mut set = tokio::task::JoinSet::new();
-        for (idx, seg) in chunk.iter().enumerate() {
-            let c = client.clone();
-            let u = seg.url.clone();
-            let seq = seg.seq;
-            let br = seg.byte_range;
-            let key_and_iv = seg.key.as_ref().and_then(|spec| {
-                key_cache.get(&spec.key_uri).map(|k| {
-                    let iv = spec.explicit_iv.unwrap_or_else(|| {
-                        let mut arr = [0u8; 16];
-                        arr[8..16].copy_from_slice(&seq.to_be_bytes());
-                        arr
-                    });
-                    (*k, iv)
-                })
-            });
-            set.spawn(async move {
-                let res = if let Some(range) = br {
-                    match c.get_range(&u, Some(range)).await {
-                        Ok(r) if r.status().is_success() => r
-                            .bytes()
-                            .await
-                            .map(|b| b.to_vec())
-                            .map_err(|e| MediaError::Ffmpeg(e.to_string())),
-                        Ok(r) => Err(MediaError::Ffmpeg(format!(
-                            "HTTP {} fetching HLS byte-range segment",
-                            r.status()
-                        ))),
-                        Err(e) => Err(MediaError::Ffmpeg(e.to_string())),
+        let total_segs = segments.len();
+        let mut done_segs = 0usize;
+        let mut last_written_init: Option<HlsInitMap> = None;
+
+        for chunk in segments.chunks(12) {
+            let mut set = tokio::task::JoinSet::new();
+            for (idx, seg) in chunk.iter().enumerate() {
+                let c = client.clone();
+                let u = seg.url.clone();
+                let seq = seg.seq;
+                let br = seg.byte_range;
+                let h = hdrs_owned.clone();
+                let key_and_iv = seg.key.as_ref().and_then(|spec| {
+                    key_cache.get(&spec.key_uri).map(|k| {
+                        let iv = spec.explicit_iv.unwrap_or_else(|| {
+                            let mut arr = [0u8; 16];
+                            arr[8..16].copy_from_slice(&seq.to_be_bytes());
+                            arr
+                        });
+                        (*k, iv)
+                    })
+                });
+                set.spawn(async move {
+                    let res = if let Some(range) = br {
+                        match c.get_range_with_headers(&u, Some(range), h.as_ref()).await {
+                            Ok(r) if r.status().as_u16() == 206 => r
+                                .bytes()
+                                .await
+                                .map(|b| b.to_vec())
+                                .map_err(|e| MediaError::Ffmpeg(e.to_string())),
+                            Ok(r) => Err(MediaError::Ffmpeg(format!(
+                                "HTTP {} fetching HLS byte-range segment (expected 206 Partial Content)",
+                                r.status()
+                            ))),
+                            Err(e) => Err(MediaError::Ffmpeg(e.to_string())),
+                        }
+                    } else {
+                        fetch_bytes_with_headers(&c, &u, h.as_ref()).await
+                    };
+                    let decrypted = match (res, key_and_iv) {
+                        (Ok(raw), Some((key, iv))) => decrypt_aes128_cbc(&raw, &key, &iv),
+                        (other, _) => other,
+                    };
+                    (idx, decrypted)
+                });
+            }
+            let mut ordered: Vec<Option<Vec<u8>>> = vec![None; chunk.len()];
+            while let Some(res) = set.join_next().await {
+                let (idx, data) = res.map_err(|e| MediaError::Ffmpeg(e.to_string()))?;
+                ordered[idx] = Some(data?);
+            }
+            for (idx, bytes_opt) in ordered.into_iter().enumerate() {
+                if let Some(init_spec) = &chunk[idx].init {
+                    if last_written_init.as_ref() != Some(init_spec) {
+                        let init_bytes = if let Some(range) = init_spec.1 {
+                            let resp = client
+                                .get_range_with_headers(&init_spec.0, Some(range), hdrs_owned.as_ref())
+                                .await
+                                .map_err(|e| MediaError::Ffmpeg(e.to_string()))?;
+                            if resp.status().as_u16() != 206 {
+                                return Err(MediaError::Ffmpeg(format!(
+                                    "HTTP {} fetching HLS init map byte-range (expected 206)",
+                                    resp.status()
+                                )));
+                            }
+                            resp.bytes()
+                                .await
+                                .map(|b| b.to_vec())
+                                .map_err(|e| MediaError::Ffmpeg(e.to_string()))?
+                        } else {
+                            fetch_bytes_with_headers(client, &init_spec.0, hdrs_owned.as_ref())
+                                .await?
+                        };
+                        total_bytes += init_bytes.len() as u64;
+                        file.write_all(&init_bytes).await?;
+                        last_written_init = Some(init_spec.clone());
                     }
-                } else {
-                    c.get_bytes(&u)
-                        .await
-                        .map_err(|e| MediaError::Ffmpeg(e.to_string()))
-                };
-                let decrypted = match (res, key_and_iv) {
-                    (Ok(raw), Some((key, iv))) => decrypt_aes128_cbc(&raw, &key, &iv),
-                    (other, _) => other,
-                };
-                (idx, decrypted)
-            });
-        }
-        let mut ordered: Vec<Option<Vec<u8>>> = vec![None; chunk.len()];
-        while let Some(res) = set.join_next().await {
-            let (idx, data) = res.map_err(|e| MediaError::Ffmpeg(e.to_string()))?;
-            ordered[idx] = Some(data?);
-        }
-        for (idx, bytes_opt) in ordered.into_iter().enumerate() {
-            if let Some(init_u) = &chunk[idx].init_uri {
-                if last_written_init.as_ref() != Some(init_u) {
-                    let init_bytes = client
-                        .get_bytes(init_u)
-                        .await
-                        .map_err(|e| MediaError::Ffmpeg(e.to_string()))?;
-                    total_bytes += init_bytes.len() as u64;
-                    file.write_all(&init_bytes).await?;
-                    last_written_init = Some(init_u.clone());
+                }
+                if let Some(bytes) = bytes_opt {
+                    total_bytes += bytes.len() as u64;
+                    file.write_all(&bytes).await?;
+                    done_segs += 1;
+                    on_progress(total_bytes, done_segs, total_segs);
                 }
             }
-            if let Some(bytes) = bytes_opt {
-                total_bytes += bytes.len() as u64;
-                file.write_all(&bytes).await?;
-                done_segs += 1;
-                on_progress(total_bytes, done_segs, total_segs);
-            }
         }
+        file.flush().await?;
+        Ok(total_bytes)
     }
-    file.flush().await?;
-    Ok(total_bytes)
+    .await;
+
+    if res.is_err() {
+        let _ = tokio::fs::remove_file(output_path).await;
+    }
+    res
 }
 
 fn expand_dash_fmt_token(out: &mut String, prefix: &str, value: u64) {
@@ -1155,11 +1391,33 @@ fn extract_dash_segment_urls(
     mpd_xml: &str,
     mpd_url: &str,
 ) -> Result<(Option<String>, Vec<String>), MediaError> {
+    extract_dash_track_segment_urls(mpd_xml, mpd_url, false)
+}
+
+#[allow(dead_code)]
+fn extract_dash_audio_segment_urls(
+    mpd_xml: &str,
+    mpd_url: &str,
+) -> Result<(Option<String>, Vec<String>), MediaError> {
+    extract_dash_track_segment_urls(mpd_xml, mpd_url, true)
+}
+
+fn extract_dash_track_segment_urls(
+    mpd_xml: &str,
+    mpd_url: &str,
+    want_audio: bool,
+) -> Result<(Option<String>, Vec<String>), MediaError> {
     let mut best_bw: u64 = 0;
     let mut best_rep_id = String::new();
     let mut best_rep_body = String::new();
     let mut best_aset_body = String::new();
-    let mut found_video = false;
+    let mut best_base_url = mpd_url.to_string();
+    let mut found_target = false;
+
+    let pre_aset = mpd_xml.split("<AdaptationSet").next().unwrap_or(mpd_xml);
+    let mpd_base = extract_xml_tag(pre_aset, "BaseURL")
+        .map(|u| resolve_url(&u, mpd_url))
+        .unwrap_or_else(|| mpd_url.to_string());
 
     let adaptation_blocks: Vec<&str> = if mpd_xml.contains("<AdaptationSet") {
         mpd_xml.split("<AdaptationSet").skip(1).collect()
@@ -1174,6 +1432,13 @@ fn extract_dash_segment_urls(
             .unwrap_or_default()
             .to_lowercase();
         let aset_body = aset.split("</AdaptationSet>").next().unwrap_or(aset);
+        let aset_pre_rep = aset_body
+            .split("<Representation")
+            .next()
+            .unwrap_or(aset_body);
+        let aset_base = extract_xml_tag(aset_pre_rep, "BaseURL")
+            .map(|u| resolve_url(&u, &mpd_base))
+            .unwrap_or_else(|| mpd_base.clone());
 
         for chunk in aset_body.split("<Representation").skip(1) {
             let tag_end = chunk.find('>').unwrap_or(chunk.len());
@@ -1193,28 +1458,40 @@ fn extract_dash_segment_urls(
             let is_video = mime.starts_with("video")
                 || extract_xml_attr(attrs, "width").is_some()
                 || extract_xml_attr(attrs, "height").is_some();
-            if found_video && !is_video {
+            let is_audio = mime.starts_with("audio");
+            let matches_target = if want_audio { is_audio } else { is_video };
+            if want_audio && !is_audio {
+                continue;
+            }
+            if !want_audio && found_target && !is_video {
                 continue;
             }
             let bw = extract_xml_attr(attrs, "bandwidth")
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(0);
-            if (!found_video && is_video)
-                || (is_video == found_video && (bw >= best_bw || best_rep_id.is_empty()))
+            if (!found_target && matches_target)
+                || (matches_target == found_target && (bw >= best_bw || best_rep_id.is_empty()))
             {
-                found_video = is_video;
+                found_target = matches_target;
                 best_bw = bw;
                 best_rep_id = extract_xml_attr(attrs, "id").unwrap_or_else(|| "0".into());
                 best_rep_body = rep_body.to_string();
                 best_aset_body = aset_body.to_string();
+                best_base_url = aset_base.clone();
             }
         }
+    }
+
+    if want_audio && !found_target {
+        return Err(MediaError::Ffmpeg(
+            "No audio AdaptationSet found in DASH MPD".into(),
+        ));
     }
 
     // 1. Direct <BaseURL> inside the best <Representation>
     if let Some(base) = extract_xml_tag(&best_rep_body, "BaseURL") {
         if !best_rep_body.contains("<SegmentList") && !best_rep_body.contains("<SegmentTemplate") {
-            return Ok((None, vec![resolve_url(&base, mpd_url)]));
+            return Ok((None, vec![resolve_url(&base, &best_base_url)]));
         }
     }
 
@@ -1231,11 +1508,11 @@ fn extract_dash_segment_urls(
             .split("<Initialization")
             .nth(1)
             .and_then(|s| extract_xml_attr(s, "sourceURL"))
-            .map(|u| resolve_url(&u, mpd_url));
+            .map(|u| resolve_url(&u, &best_base_url));
         let mut segs = Vec::new();
         for seg_part in list_scope.split("<SegmentURL").skip(1) {
             if let Some(media) = extract_xml_attr(seg_part, "media") {
-                segs.push(resolve_url(&media, mpd_url));
+                segs.push(resolve_url(&media, &best_base_url));
             }
         }
         if !segs.is_empty() {
@@ -1261,7 +1538,7 @@ fn extract_dash_segment_urls(
         let init = extract_xml_attr(attrs, "initialization").map(|t| {
             resolve_url(
                 &expand_dash_template(&t, &best_rep_id, 0, 0, best_bw),
-                mpd_url,
+                &best_base_url,
             )
         });
         let media_tmpl = extract_xml_attr(attrs, "media").ok_or_else(|| {
@@ -1290,7 +1567,7 @@ fn extract_dash_segment_urls(
                 for _ in 0..=repeat {
                     let expanded =
                         expand_dash_template(&media_tmpl, &best_rep_id, cur_num, cur_time, best_bw);
-                    segs.push(resolve_url(&expanded, mpd_url));
+                    segs.push(resolve_url(&expanded, &best_base_url));
                     cur_num += 1;
                     cur_time = cur_time.saturating_add(d);
                 }
@@ -1310,7 +1587,11 @@ fn extract_dash_segment_urls(
         if seg_dur > 0 {
             let total_secs = extract_xml_attr(mpd_xml, "mediaPresentationDuration")
                 .and_then(|raw| parse_iso8601_duration_secs(&raw))
-                .unwrap_or(60.0);
+                .ok_or_else(|| {
+                    MediaError::Ffmpeg(
+                        "DASH SegmentTemplate missing mediaPresentationDuration".into(),
+                    )
+                })?;
             let count = ((total_secs * timescale as f64) / seg_dur as f64)
                 .ceil()
                 .max(1.0) as u64;
@@ -1320,7 +1601,7 @@ fn extract_dash_segment_urls(
                     let time = i.saturating_mul(seg_dur);
                     let expanded =
                         expand_dash_template(&media_tmpl, &best_rep_id, num, time, best_bw);
-                    resolve_url(&expanded, mpd_url)
+                    resolve_url(&expanded, &best_base_url)
                 })
                 .collect();
             return Ok((init, segs));
@@ -1337,6 +1618,20 @@ pub async fn download_dash_to_file<F>(
     client: &NetworkClient,
     mpd_url: &str,
     output_path: &Path,
+    on_progress: F,
+) -> Result<u64, MediaError>
+where
+    F: FnMut(u64, usize, usize),
+{
+    download_dash_to_file_with_headers(client, mpd_url, output_path, None, on_progress).await
+}
+
+/// Pure-Rust DASH (.mpd) segment downloader with custom HTTP headers.
+pub async fn download_dash_to_file_with_headers<F>(
+    client: &NetworkClient,
+    mpd_url: &str,
+    output_path: &Path,
+    headers: Option<&std::collections::HashMap<String, String>>,
     mut on_progress: F,
 ) -> Result<u64, MediaError>
 where
@@ -1344,8 +1639,7 @@ where
 {
     use tokio::io::AsyncWriteExt;
 
-    let text = client
-        .get_text(mpd_url)
+    let text = fetch_text_with_headers(client, mpd_url, headers)
         .await
         .map_err(|e| MediaError::Ffmpeg(e.to_string()))?;
     let parsed = parse_dash_mpd(&text, mpd_url);
@@ -1363,51 +1657,113 @@ where
     if let Some(parent) = output_path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
-    let raw_file = tokio::fs::File::create(output_path).await?;
-    let mut file = tokio::io::BufWriter::with_capacity(1024 * 1024, raw_file);
-    let mut total_bytes: u64 = 0;
 
-    if let Some(init) = init_uri {
-        let bytes = client
-            .get_bytes(&init)
-            .await
-            .map_err(|e| MediaError::Ffmpeg(e.to_string()))?;
-        total_bytes += bytes.len() as u64;
-        file.write_all(&bytes).await?;
-    }
+    let hdrs_owned = headers.cloned();
+    let res: Result<u64, MediaError> = async {
+        let raw_file = tokio::fs::File::create(output_path).await?;
+        let mut file = tokio::io::BufWriter::with_capacity(1024 * 1024, raw_file);
+        let mut total_bytes: u64 = 0;
 
-    let total_segs = segments.len();
-    let mut done_segs = 0usize;
-    for chunk in segments.chunks(12) {
-        let mut set = tokio::task::JoinSet::new();
-        for (idx, seg_url) in chunk.iter().enumerate() {
-            let c = client.clone();
-            let u = seg_url.clone();
-            set.spawn(async move {
-                let b = c.get_bytes(&u).await;
-                (idx, b)
-            });
-        }
-        let mut ordered: Vec<Option<Vec<u8>>> = vec![None; chunk.len()];
-        while let Some(res) = set.join_next().await {
-            let (idx, data) = res.map_err(|e| MediaError::Ffmpeg(e.to_string()))?;
-            let bytes = data.map_err(|e| MediaError::Ffmpeg(e.to_string()))?;
-            ordered[idx] = Some(bytes);
-        }
-        for bytes in ordered.into_iter().flatten() {
+        if let Some(init) = init_uri {
+            let bytes = fetch_bytes_with_headers(client, &init, hdrs_owned.as_ref()).await?;
             total_bytes += bytes.len() as u64;
             file.write_all(&bytes).await?;
-            done_segs += 1;
-            on_progress(total_bytes, done_segs, total_segs);
         }
+
+        let total_segs = segments.len();
+        let mut done_segs = 0usize;
+        for chunk in segments.chunks(12) {
+            let mut set = tokio::task::JoinSet::new();
+            for (idx, seg_url) in chunk.iter().enumerate() {
+                let c = client.clone();
+                let u = seg_url.clone();
+                let h = hdrs_owned.clone();
+                set.spawn(async move {
+                    let b = fetch_bytes_with_headers(&c, &u, h.as_ref()).await;
+                    (idx, b)
+                });
+            }
+            let mut ordered: Vec<Option<Vec<u8>>> = vec![None; chunk.len()];
+            while let Some(res) = set.join_next().await {
+                let (idx, data) = res.map_err(|e| MediaError::Ffmpeg(e.to_string()))?;
+                ordered[idx] = Some(data?);
+            }
+            for bytes in ordered.into_iter().flatten() {
+                total_bytes += bytes.len() as u64;
+                file.write_all(&bytes).await?;
+                done_segs += 1;
+                on_progress(total_bytes, done_segs, total_segs);
+            }
+        }
+        file.flush().await?;
+        Ok(total_bytes)
     }
-    file.flush().await?;
-    Ok(total_bytes)
+    .await;
+
+    if res.is_err() {
+        let _ = tokio::fs::remove_file(output_path).await;
+    }
+    res
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_attr_does_not_match_average_bandwidth() {
+        let line =
+            r#"#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=1200000,BANDWIDTH=2500000,RESOLUTION=1280x720"#;
+        assert_eq!(parse_attr(line, "BANDWIDTH").as_deref(), Some("2500000"));
+        assert_eq!(
+            parse_attr(line, "AVERAGE-BANDWIDTH").as_deref(),
+            Some("1200000")
+        );
+    }
+
+    #[test]
+    fn parse_dash_mpd_handles_inherited_baseurl_single_quotes_lang_and_segments_count() {
+        let mpd = r#"<MPD mediaPresentationDuration='PT20S'>
+  <BaseURL>https://cdn.example.com/media/</BaseURL>
+  <Period>
+    <AdaptationSet mimeType='video/mp4'>
+      <BaseURL>video/</BaseURL>
+      <Representation id='v1' width='1920' height='1080' bandwidth='4000000'>
+        <SegmentTemplate timescale='1000' duration='4000' initialization='init.mp4' media='seg_$Number$.m4s'/>
+      </Representation>
+    </AdaptationSet>
+    <AdaptationSet mimeType='audio/mp4' lang='hi'>
+      <Representation id='a1' bandwidth='128000'>
+        <BaseURL>audio_hi.mp4</BaseURL>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+        let parsed = parse_dash_mpd(mpd, "https://example.com/manifest.mpd");
+        assert_eq!(parsed.qualities[0].height, Some(1080));
+        assert_eq!(
+            parsed.qualities[0].url,
+            "https://cdn.example.com/media/video/"
+        );
+        assert_eq!(parsed.audio_tracks.len(), 1);
+        assert_eq!(parsed.audio_tracks[0].language, "hi");
+        assert_eq!(
+            parsed.audio_tracks[0].url.as_deref(),
+            Some("https://cdn.example.com/media/audio_hi.mp4")
+        );
+        assert_eq!(parsed.segments_count, 5);
+    }
+
+    #[test]
+    fn parses_ext_x_map_byterange() {
+        let (uri, range) = parse_hls_map_tag(
+            r#"URI="init.mp4",BYTERANGE="720@128""#,
+            "https://cdn.example.com/v/prog.m3u8",
+        )
+        .expect("should parse map tag");
+        assert_eq!(uri, "https://cdn.example.com/v/init.mp4");
+        assert_eq!(range, Some((128, Some(847))));
+    }
 
     #[test]
     fn parses_hls_master_qualities_and_audio() {
