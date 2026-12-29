@@ -885,12 +885,15 @@ class MainActivity : TauriActivity() {
     val low = url.lowercase()
     if (!low.startsWith("http://") && !low.startsWith("https://")) return false
     if (low.contains("127.0.0.1") || low.contains("tauri.localhost")) return false
+    if (isAdUrl(url)) return false
     if (Regex("\\.(css|woff2?|ttf|eot|otf|svg|ico|gif|wasm|ts|m4s|m4f)(\\?|$)").containsMatchIn(low)) return false
     if (Regex("(preview|thumb|thumbnail|teaser|ad_clip|vast|vmap)").containsMatchIn(low)) return false
     val acc = accept?.lowercase() ?: ""
     if (acc.contains("video/") || acc.contains("audio/") || acc.contains("mpegurl") || acc.contains("dash+xml")) return true
     val hasStreamHint = low.contains("m3u8") ||
       low.contains("mpd") ||
+      low.contains("mp4") ||
+      low.contains("webm") ||
       low.contains("playlist") ||
       low.contains("master") ||
       low.contains("manifest") ||
@@ -898,6 +901,11 @@ class MainActivity : TauriActivity() {
       low.contains("hls") ||
       low.contains("dash") ||
       low.contains("stream") ||
+      low.contains("video") ||
+      low.contains("media") ||
+      low.contains("vod") ||
+      low.contains("play") ||
+      low.contains("source") ||
       low.contains("proxy") ||
       low.contains("worker") ||
       low.contains("videoplayback") ||
@@ -1384,7 +1392,7 @@ class MainActivity : TauriActivity() {
         val readTotal = bodyBytes.size
         val headText = if (readTotal > 0) String(bodyBytes, 0, readTotal, Charsets.UTF_8) else ""
         val trimmedHead = headText.trimStart('\uFEFF', ' ', '\t', '\r', '\n')
-        val isHls = ct.contains("mpegurl") || trimmedHead.startsWith("#EXTM3U") || lowUrl.contains(".m3u8")
+        val isHls = ct.contains("mpegurl") || ct.contains("x-mpegurl") || ct.contains("vnd.apple.mpegurl") || trimmedHead.startsWith("#EXTM3U") || lowUrl.contains(".m3u8")
         val isDash = ct.contains("dash+xml") || trimmedHead.startsWith("<MPD") || trimmedHead.contains("<MPD") || lowUrl.contains(".mpd")
         val isVideo = ct.startsWith("video/")
         val isAudio = ct.startsWith("audio/")
@@ -1397,7 +1405,7 @@ class MainActivity : TauriActivity() {
         Log.i(tag, "[capture] sniff result status=$status ct=${if (ct.isEmpty()) "-" else ct} ce=${if (ce.isEmpty()) "-" else ce} bytes=$readTotal hls=$isHls dash=$isDash$extraOctetDiag ${shortUrl(url)}")
 
         if (isVideo && !isHls && !isDash && !lowUrl.contains(".m3u8") && !lowUrl.contains(".mpd") && totalSize != null && totalSize in 1 until 100_000L) {
-          Log.i(tag, "[capture] sniff drop small direct video (${totalSize}B < 100KB) ${shortUrl(url)}")
+          Log.i(tag, "[capture] sniff skip reason=small_direct_video status=$status ct=$ct size=$totalSize ${shortUrl(url)}")
           return@execute
         }
 
@@ -1413,7 +1421,11 @@ class MainActivity : TauriActivity() {
           sendToBridge(url, referer, origin, ua, cookie, effectiveCt, totalSize, quality)
         } else {
           recordNegativeSegmentIfNeeded(lowUrl)
-          Log.i(tag, "[capture] sniff drop non-media ct=${if (ct.isEmpty()) "-" else ct} bytes=$readTotal ${shortUrl(url)}")
+          if (status == 206 || isVideo) {
+            Log.i(tag, "[capture] sniff skip reason=unmatched_206_or_video status=$status ct=${if (ct.isEmpty()) "-" else ct} bytes=$readTotal ${shortUrl(url)}")
+          } else {
+            Log.i(tag, "[capture] sniff drop non-media ct=${if (ct.isEmpty()) "-" else ct} bytes=$readTotal ${shortUrl(url)}")
+          }
         }
       } catch (t: Throwable) {
         recordNegativeSegmentIfNeeded(lowUrl)
