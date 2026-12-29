@@ -146,83 +146,111 @@ impl TorrentEngine {
             .get_or_try_init(|| async {
                 let dir = self.output_dir.read().await.clone();
                 let _ = tokio::fs::create_dir_all(&dir).await;
-                let make_opts = |dht, use_listener: bool, fastresume: bool| {
-                    let listen = use_listener.then(|| ListenerOptions {
+                // On mobile, UDP/DHT is blocked by carriers and incoming connections
+                // are impossible due to CGNAT. We use HTTP trackers only with no
+                // listener and no DHT.
+                let listen = if cfg!(target_os = "android") {
+                    None // No listener - we can't receive incoming connections on mobile
+                } else {
+                    Some(ListenerOptions {
                         mode: ListenerMode::TcpAndUtp,
                         enable_upnp_port_forwarding: !cfg!(target_os = "android"),
                         ..Default::default()
-                    });
-                    let connect = ConnectionOptions {
+                    })
+                };
+                let connect = ConnectionOptions {
+                    enable_tcp: true,
+                    peer_opts: Some(PeerConnectionOptions {
+                        connect_timeout: if cfg!(target_os = "android") {
+                            Some(Duration::from_secs(20))
+                        } else {
+                            Some(Duration::from_secs(12))
+                        },
+                        read_write_timeout: if cfg!(target_os = "android") {
+                            Some(Duration::from_secs(40))
+                        } else {
+                            Some(Duration::from_secs(20))
+                        },
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                let trackers: HashSet<url::Url> = FALLBACK_TRACKERS
+                    .iter()
+                    .filter_map(|u| {
+                        // On mobile, only use HTTP trackers - UDP is blocked by carriers
+                        if cfg!(target_os = "android") {
+                            u.scheme() == "http" || u.scheme() == "https"
+                        } else {
+                            true
+                        }
+                    })
+                    .collect();
+                    SessionOptions {
+                        dht: None, // No DHT on mobile - UDP is blocked by carriers
+                        fastresume: false, // No fastresume on mobile - unreliable
+                        listen,
+                        connect: Some(connect),
+                        trackers,
+                        peer_limit: if cfg!(target_os = "android") {
+                            Some(100)
+                        } else {
+                            Some(300)
+                        },
+                        concurrent_init_limit: if cfg!(target_os = "android") {
+                            Some(4)
+                        } else {
+                            Some(16)
+                        },
+                        disable_local_service_discovery: true,
+                        ..Default::default()
+                    }
+                };
+                match Session::new_with_opts(dir.clone(), SessionOptions {
+                    dht: None,
+                    fastresume: false,
+                    listen: if cfg!(target_os = "android") {
+                        None
+                    } else {
+                        Some(ListenerOptions {
+                            mode: ListenerMode::TcpAndUtp,
+                            enable_upnp_port_forwarding: !cfg!(target_os = "android"),
+                            ..Default::default()
+                        })
+                    },
+                    connect: Some(ConnectionOptions {
                         enable_tcp: true,
                         peer_opts: Some(PeerConnectionOptions {
                             connect_timeout: if cfg!(target_os = "android") {
-                                Some(Duration::from_secs(45))
+                                Some(Duration::from_secs(20))
                             } else {
                                 Some(Duration::from_secs(12))
                             },
                             read_write_timeout: if cfg!(target_os = "android") {
-                                Some(Duration::from_secs(60))
+                                Some(Duration::from_secs(40))
                             } else {
                                 Some(Duration::from_secs(20))
                             },
                             ..Default::default()
                         }),
                         ..Default::default()
-                    };
-                    let trackers: HashSet<url::Url> = FALLBACK_TRACKERS
-                        .iter()
-                        .filter_map(|u| url::Url::parse(u).ok())
-                        .collect();
-                    SessionOptions {
-                        dht,
-                        fastresume,
-                        listen,
-                        connect: Some(connect),
-                        trackers,
-                        peer_limit: if cfg!(target_os = "android") {
-                            Some(150)
-                        } else {
-                            Some(300)
-                        },
-                        concurrent_init_limit: if cfg!(target_os = "android") {
-                            Some(6)
-                        } else {
-                            Some(16)
-                        },
-                        disable_local_service_discovery: cfg!(target_os = "android"),
-                        ..Default::default()
-                    }
-                };
-                // On Android, use in-memory DHT (no persistent state file) to avoid
-                // "error initializing persistent DHT" from storage permission issues or
-                // corrupted DHT state files.
-                let make_dht = || {
-                    if cfg!(target_os = "android") {
-                        Some(DhtSessionConfig {
-                            persistence: None,
-                            ..Default::default()
-                        })
+                    }),
+                    trackers,
+                    peer_limit: if cfg!(target_os = "android") {
+                        Some(100)
                     } else {
-                        Some(DhtSessionConfig::default())
-                    }
-                };
-                match Session::new_with_opts(dir.clone(), make_opts(make_dht(), true, true)).await {
-                    Ok(s) => Ok(s),
-                    Err(e1) => match Session::new_with_opts(
-                        dir.clone(),
-                        make_opts(make_dht(), false, true),
-                    )
-                    .await
-                    {
-                        Ok(s) => Ok(s),
-                        Err(e2) => Session::new_with_opts(dir, make_opts(None, false, false))
-                            .await
-                            .map_err(|e3| {
-                                TorrentError::Session(format!(
-                                    "{e1}; no-listener: {e2}; minimal: {e3}"
-                                ))
-                            }),
+                        Some(300)
                     },
+                    concurrent_init_limit: if cfg!(target_os = "android") {
+                        Some(4)
+                    } else {
+                        Some(16)
+                    },
+                    disable_local_service_discovery: true,
+                    ..Default::default()
+                }).await {
+                    Ok(s) => Ok(s),
+                    Err(e) => Err(TorrentError::Session(format!("{e}"))),
                 }
             })
             .await
