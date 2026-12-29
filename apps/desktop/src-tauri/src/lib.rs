@@ -535,7 +535,7 @@ async fn list_torrents(state: State<'_, AppState>) -> Result<Vec<TorrentProgress
         list.insert(
             0,
             TorrentProgress {
-                id: usize::MAX - idx,
+                id: idx,
                 name: name.clone(),
                 info_hash: String::new(),
                 downloaded_bytes: 0,
@@ -1132,8 +1132,6 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
       const abs = u.toLowerCase().startsWith('magnet:?') ? u : new URL(u, location.href).toString();
       if (abs.startsWith("http://127.0.0.1:{port}/")) return;
       if (!/^(https?:\/\/|magnet:\?)/i.test(abs)) return;
-      // Never capture or interfere with video CDN segments (YouTube, Vimeo, etc.)
-      if (VIDEO_HOSTS.some((d) => abs.toLowerCase().includes(d))) return;
       if (abs.toLowerCase().startsWith('magnet:?') || /\.torrent(\?|$)/i.test(abs)) {{
         origFetchRef(DL_ENDPOINT + encodeURIComponent(abs) + hdrQuery()).catch(() => {{}});
         return;
@@ -1194,21 +1192,23 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
         }});
       }}
     }} catch (_) {{}}
-    // Hide common ad element selectors via CSS
+    // Hide common ad element selectors via CSS (specific enough to avoid non-ad content)
     try {{
       const style = document.createElement('style');
       style.textContent = `
-        [id*="ad" i], [class*="ad" i], [id*="advert" i], [class*="advert" i],
-        [id*="banner" i], [class*="banner" i], [id*="popup" i], [class*="popup" i],
+        [id*="ad-banner" i], [class*="ad-banner" i],
+        [id*="ad-container" i], [class*="ad-container" i],
+        [id*="ad-unit" i], [class*="ad-unit" i],
+        [id*="ad-slot" i], [class*="ad-slot" i],
+        [id*="ad-placeholder" i], [class*="ad-placeholder" i],
         [id*="doubleclick" i], [class*="doubleclick" i],
         [id*="googlesyndication" i], [class*="googlesyndication" i],
         [id*="taboola" i], [class*="taboola" i],
         [id*="outbrain" i], [class*="outbrain" i],
         [id*="amazon-adsystem" i], [class*="amazon-adsystem" i],
-        .ad, .ads, .advertisement, .ad-banner, .ad-container, .ad-wrapper,
-        .adbox, .adslot, .adunit, .ad-placeholder, .adplaceholder,
-        #ad, #ads, #advertisement, #ad-banner, #ad-container,
-        .google-ad, .google-ads, .adsbygoogle, .ad-label, .ad-text
+        .ad-banner, .ad-container, .ad-unit, .ad-slot, .ad-placeholder,
+        .adbox, .adslot, .adsbygoogle, .google-ad, .ad-label, .ad-text,
+        .advertisement-banner, .ad-network-banner, .ad-network
         {{ display: none !important; visibility: hidden !important; }}
       `;
       document.documentElement?.appendChild(style);
