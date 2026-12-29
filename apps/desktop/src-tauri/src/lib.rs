@@ -1319,12 +1319,6 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
     if (window !== window.top) return;
     if (window.__admBarMounted || !document.documentElement) return;
     window.__admBarMounted = true;
-    if (HOME_URL && !document.getElementById('__adm-status-spacer')) {{
-      const sb = document.createElement('div');
-      sb.id = '__adm-status-spacer';
-      sb.style.cssText = 'position:fixed;top:0;left:0;right:0;height:max(28px, env(safe-area-inset-top, 28px));background:#0a0a0a;z-index:2147483646;pointer-events:none;';
-      document.documentElement.appendChild(sb);
-    }}
     const host = document.createElement('div');
     host.id = '__adm-browser-bar-host';
     host.style.cssText = 'position:fixed;bottom:64px;right:10px;z-index:2147483647;pointer-events:none;';

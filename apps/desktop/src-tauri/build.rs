@@ -273,14 +273,33 @@ class DownloadForegroundService : Service() {
         let act_code = r#"package com.adm.desktop
 
 import android.content.Intent
+import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
+import android.view.View
 import androidx.activity.enableEdgeToEdge
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 
 class MainActivity : TauriActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     enableEdgeToEdge()
+    window.decorView.setBackgroundColor(Color.rgb(10, 10, 10))
+    WindowInsetsControllerCompat(window, window.decorView).apply {
+      isAppearanceLightStatusBars = false
+      isAppearanceLightNavigationBars = false
+    }
+    findViewById<View>(android.R.id.content)?.let { contentView ->
+      contentView.setBackgroundColor(Color.rgb(10, 10, 10))
+      ViewCompat.setOnApplyWindowInsetsListener(contentView) { view, insets ->
+        val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime())
+        view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+        WindowInsetsCompat.CONSUMED
+      }
+      ViewCompat.requestApplyInsets(contentView)
+    }
     val svcIntent = Intent(this, DownloadForegroundService::class.java)
     try {
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
