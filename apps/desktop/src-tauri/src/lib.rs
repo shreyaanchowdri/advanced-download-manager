@@ -1169,6 +1169,50 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
       report(u);
       return origOpen.apply(this, arguments);
     }};
+    // Block ad images and iframes (not just fetch/XHR)
+    try {{
+      const origImgSrc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'src');
+      if (origImgSrc && origImgSrc.set) {{
+        HTMLImageElement.prototype.__defineSetter__('src', function(u) {{
+          if (SHIELDS && typeof u === 'string' && isAd(u)) {{
+            origFetchRef(SHIELD_PING).catch(() => {{}});
+            this.src = 'about:blank';
+            return;
+          }}
+          origImgSrc.set.call(this, u);
+        }});
+      }}
+      const origIframeSrc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'src');
+      if (origIframeSrc && origIframeSrc.set) {{
+        HTMLIFrameElement.prototype.__defineSetter__('src', function(u) {{
+          if (SHIELDS && typeof u === 'string' && isAd(u)) {{
+            origFetchRef(SHIELD_PING).catch(() => {{}});
+            this.src = 'about:blank';
+            return;
+          }}
+          origIframeSrc.set.call(this, u);
+        }});
+      }}
+    }} catch (_) {{}}
+    // Hide common ad element selectors via CSS
+    try {{
+      const style = document.createElement('style');
+      style.textContent = `
+        [id*="ad" i], [class*="ad" i], [id*="advert" i], [class*="advert" i],
+        [id*="banner" i], [class*="banner" i], [id*="popup" i], [class*="popup" i],
+        [id*="doubleclick" i], [class*="doubleclick" i],
+        [id*="googlesyndication" i], [class*="googlesyndication" i],
+        [id*="taboola" i], [class*="taboola" i],
+        [id*="outbrain" i], [class*="outbrain" i],
+        [id*="amazon-adsystem" i], [class*="amazon-adsystem" i],
+        .ad, .ads, .advertisement, .ad-banner, .ad-container, .ad-wrapper,
+        .adbox, .adslot, .adunit, .ad-placeholder, .adplaceholder,
+        #ad, #ads, #advertisement, #ad-banner, #ad-container,
+        .google-ad, .google-ads, .adsbygoogle, .ad-label, .ad-text
+        {{ display: none !important; visibility: hidden !important; }}
+      `;
+      document.documentElement?.appendChild(style);
+    }} catch (_) {{}}
     try {{
       if (performance.setResourceTimingBufferSize) performance.setResourceTimingBufferSize(1000);
       const po = new PerformanceObserver((list) => {{

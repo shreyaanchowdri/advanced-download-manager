@@ -271,7 +271,6 @@ class DownloadForegroundService : Service() {
         let act_code = r#"package com.adm.desktop
 
 import android.content.Intent
-import android.os.Build
 import android.os.Bundle
 import androidx.activity.enableEdgeToEdge
 
@@ -279,16 +278,10 @@ class MainActivity : TauriActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     enableEdgeToEdge()
-    val svcIntent = Intent(this, DownloadForegroundService::class.java)
-    try {
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-        startForegroundService(svcIntent)
-      } else {
-        startService(svcIntent)
-      }
-    } catch (_: Exception) {
-      // Ignore: the download engine can still be started later.
-    }
+    // Do NOT start DownloadForegroundService here on every launch.
+    // Starting it eagerly exhausts Android 14+'s foreground service time limit
+    // and crashes with ForegroundServiceStartNotAllowedException.
+    // The download engine starts the service only when transfers are active.
   }
 
   override fun onNewIntent(intent: Intent) {
