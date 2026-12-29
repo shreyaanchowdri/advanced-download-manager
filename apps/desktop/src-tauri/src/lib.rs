@@ -488,35 +488,49 @@ async fn add_torrent(
     let dest_bg = dest.clone();
     let app_bg = app.clone();
 
+    let pending_ref_outer = Arc::clone(&pending_ref);
+    let app_outer = app.clone();
     tauri::async_runtime::spawn(async move {
-        let res = torrents.add_torrent_to_dir(&src_bg, Some(&dest_bg)).await;
-        let still_pending = {
-            let mut p = pending_ref.lock().await;
-            let existed = p.iter().any(|(k, _)| *k == pending_id);
-            p.retain(|(k, _)| *k != pending_id);
-            existed
-        };
-        match res {
-            Ok(progress) => {
-                if !still_pending {
-                    let _ = torrents.delete_torrent(progress.id, true).await;
-                    return;
+        let inner = tauri::async_runtime::spawn(async move {
+            let res = torrents.add_torrent_to_dir(&src_bg, Some(&dest_bg)).await;
+            let still_pending = {
+                let mut p = pending_ref.lock().await;
+                let existed = p.iter().any(|(k, _)| *k == pending_id);
+                p.retain(|(k, _)| *k != pending_id);
+                existed
+            };
+            match res {
+                Ok(progress) => {
+                    if !still_pending {
+                        let _ = torrents.delete_torrent(progress.id, true).await;
+                        return;
+                    }
+                    let _ = storage
+                        .upsert_saved_torrent(&SavedTorrent {
+                            info_hash: progress.info_hash,
+                            source: src_bg,
+                            name: progress.name,
+                            destination: dest_bg,
+                            status: progress.status,
+                        })
+                        .await;
                 }
-                let _ = storage
-                    .upsert_saved_torrent(&SavedTorrent {
-                        info_hash: progress.info_hash,
-                        source: src_bg,
-                        name: progress.name,
-                        destination: dest_bg,
-                        status: progress.status,
-                    })
-                    .await;
-            }
-            Err(e) => {
-                if still_pending {
-                    let _ = app_bg.emit("torrent-error", e.to_string());
+                Err(e) => {
+                    if still_pending {
+                        let _ = app_bg.emit("torrent-error", e.to_string());
+                    }
                 }
             }
+        });
+        if let Err(join_err) = inner.await {
+            {
+                let mut p = pending_ref_outer.lock().await;
+                p.retain(|(k, _)| *k != pending_id);
+            }
+            let _ = app_outer.emit(
+                "torrent-error",
+                format!("Torrent background task panicked: {join_err}"),
+            );
         }
     });
 
@@ -858,49 +872,63 @@ async fn start_capture_bridge(app: AppHandle, expected_token: String) -> u16 {
                                             let mut pending = state.pending_torrents.lock().await;
                                             pending.push((pending_id, display));
                                         }
-                                        let res = state
-                                            .torrents
-                                            .add_torrent_to_dir(
-                                                &url_dl,
-                                                Some(&settings.default_destination),
-                                            )
-                                            .await;
-                                        let still_pending = {
-                                            let mut pending = state.pending_torrents.lock().await;
-                                            let existed =
-                                                pending.iter().any(|(k, _)| *k == pending_id);
-                                            pending.retain(|(k, _)| *k != pending_id);
-                                            existed
-                                        };
-                                        match res {
-                                            Ok(progress) => {
-                                                if !still_pending {
-                                                    let _ = state
-                                                        .torrents
-                                                        .delete_torrent(progress.id, true)
+                                        let pending_ref = Arc::clone(&state.pending_torrents);
+                                        let pending_ref_outer = Arc::clone(&state.pending_torrents);
+                                        let torrents_bg = Arc::clone(&state.torrents);
+                                        let storage_bg = state.engine.storage.clone();
+                                        let dest_bg = settings.default_destination.clone();
+                                        let url_bg = url_dl.clone();
+                                        let app_inner = app_dl.clone();
+                                        let inner = tauri::async_runtime::spawn(async move {
+                                            let res = torrents_bg
+                                                .add_torrent_to_dir(&url_bg, Some(&dest_bg))
+                                                .await;
+                                            let still_pending = {
+                                                let mut pending = pending_ref.lock().await;
+                                                let existed =
+                                                    pending.iter().any(|(k, _)| *k == pending_id);
+                                                pending.retain(|(k, _)| *k != pending_id);
+                                                existed
+                                            };
+                                            match res {
+                                                Ok(progress) => {
+                                                    if !still_pending {
+                                                        let _ = torrents_bg
+                                                            .delete_torrent(progress.id, true)
+                                                            .await;
+                                                        return;
+                                                    }
+                                                    let _ = storage_bg
+                                                        .upsert_saved_torrent(&SavedTorrent {
+                                                            info_hash: progress.info_hash,
+                                                            source: url_bg.clone(),
+                                                            name: progress.name,
+                                                            destination: dest_bg,
+                                                            status: progress.status,
+                                                        })
                                                         .await;
-                                                    return;
+                                                    let _ = app_inner
+                                                        .emit("browser-magnet-captured", url_bg);
                                                 }
-                                                let _ = state
-                                                    .engine
-                                                    .storage
-                                                    .upsert_saved_torrent(&SavedTorrent {
-                                                        info_hash: progress.info_hash,
-                                                        source: url_dl.clone(),
-                                                        name: progress.name,
-                                                        destination: settings.default_destination,
-                                                        status: progress.status,
-                                                    })
-                                                    .await;
-                                                let _ =
-                                                    app_dl.emit("browser-magnet-captured", url_dl);
-                                            }
-                                            Err(e) => {
-                                                if still_pending {
-                                                    let _ =
-                                                        app_dl.emit("torrent-error", e.to_string());
+                                                Err(e) => {
+                                                    if still_pending {
+                                                        let _ = app_inner
+                                                            .emit("torrent-error", e.to_string());
+                                                    }
                                                 }
                                             }
+                                        });
+                                        if let Err(join_err) = inner.await {
+                                            {
+                                                let mut pending = pending_ref_outer.lock().await;
+                                                pending.retain(|(k, _)| *k != pending_id);
+                                            }
+                                            let _ = app_dl.emit(
+                                                "torrent-error",
+                                                format!(
+                                                    "Torrent background task panicked: {join_err}"
+                                                ),
+                                            );
                                         }
                                         return;
                                     }
@@ -1943,10 +1971,36 @@ async fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> Res
     Ok(())
 }
 
+#[cfg(target_os = "android")]
+fn init_android_tls_verifier() {
+    let ctx = ndk_context::android_context();
+    let vm_ptr = ctx.vm().cast::<jni::sys::JavaVM>();
+    let ctx_ptr = ctx.context() as jni::sys::jobject;
+    if vm_ptr.is_null() || ctx_ptr.is_null() {
+        eprintln!("[adm] ndk_context missing vm/context; rustls-platform-verifier not initialized");
+        return;
+    }
+    let Ok(vm) = (unsafe { jni::JavaVM::from_raw(vm_ptr) }) else {
+        eprintln!("[adm] JavaVM::from_raw failed; rustls-platform-verifier not initialized");
+        return;
+    };
+    if let Err(e) = vm.attach_current_thread_for_scope(|env| -> Result<(), jni::errors::Error> {
+        let context = unsafe { jni::objects::JObject::from_raw(ctx_ptr) };
+        rustls_platform_verifier::android::init_with_env(env, context)
+    }) {
+        eprintln!("[adm] rustls_platform_verifier::android::init_with_env failed: {e}");
+    } else {
+        eprintln!("[adm] rustls-platform-verifier initialized for Android");
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
+            #[cfg(target_os = "android")]
+            init_android_tls_verifier();
+
             let data_dir = app
                 .path()
                 .app_data_dir()
@@ -2009,9 +2063,11 @@ pub fn run() {
                     }
                 }
             });
-            let torrents = Arc::new(TorrentEngine::new(PathBuf::from(
-                &settings.default_destination,
-            )));
+            let dht_dir = app.path().app_data_dir().ok().map(|d| d.join("dht"));
+            let torrents = Arc::new(TorrentEngine::with_dht_dir(
+                PathBuf::from(&settings.default_destination),
+                dht_dir,
+            ));
             let engine_restore = Arc::clone(&engine);
             let torrents_restore = Arc::clone(&torrents);
             tauri::async_runtime::spawn(async move {

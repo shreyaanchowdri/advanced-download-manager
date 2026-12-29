@@ -1002,7 +1002,10 @@ version = "0.1.0"
 dependencies = [
  "download-engine",
  "futures-util",
+ "jni 0.22.5",
  "media-engine",
+ "ndk-context",
+ "rustls-platform-verifier",
  "security",
  "serde",
  "serde_json",

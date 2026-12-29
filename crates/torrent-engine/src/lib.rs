@@ -150,15 +150,33 @@ async fn try_fetch_magnet_cache(magnet: &str) -> Option<Vec<u8>> {
     None
 }
 
+fn extract_magnet_trackers(magnet: &str) -> Vec<String> {
+    let Ok(parsed) = url::Url::parse(magnet) else {
+        return Vec::new();
+    };
+    parsed
+        .query_pairs()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("tr"))
+        .map(|(_, v)| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .collect()
+}
+
 pub struct TorrentEngine {
     output_dir: Arc<RwLock<PathBuf>>,
+    dht_dir: Option<PathBuf>,
     session: OnceCell<Arc<Session>>,
 }
 
 impl TorrentEngine {
     pub fn new(output_dir: PathBuf) -> Self {
+        Self::with_dht_dir(output_dir, None)
+    }
+
+    pub fn with_dht_dir(output_dir: PathBuf, dht_dir: Option<PathBuf>) -> Self {
         Self {
             output_dir: Arc::new(RwLock::new(output_dir)),
+            dht_dir,
             session: OnceCell::new(),
         }
     }
@@ -204,41 +222,92 @@ impl TorrentEngine {
                         ..Default::default()
                     }
                 };
-                // On Android, use in-memory DHT (no persistent state file) to avoid
-                // "error initializing persistent DHT" from storage permission issues or
-                // corrupted DHT state files.
-                let make_dht = || {
+
+                let mut persistent_dht_file: Option<PathBuf> = None;
+                if cfg!(target_os = "android") {
+                    if let Some(d) = self.dht_dir.as_ref() {
+                        if tokio::fs::create_dir_all(d).await.is_ok() {
+                            persistent_dht_file = Some(d.join("dht.json"));
+                        }
+                    }
+                }
+
+                let make_dht = |persistent: bool| {
                     if cfg!(target_os = "android") {
+                        let persistence = if persistent {
+                            persistent_dht_file.clone().map(|f| {
+                                librqbit::dht::DhtPersistenceConfig {
+                                    config_filename: Some(f),
+                                    ..Default::default()
+                                }
+                            })
+                        } else {
+                            None
+                        };
                         Some(DhtSessionConfig {
-                            persistence: None,
+                            persistence,
                             ..Default::default()
                         })
                     } else {
                         Some(DhtSessionConfig::default())
                     }
                 };
-                match Session::new_with_opts(dir.clone(), make_opts(make_dht(), true, true)).await {
+
+                if let Some(ref dht_file) = persistent_dht_file {
+                    match Session::new_with_opts(dir.clone(), make_opts(make_dht(true), true, true))
+                        .await
+                    {
+                        Ok(s) => {
+                            eprintln!(
+                                "[torrent-engine] session initialized (dht=persistent:{}, listener=on, fastresume=on)",
+                                dht_file.display()
+                            );
+                            return Ok(s);
+                        }
+                        Err(e_pers) => {
+                            eprintln!(
+                                "[torrent-engine] persistent DHT init failed ({e_pers}); falling back to in-memory DHT"
+                            );
+                        }
+                    }
+                }
+
+                match Session::new_with_opts(dir.clone(), make_opts(make_dht(false), true, true))
+                    .await
+                {
                     Ok(s) => {
-                        eprintln!("[torrent-engine] session initialized (dht=on, listener=on, fastresume=on)");
+                        eprintln!(
+                            "[torrent-engine] session initialized (dht=on, listener=on, fastresume=on)"
+                        );
                         Ok(s)
                     }
                     Err(e1) => {
-                        eprintln!("[torrent-engine] primary session init failed ({e1}); trying no-listener fallback");
+                        eprintln!(
+                            "[torrent-engine] primary session init failed ({e1}); trying no-listener fallback"
+                        );
                         match Session::new_with_opts(
                             dir.clone(),
-                            make_opts(make_dht(), false, true),
+                            make_opts(make_dht(false), false, true),
                         )
                         .await
                         {
                             Ok(s) => {
-                                eprintln!("[torrent-engine] session initialized (dht=on, listener=off, fastresume=on)");
+                                eprintln!(
+                                    "[torrent-engine] session initialized (dht=on, listener=off, fastresume=on)"
+                                );
                                 Ok(s)
                             }
                             Err(e2) => {
-                                eprintln!("[torrent-engine] no-listener session init failed ({e2}); trying minimal dht=off fallback");
-                                match Session::new_with_opts(dir, make_opts(None, false, false)).await {
+                                eprintln!(
+                                    "[torrent-engine] no-listener session init failed ({e2}); trying minimal dht=off fallback"
+                                );
+                                match Session::new_with_opts(dir, make_opts(None, false, false))
+                                    .await
+                                {
                                     Ok(s) => {
-                                        eprintln!("[torrent-engine] session initialized (dht=off, listener=off, fastresume=off)");
+                                        eprintln!(
+                                            "[torrent-engine] session initialized (dht=off, listener=off, fastresume=off)"
+                                        );
                                         Ok(s)
                                     }
                                     Err(e3) => Err(TorrentError::Session(format!(
@@ -283,19 +352,26 @@ impl TorrentEngine {
             }
         };
 
-        let make_add_opts = || AddTorrentOptions {
+        let make_add_opts = |extra_trackers: Option<Vec<String>>| AddTorrentOptions {
             output_folder: target_dir.clone(),
             overwrite: true,
+            trackers: extra_trackers.filter(|v| !v.is_empty()),
             ..Default::default()
         };
 
         let handle = if is_magnet_uri(&cleaned) {
             if let Some(bytes) = try_fetch_magnet_cache(&cleaned).await {
+                let magnet_trackers = extract_magnet_trackers(&cleaned);
+                eprintln!(
+                    "[torrent-engine] magnet cache hit ({} bytes, {} tr= trackers)",
+                    bytes.len(),
+                    magnet_trackers.len()
+                );
                 match tokio::time::timeout(
                     Duration::from_secs(30),
                     session.add_torrent(
                         AddTorrent::TorrentFileBytes(bytes.into()),
-                        Some(make_add_opts()),
+                        Some(make_add_opts(Some(magnet_trackers))),
                     ),
                 )
                 .await
@@ -304,35 +380,47 @@ impl TorrentEngine {
                         TorrentError::Session("torrent handle unavailable".into())
                     })?,
                     _ => {
+                        eprintln!("[torrent-engine] cached torrent bytes failed; falling back to AddTorrent::from_url");
                         let resp2 = tokio::time::timeout(
                             Duration::from_secs(180),
-                            session
-                                .add_torrent(AddTorrent::from_url(cleaned), Some(make_add_opts())),
+                            session.add_torrent(
+                                AddTorrent::from_url(cleaned),
+                                Some(make_add_opts(None)),
+                            ),
                         )
                         .await
                         .map_err(|_| {
+                            eprintln!("[torrent-engine] add_torrent error: timed out after 180s");
                             TorrentError::Session(
                                 "Timed out after 180s waiting for torrent metadata/peers".into(),
                             )
                         })?
-                        .map_err(|e| TorrentError::Session(e.to_string()))?;
+                        .map_err(|e| {
+                            eprintln!("[torrent-engine] add_torrent error: {e}");
+                            TorrentError::Session(e.to_string())
+                        })?;
                         resp2.into_handle().ok_or_else(|| {
                             TorrentError::Session("torrent handle unavailable".into())
                         })?
                     }
                 }
             } else {
+                eprintln!("[torrent-engine] magnet cache miss; using AddTorrent::from_url");
                 let resp = tokio::time::timeout(
                     Duration::from_secs(180),
-                    session.add_torrent(AddTorrent::from_url(cleaned), Some(make_add_opts())),
+                    session.add_torrent(AddTorrent::from_url(cleaned), Some(make_add_opts(None))),
                 )
                 .await
                 .map_err(|_| {
+                    eprintln!("[torrent-engine] add_torrent error: timed out after 180s");
                     TorrentError::Session(
                         "Timed out after 180s waiting for torrent metadata/peers".into(),
                     )
                 })?
-                .map_err(|e| TorrentError::Session(e.to_string()))?;
+                .map_err(|e| {
+                    eprintln!("[torrent-engine] add_torrent error: {e}");
+                    TorrentError::Session(e.to_string())
+                })?;
                 resp.into_handle()
                     .ok_or_else(|| TorrentError::Session("torrent handle unavailable".into()))?
             }
@@ -345,18 +433,28 @@ impl TorrentEngine {
             };
             let resp = tokio::time::timeout(
                 Duration::from_secs(180),
-                session.add_torrent(add, Some(make_add_opts())),
+                session.add_torrent(add, Some(make_add_opts(None))),
             )
             .await
             .map_err(|_| {
+                eprintln!("[torrent-engine] add_torrent error: timed out after 180s");
                 TorrentError::Session(
                     "Timed out after 180s waiting for torrent metadata/peers".into(),
                 )
             })?
-            .map_err(|e| TorrentError::Session(e.to_string()))?;
+            .map_err(|e| {
+                eprintln!("[torrent-engine] add_torrent error: {e}");
+                TorrentError::Session(e.to_string())
+            })?;
             resp.into_handle()
                 .ok_or_else(|| TorrentError::Session("torrent handle unavailable".into()))?
         };
+
+        eprintln!(
+            "[torrent-engine] add_torrent ok: id={}, info_hash={}",
+            handle.id(),
+            handle.info_hash().as_string()
+        );
 
         let stats = handle.stats();
         let total = stats.total_bytes;
