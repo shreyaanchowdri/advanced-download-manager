@@ -628,6 +628,7 @@ impl TorrentEngine {
             .get(id.into())
             .ok_or_else(|| TorrentError::Session(format!("torrent {id} not found")))?;
         let only_files = handle.only_files();
+        let stats = handle.stats();
         let files = handle
             .with_metadata(|meta| {
                 meta.info
@@ -643,6 +644,7 @@ impl TorrentEngine {
                             index: idx,
                             name,
                             length: f.len,
+                            downloaded_bytes: stats.file_progress.get(idx).copied().unwrap_or(0),
                             included,
                         }
                     })
@@ -650,6 +652,103 @@ impl TorrentEngine {
             })
             .map_err(|_| TorrentError::Session("Torrent metadata not ready yet".into()))?;
         Ok(files)
+    }
+
+    pub async fn get_torrent_details(
+        &self,
+        id: usize,
+        source: Option<String>,
+    ) -> Result<shared_types::TorrentDetails, TorrentError> {
+        let session = self
+            .session
+            .get()
+            .ok_or_else(|| TorrentError::Session(format!("torrent {id} not found")))?;
+        let handle = session
+            .get(id.into())
+            .ok_or_else(|| TorrentError::Session(format!("torrent {id} not found")))?;
+        let stats = handle.stats();
+        let total = stats.total_bytes;
+        let dl = stats.progress_bytes;
+        let pct = if total > 0 {
+            (dl as f64 / total as f64) * 100.0
+        } else {
+            0.0
+        };
+        let speed_bps = stats
+            .live
+            .as_ref()
+            .map(|l| (l.download_speed.mbps * 125_000.0) as u64)
+            .unwrap_or(0);
+        let upload_bps = stats
+            .live
+            .as_ref()
+            .map(|l| (l.upload_speed.mbps * 125_000.0) as u64)
+            .unwrap_or(0);
+        let peer_stats = stats.live.as_ref().map(|l| &l.snapshot.peer_stats);
+        let peers_live = peer_stats.map(|p| p.live as usize).unwrap_or(0);
+        let peers_seen = peer_stats.map(|p| p.seen as usize).unwrap_or(0);
+        let peers_queued = peer_stats.map(|p| p.queued as usize).unwrap_or(0);
+        let peers_connecting = peer_stats.map(|p| p.connecting as usize).unwrap_or(0);
+
+        let only_files = handle.only_files();
+        let files = handle
+            .with_metadata(|meta| {
+                meta.info
+                    .iter_file_details()
+                    .enumerate()
+                    .map(|(idx, f)| {
+                        let name = f.filename.to_string();
+                        let included = only_files
+                            .as_ref()
+                            .map(|s| s.contains(&idx))
+                            .unwrap_or(true);
+                        shared_types::TorrentFileInfo {
+                            index: idx,
+                            name,
+                            length: f.len,
+                            downloaded_bytes: stats.file_progress.get(idx).copied().unwrap_or(0),
+                            included,
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+
+        let mut trackers: Vec<String> = handle
+            .shared()
+            .trackers
+            .iter()
+            .map(|u| u.to_string())
+            .collect();
+        trackers.sort();
+
+        Ok(shared_types::TorrentDetails {
+            id,
+            name: handle.name().unwrap_or_else(|| "Torrent".into()),
+            info_hash: handle.info_hash().as_string(),
+            source,
+            output_folder: handle.output_folder().to_string_lossy().to_string(),
+            status: if stats.finished {
+                "completed".into()
+            } else {
+                format!("{:?}", stats.state).to_lowercase()
+            },
+            error: stats.error,
+            finished: stats.finished,
+            percentage: pct,
+            downloaded_bytes: dl,
+            total_bytes: total,
+            uploaded_bytes: stats.uploaded_bytes,
+            speed_bytes_per_second: speed_bps,
+            upload_speed_bytes_per_second: upload_bps,
+            peers_live,
+            peers_seen,
+            peers_queued,
+            peers_connecting,
+            file_count: files.len(),
+            files,
+            trackers,
+        })
     }
 
     pub async fn set_torrent_selected_files(

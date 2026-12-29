@@ -131,7 +131,35 @@ pub struct TorrentFileInfo {
     pub index: usize,
     pub name: String,
     pub length: u64,
+    #[serde(default)]
+    pub downloaded_bytes: u64,
     pub included: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TorrentDetails {
+    pub id: usize,
+    pub name: String,
+    pub info_hash: String,
+    pub source: Option<String>,
+    pub output_folder: String,
+    pub status: String,
+    pub error: Option<String>,
+    pub finished: bool,
+    pub percentage: f64,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub uploaded_bytes: u64,
+    pub speed_bytes_per_second: u64,
+    pub upload_speed_bytes_per_second: u64,
+    pub peers_live: usize,
+    pub peers_seen: usize,
+    pub peers_queued: usize,
+    pub peers_connecting: usize,
+    pub file_count: usize,
+    pub files: Vec<TorrentFileInfo>,
+    pub trackers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

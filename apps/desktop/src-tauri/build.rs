@@ -527,8 +527,75 @@ fn sync_android_icons() {
     }
 }
 
+fn patch_android_gradle() {
+    let maven_url =
+        "https://raw.githubusercontent.com/rustls/rustls-platform-verifier/maven-archive/android-release-support/maven/";
+    let maven_line = format!("        maven {{ url = uri(\"{maven_url}\") }}\n");
+
+    let settings_path = std::path::Path::new("gen/android/settings.gradle.kts");
+    println!("cargo:rerun-if-changed={}", settings_path.display());
+    let mut added_to_settings = false;
+    if let Ok(mut content) = std::fs::read_to_string(settings_path) {
+        let original = content.clone();
+        if content.contains("dependencyResolutionManagement") {
+            added_to_settings = true;
+            if !content.contains("rustls-platform-verifier") {
+                if let Some(drm_pos) = content.find("dependencyResolutionManagement") {
+                    if let Some(rel_repo) = content[drm_pos..].find("repositories {") {
+                        let insert_pos = drm_pos + rel_repo + "repositories {".len();
+                        content.insert(insert_pos, '\n');
+                        content.insert_str(insert_pos + 1, &maven_line);
+                    }
+                }
+            }
+            if content != original {
+                let _ = std::fs::write(settings_path, content);
+            }
+        }
+    }
+
+    if !added_to_settings {
+        let root_gradle = std::path::Path::new("gen/android/build.gradle.kts");
+        println!("cargo:rerun-if-changed={}", root_gradle.display());
+        if let Ok(mut content) = std::fs::read_to_string(root_gradle) {
+            let original = content.clone();
+            if !content.contains("rustls-platform-verifier") {
+                if let Some(all_pos) = content.find("allprojects") {
+                    if let Some(rel_repo) = content[all_pos..].find("repositories {") {
+                        let insert_pos = all_pos + rel_repo + "repositories {".len();
+                        content.insert(insert_pos, '\n');
+                        content.insert_str(insert_pos + 1, &maven_line);
+                    }
+                }
+            }
+            if content != original {
+                let _ = std::fs::write(root_gradle, content);
+            }
+        }
+    }
+
+    let app_gradle = std::path::Path::new("gen/android/app/build.gradle.kts");
+    println!("cargo:rerun-if-changed={}", app_gradle.display());
+    if let Ok(mut content) = std::fs::read_to_string(app_gradle) {
+        let original = content.clone();
+        if !content.contains("org.rustls:rustls-platform-verifier") {
+            if let Some(dep_pos) = content.find("dependencies {") {
+                let insert_pos = dep_pos + "dependencies {".len();
+                content.insert_str(
+                    insert_pos,
+                    "\n    implementation(\"org.rustls:rustls-platform-verifier:0.2.0\")",
+                );
+            }
+        }
+        if content != original {
+            let _ = std::fs::write(app_gradle, content);
+        }
+    }
+}
+
 fn main() {
     patch_android_manifest();
+    patch_android_gradle();
     write_android_foreground_service();
     sync_android_icons();
     tauri_build::build()

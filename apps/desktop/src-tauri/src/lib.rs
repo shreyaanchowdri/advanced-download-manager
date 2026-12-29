@@ -637,6 +637,61 @@ async fn resume_torrent(state: State<'_, AppState>, id: f64) -> Result<(), Strin
 }
 
 #[tauri::command]
+async fn get_torrent_details(
+    state: State<'_, AppState>,
+    id: f64,
+) -> Result<shared_types::TorrentDetails, String> {
+    let id = id as usize;
+    if is_pending_torrent_id(id) {
+        let pending = state.pending_torrents.lock().await;
+        let name = pending
+            .iter()
+            .find(|(k, _)| *k == id)
+            .map(|(_, n)| n.clone())
+            .ok_or_else(|| format!("torrent {id} not found"))?;
+        return Ok(shared_types::TorrentDetails {
+            id,
+            name,
+            info_hash: String::new(),
+            source: None,
+            output_folder: state.default_dest.to_string_lossy().to_string(),
+            status: "initializing".into(),
+            error: None,
+            finished: false,
+            percentage: 0.0,
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            uploaded_bytes: 0,
+            speed_bytes_per_second: 0,
+            upload_speed_bytes_per_second: 0,
+            peers_live: 0,
+            peers_seen: 0,
+            peers_queued: 0,
+            peers_connecting: 0,
+            file_count: 0,
+            files: Vec::new(),
+            trackers: Vec::new(),
+        });
+    }
+    let mut details = state
+        .torrents
+        .get_torrent_details(id, None)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !details.info_hash.is_empty() {
+        if let Ok(saved) = state.engine.storage.list_saved_torrents().await {
+            if let Some(row) = saved
+                .into_iter()
+                .find(|t| t.info_hash.eq_ignore_ascii_case(&details.info_hash))
+            {
+                details.source = Some(row.source);
+            }
+        }
+    }
+    Ok(details)
+}
+
+#[tauri::command]
 async fn delete_torrent(
     state: State<'_, AppState>,
     id: f64,
@@ -1980,12 +2035,9 @@ fn init_android_tls_verifier() {
         eprintln!("[adm] ndk_context missing vm/context; rustls-platform-verifier not initialized");
         return;
     }
-    let Ok(vm) = (unsafe { jni::JavaVM::from_raw(vm_ptr) }) else {
-        eprintln!("[adm] JavaVM::from_raw failed; rustls-platform-verifier not initialized");
-        return;
-    };
+    let vm = unsafe { jni::JavaVM::from_raw(vm_ptr) };
     if let Err(e) = vm.attach_current_thread_for_scope(|env| -> Result<(), jni::errors::Error> {
-        let context = unsafe { jni::objects::JObject::from_raw(ctx_ptr) };
+        let context = unsafe { jni::objects::JObject::from_raw(env, ctx_ptr) };
         rustls_platform_verifier::android::init_with_env(env, context)
     }) {
         eprintln!("[adm] rustls_platform_verifier::android::init_with_env failed: {e}");
@@ -2284,6 +2336,7 @@ pub fn run() {
             delete_torrent,
             list_torrent_files,
             set_torrent_selected_files,
+            get_torrent_details,
             get_settings,
             save_settings
         ])

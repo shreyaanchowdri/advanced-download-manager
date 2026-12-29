@@ -55,7 +55,32 @@ export interface TorrentFileInfo {
   index: number;
   name: string;
   length: number;
+  downloadedBytes?: number;
   included: boolean;
+}
+
+export interface TorrentDetails {
+  id: number;
+  name: string;
+  infoHash: string;
+  source?: string | null;
+  outputFolder: string;
+  status: string;
+  error?: string | null;
+  finished: boolean;
+  percentage: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  uploadedBytes: number;
+  speedBytesPerSecond: number;
+  uploadSpeedBytesPerSecond: number;
+  peersLive: number;
+  peersSeen: number;
+  peersQueued: number;
+  peersConnecting: number;
+  fileCount: number;
+  files: TorrentFileInfo[];
+  trackers: string[];
 }
 
 export interface AppSettings {

@@ -2,11 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { SpeedGraph } from './components/SpeedGraph';
+import { TorrentDetailsModal } from './components/TorrentDetailsModal';
 import type {
   AppSettings,
   DownloadCategory,
   DownloadProgress,
   DownloadRequest,
+  TorrentDetails,
   TorrentFileInfo,
   TorrentProgress,
 } from '../../../packages/shared-types';
@@ -161,6 +163,56 @@ export default function App() {
     name: string;
     files: TorrentFileInfo[];
   } | null>(null);
+  const [torrentDetailsId, setTorrentDetailsId] = useState<number | null>(null);
+  const [torrentDetails, setTorrentDetails] = useState<TorrentDetails | null>(null);
+  const [torrentDetailsLoading, setTorrentDetailsLoading] = useState(false);
+  const [restoringTorrents, setRestoringTorrents] = useState(true);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setRestoringTorrents(false), 5000);
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  useEffect(() => {
+    if (torrents.length > 0 && restoringTorrents) {
+      setRestoringTorrents(false);
+    }
+  }, [torrents.length, restoringTorrents]);
+
+  const fetchTorrentDetails = useCallback(async (id: number) => {
+    try {
+      const details = await invoke<TorrentDetails>('get_torrent_details', { id });
+      setTorrentDetails(details);
+    } catch {
+      // Torrent may have been removed or is still initializing
+    }
+  }, []);
+
+  const openTorrentDetails = useCallback(
+    async (id: number) => {
+      setTorrentDetailsId(id);
+      setTorrentDetailsLoading(true);
+      try {
+        const details = await invoke<TorrentDetails>('get_torrent_details', { id });
+        setTorrentDetails(details);
+      } catch (e) {
+        setTorrentDetailsId(null);
+        setTorrentDetails(null);
+        setErrorMsg(String(e));
+      } finally {
+        setTorrentDetailsLoading(false);
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (torrentDetailsId === null) return;
+    const interval = window.setInterval(() => {
+      void fetchTorrentDetails(torrentDetailsId);
+    }, 2000);
+    return () => window.clearInterval(interval);
+  }, [torrentDetailsId, fetchTorrentDetails]);
 
   // qBittorrent-style filters & selection
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
@@ -1181,7 +1233,12 @@ export default function App() {
                 </div>
                 {filteredTransfers.length === 0 ? (
                   <div className="rounded-lg border border-dashed border-neutral-800 px-4 py-12 text-center text-xs text-neutral-500">
-                    No transfers match this filter. Paste a URL, magnet link, or `.torrent` above.
+                    <div>No transfers match this filter. Paste a URL, magnet link, or `.torrent` above.</div>
+                    {restoringTorrents && torrents.length === 0 && (
+                      <div className="mt-2 text-[11px] text-purple-300/80">
+                        Restoring saved torrents...
+                      </div>
+                    )}
                   </div>
                 ) : (
                   filteredTransfers.map((item) => {
@@ -1191,12 +1248,17 @@ export default function App() {
                     return (
                       <div
                         key={item.key}
-                        onClick={() => setSelectedKey(item.key)}
+                        onClick={() => {
+                          setSelectedKey(item.key);
+                          if (item.kind === 'torrent') {
+                            void openTorrentDetails(item.raw.id);
+                          }
+                        }}
                         className={`rounded-lg border p-3 ${
                           isSelected
                             ? 'border-emerald-500/50 bg-emerald-600/10'
                             : 'border-neutral-800 bg-neutral-900/80'
-                        }`}
+                        } ${item.kind === 'torrent' ? 'cursor-pointer' : ''}`}
                       >
                         <div className="flex items-start justify-between gap-2">
                           <div className="min-w-0 flex-1">
@@ -1338,7 +1400,12 @@ export default function App() {
                   {filteredTransfers.length === 0 ? (
                     <tr>
                       <td colSpan={8} className="py-16 text-center text-sm text-neutral-500">
-                        No transfers match this filter. Paste a URL, magnet link, or `.torrent` above.
+                        <div>No transfers match this filter. Paste a URL, magnet link, or `.torrent` above.</div>
+                        {restoringTorrents && torrents.length === 0 && (
+                          <div className="mt-2 text-xs text-purple-300/80">
+                            Restoring saved torrents...
+                          </div>
+                        )}
                       </td>
                     </tr>
                   ) : (
@@ -1349,7 +1416,12 @@ export default function App() {
                       return (
                         <tr
                           key={item.key}
-                          onClick={() => setSelectedKey(item.key)}
+                          onClick={() => {
+                            setSelectedKey(item.key);
+                            if (item.kind === 'torrent') {
+                              void openTorrentDetails(item.raw.id);
+                            }
+                          }}
                           className={`cursor-pointer transition-colors ${
                             isSelected
                               ? 'bg-emerald-600/15 text-neutral-100'
@@ -2357,6 +2429,26 @@ export default function App() {
           ↓ {formatBytes(totalSpeed)}/s
         </div>
       </footer>
+
+      {(torrentDetails || torrentDetailsLoading) && (
+        <TorrentDetailsModal
+          details={torrentDetails}
+          loading={torrentDetailsLoading}
+          onClose={() => {
+            setTorrentDetailsId(null);
+            setTorrentDetails(null);
+          }}
+          onRefresh={() =>
+            torrentDetailsId !== null
+              ? fetchTorrentDetails(torrentDetailsId)
+              : Promise.resolve()
+          }
+          onError={(msg) => setErrorMsg(msg)}
+          formatBytes={formatBytes}
+          formatEta={formatEta}
+          statusBadgeClass={statusBadgeClass}
+        />
+      )}
 
       {torrentFilesModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
