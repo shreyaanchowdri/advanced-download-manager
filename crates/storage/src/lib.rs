@@ -283,6 +283,9 @@ impl StorageRepository {
             default_connections: 16,
             global_speed_limit_bps: 0,
             proxy_url: None,
+            background_downloads_enabled: true,
+            live_progress_notifications: true,
+            completion_notifications: true,
         };
 
         for row in rows {
@@ -308,6 +311,15 @@ impl StorageRepository {
                 "proxy_url" if !v.trim().is_empty() => {
                     settings.proxy_url = Some(v);
                 }
+                "background_downloads_enabled" => {
+                    settings.background_downloads_enabled = v != "false" && v != "0";
+                }
+                "live_progress_notifications" => {
+                    settings.live_progress_notifications = v != "false" && v != "0";
+                }
+                "completion_notifications" => {
+                    settings.completion_notifications = v != "false" && v != "0";
+                }
                 _ => {}
             }
         }
@@ -330,6 +342,18 @@ impl StorageRepository {
                 settings.global_speed_limit_bps.to_string(),
             ),
             ("proxy_url", settings.proxy_url.clone().unwrap_or_default()),
+            (
+                "background_downloads_enabled",
+                settings.background_downloads_enabled.to_string(),
+            ),
+            (
+                "live_progress_notifications",
+                settings.live_progress_notifications.to_string(),
+            ),
+            (
+                "completion_notifications",
+                settings.completion_notifications.to_string(),
+            ),
         ];
         let mut tx = self.pool.begin().await?;
         for (k, v) in pairs {

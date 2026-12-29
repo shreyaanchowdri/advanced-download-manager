@@ -260,6 +260,9 @@ export default function App() {
     defaultConnections: 16,
     globalSpeedLimitBps: 0,
     proxyUrl: '',
+    backgroundDownloadsEnabled: true,
+    liveProgressNotifications: true,
+    completionNotifications: true,
   });
   const [folderPickerOpen, setFolderPickerOpen] = useState(false);
   const [destError, setDestError] = useState<string | null>(null);
@@ -2434,6 +2437,68 @@ export default function App() {
                   ))}
                 </div>
               </div>
+              <div className="rounded-xl border border-neutral-800 bg-neutral-950/60 p-4 space-y-3">
+                <div className="text-xs font-semibold text-neutral-200">
+                  Background Engine &amp; Notifications
+                </div>
+                <label className="flex cursor-pointer items-center justify-between gap-3 text-xs text-neutral-300">
+                  <div>
+                    <div className="font-medium text-neutral-200">Background Downloads</div>
+                    <div className="text-[11px] text-neutral-500">
+                      Keep active downloads &amp; torrents running when switching apps
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.backgroundDownloadsEnabled ?? true}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        backgroundDownloadsEnabled: e.target.checked,
+                      })
+                    }
+                    className="h-4 w-4 accent-emerald-500"
+                  />
+                </label>
+                <label className="flex cursor-pointer items-center justify-between gap-3 text-xs text-neutral-300">
+                  <div>
+                    <div className="font-medium text-neutral-200">Live Progress Notification</div>
+                    <div className="text-[11px] text-neutral-500">
+                      Show ongoing progress &amp; speed in the status bar while downloading
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.liveProgressNotifications ?? true}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        liveProgressNotifications: e.target.checked,
+                      })
+                    }
+                    className="h-4 w-4 accent-emerald-500"
+                  />
+                </label>
+                <label className="flex cursor-pointer items-center justify-between gap-3 text-xs text-neutral-300">
+                  <div>
+                    <div className="font-medium text-neutral-200">Completion Notifications</div>
+                    <div className="text-[11px] text-neutral-500">
+                      Notify when a download or torrent finishes
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.completionNotifications ?? true}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        completionNotifications: e.target.checked,
+                      })
+                    }
+                    className="h-4 w-4 accent-emerald-500"
+                  />
+                </label>
+              </div>
               <div className="flex items-center gap-3 pt-2">
                 <button
                   onClick={handleSaveSettings}
@@ -2450,6 +2515,9 @@ export default function App() {
                       defaultConnections: 16,
                       globalSpeedLimitBps: 0,
                       proxyUrl: '',
+                      backgroundDownloadsEnabled: true,
+                      liveProgressNotifications: true,
+                      completionNotifications: true,
                     })
                   }
                   className="rounded-lg border border-neutral-700 bg-neutral-950 px-4 py-2 text-sm text-neutral-300 hover:bg-neutral-800"

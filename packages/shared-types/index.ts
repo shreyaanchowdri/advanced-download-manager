@@ -89,4 +89,7 @@ export interface AppSettings {
   defaultConnections: number;
   globalSpeedLimitBps: number;
   proxyUrl?: string;
+  backgroundDownloadsEnabled?: boolean;
+  liveProgressNotifications?: boolean;
+  completionNotifications?: boolean;
 }

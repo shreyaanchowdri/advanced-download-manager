@@ -162,6 +162,10 @@ pub struct TorrentDetails {
     pub trackers: Vec<String>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -170,4 +174,10 @@ pub struct AppSettings {
     pub default_connections: u8,
     pub global_speed_limit_bps: u64,
     pub proxy_url: Option<String>,
+    #[serde(default = "default_true")]
+    pub background_downloads_enabled: bool,
+    #[serde(default = "default_true")]
+    pub live_progress_notifications: bool,
+    #[serde(default = "default_true")]
+    pub completion_notifications: bool,
 }

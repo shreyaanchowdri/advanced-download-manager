@@ -2814,14 +2814,68 @@ pub fn run() {
                 );
                 let engine_notify = Arc::clone(&engine);
                 let torrents_notify = Arc::clone(&torrents);
+                let default_dest_notify = default_dest.clone();
+                let app_notify = app.handle().clone();
                 let notify_path = data_dir.join("adm_notify_status.json");
                 let notify_tmp = data_dir.join("adm_notify_status.json.tmp");
                 let mediastore_queue_path = data_dir.join("adm_mediastore_queue.txt");
+                let pending_intents_path = data_dir.join("adm_pending_intents.txt");
+                let pending_intents_proc = data_dir.join("adm_pending_intents.processing");
                 tauri::async_runtime::spawn(async move {
                     let mut known_completed = std::collections::HashSet::<String>::new();
                     let mut seeded_completed = false;
+                    let mut known_completed_torrents = std::collections::HashSet::<String>::new();
+                    let mut seeded_torrents = false;
+                    let mut completed_events: Vec<serde_json::Value> = Vec::new();
                     loop {
-                        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                        tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+
+                        // Drain "Open with ADM" magnet / .torrent intents
+                        if tokio::fs::try_exists(&pending_intents_path)
+                            .await
+                            .unwrap_or(false)
+                            && tokio::fs::rename(&pending_intents_path, &pending_intents_proc)
+                                .await
+                                .is_ok()
+                        {
+                            if let Ok(raw) = tokio::fs::read_to_string(&pending_intents_proc).await
+                            {
+                                let _ = tokio::fs::remove_file(&pending_intents_proc).await;
+                                let dest_dir = engine_notify
+                                    .storage
+                                    .get_settings(&default_dest_notify)
+                                    .await
+                                    .map(|s| s.default_destination)
+                                    .unwrap_or_else(|_| default_dest_notify.clone());
+                                for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                                    let src = line.to_string();
+                                    let t_ref = Arc::clone(&torrents_notify);
+                                    let st_ref = engine_notify.storage.clone();
+                                    let d_ref = dest_dir.clone();
+                                    let a_ref = app_notify.clone();
+                                    tokio::spawn(async move {
+                                        match t_ref.add_torrent_to_dir(&src, Some(&d_ref)).await {
+                                            Ok(progress) => {
+                                                let _ = st_ref
+                                                    .upsert_saved_torrent(&SavedTorrent {
+                                                        info_hash: progress.info_hash,
+                                                        source: src.clone(),
+                                                        name: progress.name,
+                                                        destination: d_ref,
+                                                        status: progress.status,
+                                                    })
+                                                    .await;
+                                                let _ = a_ref.emit("browser-magnet-captured", src);
+                                            }
+                                            Err(e) => {
+                                                let _ = a_ref.emit("torrent-error", e.to_string());
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                        }
+
                         let mut active = 0usize;
                         let mut total_speed: u64 = 0;
                         let mut sum_pct: f64 = 0.0;
@@ -2835,6 +2889,11 @@ pub fn run() {
                                         known_completed.insert(d.id.clone());
                                     } else if known_completed.insert(d.id.clone()) {
                                         newly_completed_paths.push(d.destination.clone());
+                                        completed_events.push(serde_json::json!({
+                                            "id": format!("dl:{}", d.id),
+                                            "title": "Download Complete",
+                                            "text": d.filename,
+                                        }));
                                     }
                                 } else if matches!(
                                     d.status,
@@ -2871,7 +2930,17 @@ pub fn run() {
                         if let Ok(ts) = torrents_notify.list_torrents().await {
                             for t in ts {
                                 let s = t.status.to_ascii_lowercase();
-                                if s == "live"
+                                if s == "completed" {
+                                    if !seeded_torrents {
+                                        known_completed_torrents.insert(t.info_hash.clone());
+                                    } else if known_completed_torrents.insert(t.info_hash.clone()) {
+                                        completed_events.push(serde_json::json!({
+                                            "id": format!("tor:{}", t.info_hash),
+                                            "title": "Torrent Complete",
+                                            "text": t.name,
+                                        }));
+                                    }
+                                } else if s == "live"
                                     || s == "downloading"
                                     || s == "initializing"
                                     || s == "queued"
@@ -2885,7 +2954,24 @@ pub fn run() {
                                     }
                                 }
                             }
+                            seeded_torrents = true;
                         }
+                        if completed_events.len() > 20 {
+                            let drain_n = completed_events.len() - 20;
+                            completed_events.drain(0..drain_n);
+                        }
+                        let (bg_enabled, live_notifs, done_notifs) = engine_notify
+                            .storage
+                            .get_settings(&default_dest_notify)
+                            .await
+                            .map(|s| {
+                                (
+                                    s.background_downloads_enabled,
+                                    s.live_progress_notifications,
+                                    s.completion_notifications,
+                                )
+                            })
+                            .unwrap_or((true, true, true));
                         let avg_pct = if pct_count > 0 {
                             (sum_pct / pct_count as f64).round() as u64
                         } else {
@@ -2905,7 +2991,11 @@ pub fn run() {
                                 "No active downloads".to_string()
                             } else {
                                 format!("{avg_pct}% • {speed_mb:.2} MB/s")
-                            }
+                            },
+                            "backgroundDownloadsEnabled": bg_enabled,
+                            "liveProgressNotifications": live_notifs,
+                            "completionNotifications": done_notifs,
+                            "completedEvents": completed_events,
                         });
                         if tokio::fs::write(&notify_tmp, payload.to_string())
                             .await

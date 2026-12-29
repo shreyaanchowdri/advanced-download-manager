@@ -197,6 +197,7 @@ impl DownloadEngine {
             ) {
                 job.status = DownloadStatus::Paused;
                 job.speed_bytes_per_second = 0;
+                job.eta_seconds = None;
                 self.storage.upsert_download(&job).await?;
             }
         }
@@ -216,6 +217,7 @@ impl DownloadEngine {
             cleanup_part_files(&job.destination, &segs).await;
             job.status = DownloadStatus::Cancelled;
             job.speed_bytes_per_second = 0;
+            job.eta_seconds = None;
             self.storage.upsert_download(&job).await?;
         }
         Ok(())
@@ -475,7 +477,11 @@ impl DownloadEngine {
                 segments = vec![SegmentRecord {
                     segment_index: 0,
                     start_byte: 0,
-                    end_byte: probe.content_length.and_then(|t| t.checked_sub(1)),
+                    end_byte: if probe.accepts_ranges {
+                        probe.content_length.and_then(|t| t.checked_sub(1))
+                    } else {
+                        None
+                    },
                     downloaded_bytes: 0,
                     done: false,
                 }];
@@ -561,6 +567,7 @@ impl DownloadEngine {
         // Background speed & progress reporter
         let mut last_bytes = initial_total_downloaded;
         let mut last_tick = std::time::Instant::now();
+        let mut smoothed_speed: f64 = 0.0;
         let mut ticker = tokio::time::interval(std::time::Duration::from_millis(250));
         let mut all_done = false;
 
@@ -569,8 +576,13 @@ impl DownloadEngine {
             let cur = total_counter.load(Ordering::Relaxed);
             let elapsed = last_tick.elapsed().as_secs_f64();
             if elapsed >= 0.25 {
-                job.speed_bytes_per_second =
-                    ((cur.saturating_sub(last_bytes)) as f64 / elapsed) as u64;
+                let instant_speed = (cur.saturating_sub(last_bytes)) as f64 / elapsed;
+                smoothed_speed = if smoothed_speed <= 0.0 {
+                    instant_speed
+                } else {
+                    0.35 * instant_speed + 0.65 * smoothed_speed
+                };
+                job.speed_bytes_per_second = smoothed_speed.round() as u64;
                 last_bytes = cur;
                 last_tick = std::time::Instant::now();
             }
@@ -591,6 +603,7 @@ impl DownloadEngine {
         let signal = *ctrl_rx.borrow();
         job.downloaded_bytes = total_counter.load(Ordering::Relaxed);
         job.speed_bytes_per_second = 0;
+        job.eta_seconds = None;
         job.percentage = calc_percentage(job.downloaded_bytes, job.total_bytes);
 
         match signal {
@@ -884,7 +897,13 @@ async fn merge_part_files(dest: &str, segments: &[SegmentRecord]) -> Result<(), 
                 format!("missing segment file: {}", single.display()),
             ));
         }
-        fs::rename(&single, dest).await?;
+        if fs::try_exists(dest).await.unwrap_or(false) {
+            let _ = fs::remove_file(dest).await;
+        }
+        if fs::rename(&single, dest).await.is_err() {
+            fs::copy(&single, dest).await?;
+            let _ = fs::remove_file(&single).await;
+        }
         return Ok(());
     }
 

@@ -227,31 +227,49 @@ impl NetworkClient {
         let mut last_modified = None;
         let mut suggested_filename = None;
 
-        let mut head_req = self.client.head(url);
-        if let Some(hdrs) = custom_headers {
-            for (k, v) in hdrs {
-                head_req = head_req.header(k.as_str(), v.as_str());
+        let mut head_ok = false;
+        for attempt in 0..=1u32 {
+            let mut head_req = self.client.head(url);
+            if let Some(hdrs) = custom_headers {
+                for (k, v) in hdrs {
+                    head_req = head_req.header(k.as_str(), v.as_str());
+                }
             }
-        }
+            match head_req.send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status.is_success() {
+                        head_ok = true;
+                        let headers = resp.headers();
+                        content_length = headers
+                            .get(header::CONTENT_LENGTH)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.parse::<u64>().ok());
 
-        if let Ok(resp) = head_req.send().await {
-            if resp.status().is_success() {
-                let headers = resp.headers();
-                content_length = headers
-                    .get(header::CONTENT_LENGTH)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.parse::<u64>().ok());
+                        accepts_ranges = headers
+                            .get(header::ACCEPT_RANGES)
+                            .and_then(|v| v.to_str().ok())
+                            .map(|v| v.eq_ignore_ascii_case("bytes"))
+                            .unwrap_or(false);
 
-                accepts_ranges = headers
-                    .get(header::ACCEPT_RANGES)
-                    .and_then(|v| v.to_str().ok())
-                    .map(|v| v.eq_ignore_ascii_case("bytes"))
-                    .unwrap_or(false);
-
-                etag = header_str(headers, header::ETAG);
-                last_modified = header_str(headers, header::LAST_MODIFIED);
-                suggested_filename =
-                    parse_content_disposition(headers.get(header::CONTENT_DISPOSITION));
+                        etag = header_str(headers, header::ETAG);
+                        last_modified = header_str(headers, header::LAST_MODIFIED);
+                        suggested_filename =
+                            parse_content_disposition(headers.get(header::CONTENT_DISPOSITION));
+                        break;
+                    }
+                    if is_retryable_status(status) && attempt == 0 {
+                        let delay = parse_retry_after(resp.headers())
+                            .unwrap_or_else(|| backoff_duration(attempt));
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    break;
+                }
+                Err(_) if attempt == 0 => {
+                    tokio::time::sleep(backoff_duration(attempt)).await;
+                }
+                Err(_) => break,
             }
         }
 
@@ -271,11 +289,17 @@ impl NetworkClient {
                             resp_opt = Some(resp);
                             break;
                         }
+                        if status == StatusCode::RANGE_NOT_SATISFIABLE && head_ok {
+                            break;
+                        }
                         if is_retryable_status(status) && attempt < 3 {
                             let delay = parse_retry_after(resp.headers())
                                 .unwrap_or_else(|| backoff_duration(attempt));
                             tokio::time::sleep(delay).await;
                             continue;
+                        }
+                        if head_ok {
+                            break;
                         }
                         return Err(NetworkError::UnexpectedStatus(status));
                     }
@@ -283,35 +307,41 @@ impl NetworkClient {
                         let _ = e;
                         tokio::time::sleep(backoff_duration(attempt)).await;
                     }
-                    Err(e) => return Err(NetworkError::Http(e)),
+                    Err(e) => {
+                        if head_ok {
+                            break;
+                        }
+                        return Err(NetworkError::Http(e));
+                    }
                 }
             }
-            let resp = resp_opt.ok_or(NetworkError::UnexpectedStatus(
-                StatusCode::SERVICE_UNAVAILABLE,
-            ))?;
-            let status = resp.status();
-            let headers = resp.headers();
-            if etag.is_none() {
-                etag = header_str(headers, header::ETAG);
-            }
-            if last_modified.is_none() {
-                last_modified = header_str(headers, header::LAST_MODIFIED);
-            }
-            if suggested_filename.is_none() {
-                suggested_filename =
-                    parse_content_disposition(headers.get(header::CONTENT_DISPOSITION));
-            }
+            if let Some(resp) = resp_opt {
+                let status = resp.status();
+                let headers = resp.headers();
+                if etag.is_none() {
+                    etag = header_str(headers, header::ETAG);
+                }
+                if last_modified.is_none() {
+                    last_modified = header_str(headers, header::LAST_MODIFIED);
+                }
+                if suggested_filename.is_none() {
+                    suggested_filename =
+                        parse_content_disposition(headers.get(header::CONTENT_DISPOSITION));
+                }
 
-            if status == StatusCode::PARTIAL_CONTENT {
-                if let Some(total) = parse_content_range_total(headers.get(header::CONTENT_RANGE)) {
-                    content_length = Some(total);
-                    accepts_ranges = true;
+                if status == StatusCode::PARTIAL_CONTENT {
+                    if let Some(total) =
+                        parse_content_range_total(headers.get(header::CONTENT_RANGE))
+                    {
+                        content_length = Some(total);
+                        accepts_ranges = true;
+                    }
+                } else if status.is_success() && content_length.is_none() {
+                    content_length = headers
+                        .get(header::CONTENT_LENGTH)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.parse::<u64>().ok());
                 }
-            } else if status.is_success() && content_length.is_none() {
-                content_length = headers
-                    .get(header::CONTENT_LENGTH)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.parse::<u64>().ok());
             }
         }
 

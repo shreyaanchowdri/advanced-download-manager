@@ -53,6 +53,35 @@ fn patch_android_manifest() {
         }
     }
 
+    if !content.contains("application/x-bittorrent") {
+        let torrent_intent = concat!(
+            "            <intent-filter>\n",
+            "                <action android:name=\"android.intent.action.VIEW\" />\n",
+            "                <category android:name=\"android.intent.category.DEFAULT\" />\n",
+            "                <category android:name=\"android.intent.category.BROWSABLE\" />\n",
+            "                <data android:scheme=\"file\" />\n",
+            "                <data android:scheme=\"content\" />\n",
+            "                <data android:scheme=\"http\" />\n",
+            "                <data android:scheme=\"https\" />\n",
+            "                <data android:mimeType=\"application/x-bittorrent\" />\n",
+            "            </intent-filter>\n",
+            "            <intent-filter>\n",
+            "                <action android:name=\"android.intent.action.VIEW\" />\n",
+            "                <category android:name=\"android.intent.category.DEFAULT\" />\n",
+            "                <category android:name=\"android.intent.category.BROWSABLE\" />\n",
+            "                <data android:scheme=\"file\" />\n",
+            "                <data android:scheme=\"content\" />\n",
+            "                <data android:scheme=\"http\" />\n",
+            "                <data android:scheme=\"https\" />\n",
+            "                <data android:host=\"*\" />\n",
+            "                <data android:pathPattern=\".*\\\\.torrent\" />\n",
+            "            </intent-filter>\n"
+        );
+        if let Some(pos) = content.find("</activity>") {
+            content.insert_str(pos, torrent_intent);
+        }
+    }
+
     if content != original {
         let _ = std::fs::write(manifest_path, content);
     }
@@ -88,25 +117,28 @@ import android.webkit.MimeTypeMap
 import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
+import java.util.Collections
 
 class DownloadForegroundService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private var wakeLock: PowerManager.WakeLock? = null
     private val channelId = "adm_downloads"
+    private val completedChannelId = "adm_completed"
     private val notifId = 1001
     private var idleTicks = 0
+    private val notifiedCompleted = Collections.synchronizedSet(HashSet<String>())
 
     private val ticker = object : Runnable {
         override fun run() {
             updateNotificationFromStatus()
-            handler.postDelayed(this, 1500)
+            handler.postDelayed(this, 1000)
         }
     }
 
     override fun onCreate() {
         super.onCreate()
-        createChannel()
-        val notif = buildNotification("ADM Background Engine", "Checking transfers...", false)
+        createChannels()
+        val notif = buildNotification(channelId, "ADM Background Engine", "Checking transfers...", false, android.R.drawable.stat_sys_download)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(notifId, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
@@ -128,11 +160,13 @@ class DownloadForegroundService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun createChannel() {
+    private fun createChannels() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             val ch = NotificationChannel(channelId, "Active Downloads", NotificationManager.IMPORTANCE_LOW)
             nm.createNotificationChannel(ch)
+            val doneCh = NotificationChannel(completedChannelId, "Completed Downloads", NotificationManager.IMPORTANCE_DEFAULT)
+            nm.createNotificationChannel(doneCh)
         }
     }
 
@@ -157,6 +191,17 @@ class DownloadForegroundService : Service() {
     @Volatile
     private var isExporting = false
 
+    private fun stopFg() {
+        if (!isForeground) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } else {
+            @Suppress("DEPRECATION")
+            stopForeground(true)
+        }
+        isForeground = false
+    }
+
     private fun updateNotificationFromStatus() {
         processMediaStoreQueueAsync()
         try {
@@ -166,11 +211,39 @@ class DownloadForegroundService : Service() {
             val active = obj.optInt("active", 0)
             val title = obj.optString("title", "ADM Downloads")
             val text = obj.optString("text", "")
+            val bgEnabled = obj.optBoolean("backgroundDownloadsEnabled", true)
+            val liveNotifs = obj.optBoolean("liveProgressNotifications", true)
+            val doneNotifs = obj.optBoolean("completionNotifications", true)
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            if (active > 0) {
+
+            if (doneNotifs) {
+                val arr = obj.optJSONArray("completedEvents")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val ev = arr.optJSONObject(i) ?: continue
+                        val evId = ev.optString("id", "")
+                        if (evId.isEmpty() || !notifiedCompleted.add(evId)) continue
+                        if (notifiedCompleted.size > 200) notifiedCompleted.clear()
+                        val evTitle = ev.optString("title", "Download Complete")
+                        val evText = ev.optString("text", "")
+                        val doneNotif = buildNotification(
+                            completedChannelId,
+                            evTitle,
+                            evText,
+                            false,
+                            android.R.drawable.stat_sys_download_done
+                        )
+                        nm.notify(2000 + (evId.hashCode() and 0x0FFF), doneNotif)
+                    }
+                }
+            }
+
+            if (active > 0 && bgEnabled) {
                 idleTicks = 0
                 acquireWakeLock()
-                val notif = buildNotification(title, text, true)
+                val notifTitle = if (liveNotifs) title else "ADM Background Engine"
+                val notifText = if (liveNotifs) text else "Running in background"
+                val notif = buildNotification(channelId, notifTitle, notifText, true, android.R.drawable.stat_sys_download)
                 if (!isForeground) {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         startForeground(notifId, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
@@ -181,17 +254,20 @@ class DownloadForegroundService : Service() {
                 } else {
                     nm.notify(notifId, notif)
                 }
+            } else if (active > 0 && liveNotifs) {
+                idleTicks = 0
+                releaseWakeLock()
+                stopFg()
+                val notif = buildNotification(channelId, title, text, true, android.R.drawable.stat_sys_download)
+                nm.notify(notifId, notif)
             } else {
                 releaseWakeLock()
                 idleTicks += 1
-                if (idleTicks >= 3 && isForeground) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                        stopForeground(STOP_FOREGROUND_REMOVE)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        stopForeground(true)
+                if (idleTicks >= 3 || !bgEnabled) {
+                    stopFg()
+                    if (!liveNotifs || active == 0) {
+                        nm.cancel(notifId)
                     }
-                    isForeground = false
                 }
             }
         } catch (_: Exception) {
@@ -207,13 +283,21 @@ class DownloadForegroundService : Service() {
         isExporting = true
         Thread {
             try {
-                val lines = procFile.readLines().map { it.trim() }.filter { it.isNotEmpty() }
+                val lines = procFile.readLines().map { it.trim() }.filter { it.isNotEmpty() }.distinct()
                 procFile.delete()
+                @Suppress("DEPRECATION")
+                val publicDlPath = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)?.absolutePath
+                val appPrivateRoot = filesDir?.absolutePath
                 for (path in lines) {
                     val src = File(path)
                     if (!src.exists() || !src.isFile) continue
                     val ext = src.extension.lowercase()
                     val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+                    val alreadyPublic = publicDlPath != null && src.absolutePath.startsWith(publicDlPath)
+                    if (alreadyPublic) {
+                        MediaScannerConnection.scanFile(this, arrayOf(src.absolutePath), arrayOf(mime), null)
+                        continue
+                    }
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         val values = ContentValues().apply {
                             put(MediaStore.Downloads.DISPLAY_NAME, src.name)
@@ -223,12 +307,22 @@ class DownloadForegroundService : Service() {
                         }
                         val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                         if (uri != null) {
-                            contentResolver.openOutputStream(uri)?.use { out ->
-                                FileInputStream(src).use { inp -> inp.copyTo(out) }
+                            var copied = false
+                            try {
+                                contentResolver.openOutputStream(uri)?.use { out ->
+                                    FileInputStream(src).use { inp -> inp.copyTo(out) }
+                                    out.flush()
+                                    copied = true
+                                }
+                                values.clear()
+                                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                                contentResolver.update(uri, values, null, null)
+                                if (copied && appPrivateRoot != null && src.absolutePath.startsWith(appPrivateRoot)) {
+                                    src.delete()
+                                }
+                            } catch (_: Exception) {
+                                try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}
                             }
-                            values.clear()
-                            values.put(MediaStore.Downloads.IS_PENDING, 0)
-                            contentResolver.update(uri, values, null, null)
                         }
                     } else {
                         MediaScannerConnection.scanFile(this, arrayOf(src.absolutePath), arrayOf(mime), null)
@@ -241,7 +335,7 @@ class DownloadForegroundService : Service() {
         }.start()
     }
 
-    private fun buildNotification(title: String, text: String, ongoing: Boolean): Notification {
+    private fun buildNotification(chId: String, title: String, text: String, ongoing: Boolean, iconRes: Int): Notification {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -252,7 +346,7 @@ class DownloadForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Notification.Builder(this, channelId)
+            Notification.Builder(this, chId)
         } else {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
@@ -260,8 +354,9 @@ class DownloadForegroundService : Service() {
         return builder
             .setContentTitle(title)
             .setContentText(text)
-            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setSmallIcon(iconRes)
             .setOngoing(ongoing)
+            .setAutoCancel(!ongoing)
             .setContentIntent(pi)
             .build()
     }
@@ -342,6 +437,16 @@ class MainActivity : TauriActivity() {
       }
       installCaptureWebViewClient()
     }
+    if (Build.VERSION.SDK_INT >= 33) {
+      try {
+        val perm = "android.permission.POST_NOTIFICATIONS"
+        if (checkSelfPermission(perm) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+          requestPermissions(arrayOf(perm), 101)
+        }
+      } catch (_: Exception) {
+      }
+    }
+    handleIntent(intent)
     val svcIntent = Intent(this, DownloadForegroundService::class.java)
     try {
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -644,15 +749,34 @@ class MainActivity : TauriActivity() {
   }
 
   private fun handleIntent(intent: Intent?) {
-    val data = intent?.dataString
-    if (data != null && data.startsWith("magnet:")) {
-      val uri = android.net.Uri.parse(data)
-      val tauriIntent = Intent("android.intent.action.VIEW").apply {
-        setData(uri)
-        addCategory("android.intent.category.BROWSABLE")
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+    if (intent == null) return
+    val uri = intent.data ?: return
+    val data = uri.toString()
+    val low = data.lowercase()
+    val isTorrent = low.startsWith("magnet:?")
+      || low.endsWith(".torrent")
+      || low.contains(".torrent?")
+      || intent.type?.lowercase() == "application/x-bittorrent"
+    if (!isTorrent) return
+    captureExecutor.execute {
+      try {
+        val resolved = if (low.startsWith("content://")) {
+          val outFile = File(cacheDir, "intent_${System.currentTimeMillis()}.torrent")
+          contentResolver.openInputStream(uri)?.use { inp ->
+            outFile.outputStream().use { out -> inp.copyTo(out) }
+          }
+          if (outFile.exists() && outFile.length() > 0) outFile.absolutePath else return@execute
+        } else if (low.startsWith("file://")) {
+          uri.path ?: data
+        } else {
+          data
+        }
+        val qFile = File(filesDir, "adm_pending_intents.txt")
+        synchronized(seenMedia) {
+          qFile.appendText(resolved + "\n")
+        }
+      } catch (_: Exception) {
       }
-      sendBroadcast(tauriIntent)
     }
   }
 }
@@ -756,9 +880,40 @@ fn patch_android_gradle() {
     }
 }
 
+fn patch_android_proguard() {
+    let app_dir = std::path::Path::new("gen/android/app");
+    if !app_dir.exists() {
+        return;
+    }
+    let proguard_path = app_dir.join("proguard-rules.pro");
+    println!("cargo:rerun-if-changed={}", proguard_path.display());
+    let mut content = std::fs::read_to_string(&proguard_path).unwrap_or_default();
+    let original = content.clone();
+    let rule1 = "-keep class org.rustls.platformverifier.** { *; }";
+    let rule2 = "-keepclassmembers class org.rustls.platformverifier.** { *; }";
+    if !content.contains(rule1) {
+        if !content.is_empty() && !content.ends_with('\n') {
+            content.push('\n');
+        }
+        content.push_str(rule1);
+        content.push('\n');
+    }
+    if !content.contains(rule2) {
+        if !content.is_empty() && !content.ends_with('\n') {
+            content.push('\n');
+        }
+        content.push_str(rule2);
+        content.push('\n');
+    }
+    if content != original {
+        let _ = std::fs::write(&proguard_path, content);
+    }
+}
+
 fn main() {
     patch_android_manifest();
     patch_android_gradle();
+    patch_android_proguard();
     write_android_foreground_service();
     sync_android_icons();
     tauri_build::build()
