@@ -1981,6 +1981,14 @@ pub fn run() {
             ));
 
             if cfg!(target_os = "android") {
+                let bridge_info = serde_json::json!({
+                    "port": capture_port,
+                    "token": capture_token,
+                });
+                let _ = std::fs::write(
+                    data_dir.join("adm_capture_bridge.json"),
+                    bridge_info.to_string(),
+                );
                 let engine_notify = Arc::clone(&engine);
                 let torrents_notify = Arc::clone(&torrents);
                 let notify_path = data_dir.join("adm_notify_status.json");

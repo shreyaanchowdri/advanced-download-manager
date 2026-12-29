@@ -274,16 +274,37 @@ class DownloadForegroundService : Service() {
         let act_code = r#"package com.adm.desktop
 
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Color
+import android.net.http.SslError
 import android.os.Build
 import android.os.Bundle
 import android.view.View
+import android.view.ViewGroup
+import android.webkit.SslErrorHandler
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.activity.enableEdgeToEdge
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import org.json.JSONObject
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import java.util.Collections
+import java.util.concurrent.Executors
 
 class MainActivity : TauriActivity() {
+  private val captureExecutor = Executors.newSingleThreadExecutor()
+  private val seenMedia = Collections.synchronizedSet(HashSet<String>())
+  private var bridgePort: Int = 0
+  private var bridgeToken: String = ""
+
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     enableEdgeToEdge()
@@ -307,6 +328,7 @@ class MainActivity : TauriActivity() {
         }
         ViewCompat.requestApplyInsets(contentView)
       }
+      installCaptureWebViewClient()
     }
     val svcIntent = Intent(this, DownloadForegroundService::class.java)
     try {
@@ -316,6 +338,139 @@ class MainActivity : TauriActivity() {
         startService(svcIntent)
       }
     } catch (_: Exception) {
+    }
+  }
+
+  private fun findWebView(view: View?): WebView? {
+    if (view is WebView) return view
+    if (view is ViewGroup) {
+      for (i in 0 until view.childCount) {
+        val found = findWebView(view.getChildAt(i))
+        if (found != null) return found
+      }
+    }
+    return null
+  }
+
+  private fun loadBridgeInfo(): Pair<Int, String>? {
+    if (bridgePort > 0 && bridgeToken.isNotEmpty()) return Pair(bridgePort, bridgeToken)
+    val candidates = listOfNotNull(
+      filesDir?.let { File(it, "adm_capture_bridge.json") },
+      getExternalFilesDir(null)?.let { File(it, "adm_capture_bridge.json") }
+    )
+    for (f in candidates) {
+      if (f.exists()) {
+        try {
+          val obj = JSONObject(f.readText())
+          val p = obj.optInt("port", 0)
+          val t = obj.optString("token", "")
+          if (p > 0 && t.isNotEmpty()) {
+            bridgePort = p
+            bridgeToken = t
+            return Pair(p, t)
+          }
+        } catch (_: Exception) {
+        }
+      }
+    }
+    return null
+  }
+
+  private fun looksLikeMediaUrl(url: String): Boolean {
+    val low = url.lowercase()
+    if (!low.startsWith("http://") && !low.startsWith("https://")) return false
+    if (low.contains("127.0.0.1") || low.contains("tauri.localhost")) return false
+    if (Regex("\\.(js|mjs|css|png|jpe?g|gif|svg|webp|ico|woff2?|ttf|eot|otf|ts|m4s|wasm)(\\?|$)").containsMatchIn(low)) return false
+    return Regex("\\.(m3u8|mpd|mp4|webm|mkv|mov|avi|m4v|mp3|m4a|aac|flac|wav|ogg|opus|vtt|srt|ass|ssa|pdf|zip|rar|7z|apk|torrent)(\\?|$)").containsMatchIn(low) ||
+      low.contains("/videoplayback") ||
+      low.contains("/api/timedtext") ||
+      low.contains("mime=video") ||
+      low.contains("mime%3dvideo") ||
+      low.contains("mime=audio") ||
+      low.contains("mime%3daudio") ||
+      low.contains(".m3u8") ||
+      low.contains(".mpd")
+  }
+
+  private fun forwardMediaUrl(url: String, referer: String?, ua: String?) {
+    if (!looksLikeMediaUrl(url)) return
+    synchronized(seenMedia) {
+      if (seenMedia.contains(url)) return
+      if (seenMedia.size > 500) seenMedia.clear()
+      seenMedia.add(url)
+    }
+    captureExecutor.execute {
+      val info = loadBridgeInfo() ?: return@execute
+      try {
+        val sb = StringBuilder("http://127.0.0.1:")
+          .append(info.first)
+          .append("/capture?token=")
+          .append(URLEncoder.encode(info.second, "UTF-8"))
+          .append("&url=")
+          .append(URLEncoder.encode(url, "UTF-8"))
+        if (!referer.isNullOrEmpty()) {
+          sb.append("&ref=").append(URLEncoder.encode(referer, "UTF-8"))
+        }
+        if (!ua.isNullOrEmpty()) {
+          sb.append("&ua=").append(URLEncoder.encode(ua, "UTF-8"))
+        }
+        val conn = URL(sb.toString()).openConnection() as HttpURLConnection
+        conn.connectTimeout = 1500
+        conn.readTimeout = 1500
+        conn.requestMethod = "GET"
+        conn.responseCode
+        conn.disconnect()
+      } catch (_: Exception) {
+      }
+    }
+  }
+
+  private fun installCaptureWebViewClient() {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+    val wv = findWebView(window.decorView) ?: return
+    val orig = wv.webViewClient
+    wv.webViewClient = object : WebViewClient() {
+      override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+        if (request != null) {
+          val u = request.url?.toString() ?: ""
+          val hdrs = request.requestHeaders
+          forwardMediaUrl(u, hdrs?.get("Referer"), hdrs?.get("User-Agent"))
+        }
+        return orig.shouldInterceptRequest(view, request)
+      }
+
+      override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+        return orig.shouldOverrideUrlLoading(view, request)
+      }
+
+      @Suppress("DEPRECATION")
+      override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
+        return orig.shouldOverrideUrlLoading(view, url)
+      }
+
+      override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+        orig.onPageStarted(view, url, favicon)
+      }
+
+      override fun onPageFinished(view: WebView?, url: String?) {
+        orig.onPageFinished(view, url)
+      }
+
+      override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
+        orig.onReceivedError(view, request, error)
+      }
+
+      override fun onReceivedHttpError(view: WebView?, request: WebResourceRequest?, errorResponse: WebResourceResponse?) {
+        orig.onReceivedHttpError(view, request, errorResponse)
+      }
+
+      override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
+        orig.onReceivedSslError(view, handler, error)
+      }
+
+      override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+        orig.doUpdateVisitedHistory(view, url, isReload)
+      }
     }
   }
 
