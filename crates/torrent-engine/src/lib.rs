@@ -30,6 +30,13 @@ const FALLBACK_TRACKERS: &[&str] = &[
     "udp://public.popcorn-tracker.org:6969/announce",
     "udp://explodie.org:6969/announce",
     "udp://tracker1.bt.moack.co.kr:80/announce",
+    "https://tracker.moeking.me:443/announce",
+    "http://tracker.vanitycore.co:6969/announce",
+    "http://tracker.moxing.party:6969/announce",
+    "http://tracker.lintk.me:2710/announce",
+    "http://tracker.torrent.eu.org:451/announce",
+    "http://open.tracker.cl:1337/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
 ];
 
 #[derive(Debug, Error)]
@@ -148,8 +155,16 @@ impl TorrentEngine {
                     let connect = ConnectionOptions {
                         enable_tcp: true,
                         peer_opts: Some(PeerConnectionOptions {
-                            connect_timeout: Some(Duration::from_secs(6)),
-                            read_write_timeout: Some(Duration::from_secs(15)),
+                            connect_timeout: if cfg!(target_os = "android") {
+                                Some(Duration::from_secs(45))
+                            } else {
+                                Some(Duration::from_secs(12))
+                            },
+                            read_write_timeout: if cfg!(target_os = "android") {
+                                Some(Duration::from_secs(60))
+                            } else {
+                                Some(Duration::from_secs(20))
+                            },
                             ..Default::default()
                         }),
                         ..Default::default()
@@ -164,8 +179,16 @@ impl TorrentEngine {
                         listen,
                         connect: Some(connect),
                         trackers,
-                        peer_limit: Some(300),
-                        concurrent_init_limit: Some(16),
+                        peer_limit: if cfg!(target_os = "android") {
+                            Some(150)
+                        } else {
+                            Some(300)
+                        },
+                        concurrent_init_limit: if cfg!(target_os = "android") {
+                            Some(6)
+                        } else {
+                            Some(16)
+                        },
                         disable_local_service_discovery: cfg!(target_os = "android"),
                         ..Default::default()
                     }
@@ -268,14 +291,14 @@ impl TorrentEngine {
             .into_handle()
             .ok_or_else(|| TorrentError::Session("torrent handle unavailable".into()))?;
 
-        // Poll handle.stats() for up to 30s waiting for metadata to arrive.
+        // Poll handle.stats() for up to 90s waiting for metadata to arrive.
         // On Android, DHT/trackers may be slow or blocked by mobile carriers,
         // so give the session time to discover peers before giving up.
         let mut total = 0u64;
         let mut dl = 0u64;
         let mut stats = handle.stats();
         let mut attempts = 0;
-        while attempts < 60 {
+        while attempts < 180 {
             stats = handle.stats();
             total = stats.total_bytes;
             dl = stats.progress_bytes;
