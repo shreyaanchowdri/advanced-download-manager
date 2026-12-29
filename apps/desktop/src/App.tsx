@@ -339,6 +339,43 @@ export default function App() {
   }, []);
   const [showFiltersModal, setShowFiltersModal] = useState(false);
   const [manualHostInput, setManualHostInput] = useState('');
+  const [captureFilter, setCaptureFilter] = useState<'all' | 'video' | 'audio' | 'documents' | 'subtitles' | 'torrents'>('all');
+  const [captureEnabledTypes, setCaptureEnabledTypes] = useState<{
+    video: boolean;
+    audio: boolean;
+    documents: boolean;
+    subtitles: boolean;
+    torrents: boolean;
+  }>(() => {
+    try {
+      const raw = localStorage.getItem('adm_capture_types');
+      if (raw) return { video: true, audio: true, documents: true, subtitles: true, torrents: true, ...JSON.parse(raw) };
+    } catch {}
+    return { video: true, audio: true, documents: true, subtitles: true, torrents: true };
+  });
+  const [selectedCapturedUrls, setSelectedCapturedUrls] = useState<string[]>([]);
+  const [desktopSite, setDesktopSite] = useState(false);
+  const [showBrowserTabsModal, setShowBrowserTabsModal] = useState(false);
+  const [showFindInPage, setShowFindInPage] = useState(false);
+  const [findQuery, setFindQuery] = useState('');
+  const [handoffStatus, setHandoffStatus] = useState<{
+    enabled: boolean;
+    port: number;
+    token: string;
+    localIps: string[];
+  } | null>(null);
+  const [pcTargetHost, setPcTargetHost] = useState(() => {
+    try { return localStorage.getItem('adm_pc_handoff_target') || ''; } catch { return ''; }
+  });
+  const [pcTargetToken, setPcTargetToken] = useState(() => {
+    try { return localStorage.getItem('adm_pc_handoff_token') || ''; } catch { return ''; }
+  });
+  const [dataUsage, setDataUsage] = useState<{
+    wifiBytesToday: number;
+    cellularBytesToday: number;
+    wifiBytesMonth: number;
+    cellularBytesMonth: number;
+  } | null>(null);
 
   const [themeMode, setThemeMode] = useState<'system' | 'dark' | 'light'>(() => {
     try {
@@ -2086,95 +2123,119 @@ export default function App() {
 
           {view === 'browser' && (
             <div className="flex h-full flex-col gap-3">
-              {/* 1DM-style Top Browser Bar: [Tab Count] [Search or URL] [Reload] [Download Grabber Badge] [Menu] */}
-              <form
-                onSubmit={handleBrowserNavigate}
-                className="flex items-center gap-1.5 rounded-xl border border-neutral-800 bg-neutral-900 p-1.5"
-              >
-                <button
-                  type="button"
-                  onClick={() => {
-                    const id = `tab-${Date.now()}`;
-                    setTabs((prev) => [...prev, { id, title: 'Start', url: '' }]);
-                    setActiveTabId(id);
-                    setBrowserUrl('');
-                    setBrowseResult(null);
-                    setBrowserPaneActive(false);
-                  }}
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-neutral-700 bg-neutral-950 text-xs font-bold text-neutral-200 hover:bg-neutral-800"
-                  title="New Tab"
+              {/* Solid Top Browser Bar (status-bar safe, never overlapping page) */}
+              <div className="flex flex-col">
+                <form
+                  onSubmit={handleBrowserNavigate}
+                  className="flex items-center gap-1.5 rounded-xl border border-neutral-800 bg-neutral-900 p-1.5"
                 >
-                  {tabs.length}
-                </button>
-                {browserPaneActive && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => isTauri && invoke('browser_control', { action: 'back' }).catch(() => {})}
-                      className="hidden h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-neutral-700 bg-neutral-950 text-sm text-neutral-200 hover:bg-neutral-800 md:flex"
-                      title="Back"
+                  <button
+                    type="button"
+                    onClick={() => setShowBrowserTabsModal((v) => !v)}
+                    className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border text-xs font-bold ${
+                      privateMode
+                        ? 'border-amber-500/50 bg-amber-500/15 text-amber-300'
+                        : 'border-neutral-700 bg-neutral-950 text-neutral-200 hover:bg-neutral-800'
+                    }`}
+                    title="Manage Tabs"
+                  >
+                    {privateMode ? '🕵' : tabs.length}
+                  </button>
+                  <div className="flex min-w-0 flex-1 items-center gap-1.5 rounded-lg bg-neutral-950 px-2.5 py-1 focus-within:ring-1 focus-within:ring-emerald-500">
+                    <span
+                      className={`shrink-0 text-xs ${
+                        browserUrl.startsWith('https://')
+                          ? 'text-emerald-400'
+                          : browserUrl.startsWith('http://')
+                            ? 'text-amber-400'
+                            : 'text-neutral-500'
+                      }`}
+                      title={browserUrl.startsWith('https://') ? 'Secure (HTTPS)' : 'Address'}
                     >
-                      ←
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => isTauri && invoke('browser_control', { action: 'forward' }).catch(() => {})}
-                      className="hidden h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-neutral-700 bg-neutral-950 text-sm text-neutral-200 hover:bg-neutral-800 md:flex"
-                      title="Forward"
-                    >
-                      →
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setBrowserPaneActive(false);
-                        setBrowseResult(null);
-                        if (isTauri) invoke('browser_control', { action: 'close' }).catch(() => {});
-                      }}
-                      className="hidden h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-neutral-700 bg-neutral-950 text-xs text-neutral-200 hover:bg-neutral-800 md:flex"
-                      title="Browser Home"
-                    >
-                      ⌂
-                    </button>
-                  </>
-                )}
-                <input
-                  type="text"
-                  value={browserUrl}
-                  onChange={(e) => setBrowserUrl(e.target.value)}
-                  placeholder="Search keywords or type URL..."
-                  className="min-w-0 flex-1 rounded-lg bg-neutral-950 px-3 py-1.5 text-xs text-neutral-100 outline-none focus:ring-1 focus:ring-emerald-500 sm:text-sm"
-                />
-                <button
-                  type="submit"
-                  disabled={scanning}
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-neutral-700 bg-neutral-950 text-sm text-neutral-200 hover:bg-neutral-800"
-                  title="Search / Reload"
-                >
-                  {scanning ? '…' : '↻'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowCapturedDrawer((v) => !v)}
-                  className={`relative flex h-8 shrink-0 items-center gap-1 rounded-lg px-2.5 text-xs font-semibold transition-colors ${
-                    scannedLinks.length > 0
-                      ? 'bg-emerald-600 text-white hover:bg-emerald-500'
-                      : 'border border-neutral-700 bg-neutral-950 text-neutral-300 hover:bg-neutral-800'
-                  }`}
-                  title="Captured Videos, Subtitles, Audio & Files"
-                >
-                  <span>⬇</span>
-                  <span>{scannedLinks.length}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowBrowserMenu((v) => !v)}
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-neutral-700 bg-neutral-950 text-sm text-neutral-300 hover:bg-neutral-800"
-                  title="Browser Menu"
-                >
-                  ⋮
-                </button>
-              </form>
+                      {browserUrl.startsWith('https://') ? '🔒' : '🌐'}
+                    </span>
+                    <input
+                      type="text"
+                      value={browserUrl}
+                      onChange={(e) => setBrowserUrl(e.target.value)}
+                      onFocus={(e) => e.currentTarget.select()}
+                      placeholder="Search or type URL / magnet:?..."
+                      className="min-w-0 flex-1 bg-transparent py-0.5 text-xs text-neutral-100 outline-none sm:text-sm"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={scanning}
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-neutral-700 bg-neutral-950 text-sm text-neutral-200 hover:bg-neutral-800"
+                    title={scanning ? 'Loading...' : 'Go / Reload'}
+                  >
+                    {scanning ? '✕' : '↻'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowCapturedDrawer((v) => !v)}
+                    className={`relative flex h-8 shrink-0 items-center gap-1 rounded-lg px-2.5 text-xs font-semibold transition-colors ${
+                      scannedLinks.length > 0
+                        ? 'bg-emerald-600 text-white hover:bg-emerald-500'
+                        : 'border border-neutral-700 bg-neutral-950 text-neutral-300 hover:bg-neutral-800'
+                    }`}
+                    title="Captured Videos, Subtitles, Audio & Files"
+                  >
+                    <span>⬇</span>
+                    <span>{scannedLinks.length}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowBrowserMenu((v) => !v)}
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-neutral-700 bg-neutral-950 text-sm text-neutral-300 hover:bg-neutral-800"
+                    title="Browser Menu"
+                  >
+                    ⋮
+                  </button>
+                </form>
+                <div className="mt-1 h-[2px] w-full overflow-hidden rounded-full bg-neutral-800">
+                  <div
+                    className={`h-full bg-emerald-400 transition-all duration-300 ${
+                      scanning ? 'w-3/4 animate-pulse opacity-100' : 'w-0 opacity-0'
+                    }`}
+                  />
+                </div>
+              </div>
+
+              {showFindInPage && (
+                <div className="flex items-center gap-2 rounded-xl border border-neutral-800 bg-neutral-900 px-3 py-1.5 text-xs">
+                  <input
+                    type="text"
+                    value={findQuery}
+                    onChange={(e) => setFindQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && findQuery.trim()) {
+                        (window as unknown as { find?: (q: string) => boolean }).find?.(findQuery.trim());
+                      }
+                    }}
+                    placeholder="Find in page..."
+                    className="min-w-0 flex-1 bg-transparent text-neutral-100 outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (findQuery.trim()) {
+                        (window as unknown as { find?: (q: string) => boolean }).find?.(findQuery.trim());
+                      }
+                    }}
+                    className="rounded bg-emerald-600 px-2 py-0.5 text-[11px] font-semibold text-white"
+                  >
+                    Find
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowFindInPage(false)}
+                    className="text-neutral-400 hover:text-neutral-100"
+                  >
+                    ✕
+                  </button>
+                </div>
+              )}
 
               {tabs.length > 1 && (
                 <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 text-xs">
@@ -2244,192 +2305,500 @@ export default function App() {
                 </div>
               )}
 
-              {/* Browser Options Menu (⋮) */}
+              {/* Right-Side Slide-Over Browser Drawer (⋮) */}
               {showBrowserMenu && (
-                <div className="flex flex-wrap items-center gap-2 rounded-xl border border-neutral-800 bg-neutral-900 p-2.5 text-xs">
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      const next = !shieldsEnabled;
-                      setAdblockState((prev) => ({ ...prev, shieldsEnabled: next }));
-                      if (isTauri) {
-                        try {
-                          const updated = await invoke<AdblockState>('set_shields_enabled', {
-                            enabled: next,
-                          });
-                          setAdblockState(updated);
-                        } catch (e) {
-                          setErrorMsg(String(e));
-                        }
-                      }
-                    }}
-                    className={`rounded-lg border px-2.5 py-1 font-medium ${
-                      shieldsEnabled
-                        ? 'border-emerald-500/40 bg-emerald-500/20 text-emerald-300'
-                        : 'border-neutral-700 bg-neutral-950 text-neutral-400'
-                    }`}
-                  >
-                    Shields: {shieldsEnabled ? 'ON' : 'OFF'} ({shieldsBlocked})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowFiltersModal(true);
-                      setShowBrowserMenu(false);
-                    }}
-                    className="rounded-lg border border-purple-500/40 bg-purple-500/15 px-2.5 py-1 font-medium text-purple-300 hover:bg-purple-500/25"
-                  >
-                    🛡 Hosts &amp; Filters
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setPrivateMode(!privateMode)}
-                    className={`rounded-lg border px-2.5 py-1 ${
-                      privateMode
-                        ? 'border-amber-500/40 bg-amber-500/20 text-amber-300'
-                        : 'border-neutral-700 bg-neutral-950 text-neutral-400'
-                    }`}
-                  >
-                    {privateMode ? 'Private: ON' : 'Private: OFF'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (!browserUrl) return;
-                      setBookmarks((prev) =>
-                        prev.includes(browserUrl) ? prev : [...prev, browserUrl]
-                      );
-                      if (isTauri) {
-                        invoke('add_bookmark', {
-                          url: browserUrl,
-                          title: formatTabTitle(browserUrl),
-                        }).catch(() => {});
-                      }
-                    }}
-                    className="rounded-lg border border-neutral-700 bg-neutral-950 px-2.5 py-1 text-neutral-300 hover:bg-neutral-800"
-                  >
-                    ★ Bookmark
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const target = browserUrl.trim() || 'https://www.google.com';
-                      if (isTauri) {
-                        invoke('open_external_url', { url: target }).catch((err) =>
-                          setErrorMsg(String(err))
-                        );
-                      }
-                    }}
-                    className="rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-2.5 py-1 text-cyan-300 hover:bg-cyan-500/20"
-                  >
-                    ↗ Open in Chrome
-                  </button>
+                <div className="fixed inset-0 z-50 flex justify-end bg-black/60 backdrop-blur-sm">
+                  <div className="flex h-full w-80 max-w-[88vw] flex-col border-l border-neutral-800 bg-neutral-900 p-4 shadow-2xl overflow-y-auto text-xs">
+                    <div className="mb-3 flex items-center justify-between border-b border-neutral-800 pb-2.5">
+                      <span className="text-sm font-bold text-neutral-100">Browser Menu</span>
+                      <button
+                        type="button"
+                        onClick={() => setShowBrowserMenu(false)}
+                        className="rounded-lg px-2 py-1 text-neutral-400 hover:bg-neutral-800 hover:text-neutral-100"
+                      >
+                        ✕
+                      </button>
+                    </div>
+
+                    {/* Quick-action icon row */}
+                    <div className="mb-3 grid grid-cols-6 gap-1 rounded-xl border border-neutral-800 bg-neutral-950 p-1.5 text-center">
+                      <button
+                        type="button"
+                        onClick={() => { isTauri && invoke('browser_control', { action: 'back' }).catch(() => {}); setShowBrowserMenu(false); }}
+                        className="rounded-lg py-1.5 text-sm hover:bg-neutral-800"
+                        title="Back"
+                      >←</button>
+                      <button
+                        type="button"
+                        onClick={() => { isTauri && invoke('browser_control', { action: 'forward' }).catch(() => {}); setShowBrowserMenu(false); }}
+                        className="rounded-lg py-1.5 text-sm hover:bg-neutral-800"
+                        title="Forward"
+                      >→</button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (browserUrl) {
+                            setBookmarks((prev) => prev.includes(browserUrl) ? prev : [...prev, browserUrl]);
+                            if (isTauri) invoke('add_bookmark', { url: browserUrl, title: formatTabTitle(browserUrl) }).catch(() => {});
+                            showToast('Bookmarked');
+                          }
+                          setShowBrowserMenu(false);
+                        }}
+                        className="rounded-lg py-1.5 text-sm text-amber-400 hover:bg-neutral-800"
+                        title="Bookmark"
+                      >★</button>
+                      <button
+                        type="button"
+                        onClick={() => { if (browserUrl) navigateBrowser(browserUrl); setShowBrowserMenu(false); }}
+                        className="rounded-lg py-1.5 text-sm hover:bg-neutral-800"
+                        title="Reload"
+                      >↻</button>
+                      <button
+                        type="button"
+                        onClick={() => { setShowBrowserMenu(false); setView('settings'); }}
+                        className="rounded-lg py-1.5 text-sm hover:bg-neutral-800"
+                        title="Settings"
+                      >⚙</button>
+                      <button
+                        type="button"
+                        onClick={() => { setShowBrowserMenu(false); setShowCapturedDrawer(true); }}
+                        className="rounded-lg py-1.5 text-sm text-emerald-400 hover:bg-neutral-800"
+                        title="Captured Files"
+                      >⬇</button>
+                    </div>
+
+                    {/* Tabs & Navigation */}
+                    <div className="mb-3 space-y-1.5">
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-neutral-500">Tabs &amp; Navigation</div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const id = `tab-${Date.now()}`;
+                          setTabs((prev) => [...prev, { id, title: 'Start', url: '' }]);
+                          setActiveTabId(id);
+                          setBrowserUrl('');
+                          setBrowseResult(null);
+                          setBrowserPaneActive(false);
+                          setShowBrowserMenu(false);
+                        }}
+                        className="flex w-full items-center justify-between rounded-lg border border-neutral-800 bg-neutral-950 px-3 py-2 hover:bg-neutral-800"
+                      >
+                        <span>+ New Tab</span>
+                        <span className="text-neutral-500">{tabs.length}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPrivateMode((v) => !v);
+                          showToast(!privateMode ? 'Private Incognito ON' : 'Private Incognito OFF');
+                        }}
+                        className={`flex w-full items-center justify-between rounded-lg border px-3 py-2 ${
+                          privateMode ? 'border-amber-500/40 bg-amber-500/15 text-amber-300' : 'border-neutral-800 bg-neutral-950 text-neutral-300'
+                        }`}
+                      >
+                        <span>🕵 Private / Incognito</span>
+                        <span>{privateMode ? 'ON' : 'OFF'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => { setShowBrowserMenu(false); setView('transfers'); }}
+                        className="flex w-full items-center justify-between rounded-lg border border-neutral-800 bg-neutral-950 px-3 py-2 hover:bg-neutral-800"
+                      >
+                        <span>← Return to ADM Transfers</span>
+                      </button>
+                    </div>
+
+                    {/* Ad-Blocker */}
+                    <div className="mb-3 space-y-1.5">
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-neutral-500">Ad-Blocker &amp; Privacy</div>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const next = !shieldsEnabled;
+                          setAdblockState((prev) => ({ ...prev, shieldsEnabled: next }));
+                          if (isTauri) {
+                            try {
+                              const updated = await invoke<AdblockState>('set_shields_enabled', { enabled: next });
+                              setAdblockState(updated);
+                            } catch (e) { setErrorMsg(String(e)); }
+                          }
+                        }}
+                        className={`flex w-full items-center justify-between rounded-lg border px-3 py-2 font-medium ${
+                          shieldsEnabled ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300' : 'border-neutral-800 bg-neutral-950 text-neutral-400'
+                        }`}
+                      >
+                        <span>🛡 Block Ads</span>
+                        <span>{shieldsEnabled ? `ON (${shieldsBlocked})` : 'OFF'}</span>
+                      </button>
+                      {browserUrl && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              const host = new URL(browserUrl).hostname;
+                              if (isTauri && host) {
+                                const updated = await invoke<AdblockState>('toggle_site_allowlist', { domain: host });
+                                setAdblockState(updated);
+                                showToast(`Toggled Shields on ${host}`);
+                              }
+                            } catch {}
+                          }}
+                          className="flex w-full items-center justify-between rounded-lg border border-neutral-800 bg-neutral-950 px-3 py-2 text-neutral-300 hover:bg-neutral-800"
+                        >
+                          <span>Allow ads on this site</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => { setShowFiltersModal(true); setShowBrowserMenu(false); }}
+                        className="flex w-full items-center justify-between rounded-lg border border-purple-500/30 bg-purple-500/10 px-3 py-2 text-purple-300 hover:bg-purple-500/20"
+                      >
+                        <span>Hosts &amp; Custom Filters</span>
+                      </button>
+                    </div>
+
+                    {/* Granular What to Capture */}
+                    <div className="mb-3 space-y-1.5">
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-neutral-500">What to Capture</div>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {([
+                          ['video', 'Video'],
+                          ['audio', 'Audio'],
+                          ['documents', 'Documents'],
+                          ['subtitles', 'Subtitles'],
+                          ['torrents', 'Torrents'],
+                        ] as const).map(([key, label]) => (
+                          <label key={key} className="flex cursor-pointer items-center justify-between rounded-lg border border-neutral-800 bg-neutral-950 px-2.5 py-1.5">
+                            <span>{label}</span>
+                            <input
+                              type="checkbox"
+                              checked={captureEnabledTypes[key]}
+                              onChange={(e) => {
+                                const next = { ...captureEnabledTypes, [key]: e.target.checked };
+                                setCaptureEnabledTypes(next);
+                                try { localStorage.setItem('adm_capture_types', JSON.stringify(next)); } catch {}
+                              }}
+                              className="accent-emerald-500"
+                            />
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Power Tools */}
+                    <div className="mb-3 space-y-1.5">
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-neutral-500">Power Tools</div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = !desktopSite;
+                          setDesktopSite(next);
+                          showToast(next ? 'Desktop site UA enabled' : 'Mobile site UA enabled');
+                          if (browserUrl) navigateBrowser(browserUrl);
+                        }}
+                        className={`flex w-full items-center justify-between rounded-lg border px-3 py-2 ${
+                          desktopSite ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300' : 'border-neutral-800 bg-neutral-950 text-neutral-300'
+                        }`}
+                      >
+                        <span>🖥 Desktop Site</span>
+                        <span>{desktopSite ? 'ON' : 'OFF'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => { setShowFindInPage(true); setShowBrowserMenu(false); }}
+                        className="flex w-full items-center justify-between rounded-lg border border-neutral-800 bg-neutral-950 px-3 py-2 hover:bg-neutral-800"
+                      >
+                        <span>🔍 Find in page</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const target = browserUrl.trim() || 'https://www.google.com';
+                          if (navigator.share) {
+                            navigator.share({ title: formatTabTitle(target), url: target }).catch(() => {});
+                          } else {
+                            navigator.clipboard?.writeText(target).catch(() => {});
+                            showToast('Page URL copied');
+                          }
+                          setShowBrowserMenu(false);
+                        }}
+                        className="flex w-full items-center justify-between rounded-lg border border-neutral-800 bg-neutral-950 px-3 py-2 hover:bg-neutral-800"
+                      >
+                        <span>📤 Share page URL</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const target = browserUrl.trim() || 'https://www.google.com';
+                          if (isTauri) invoke('open_external_url', { url: target }).catch((err) => setErrorMsg(String(err)));
+                          setShowBrowserMenu(false);
+                        }}
+                        className="flex w-full items-center justify-between rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-3 py-2 text-cyan-300 hover:bg-cyan-500/20"
+                      >
+                        <span>↗ Open in external browser</span>
+                      </button>
+                    </div>
+
+                    {/* Session */}
+                    <div className="mt-auto space-y-1.5 border-t border-neutral-800 pt-3">
+                      <button
+                        type="button"
+                        onClick={() => { setShowBrowserMenu(false); setView('transfers'); showToast('Tabs remembered'); }}
+                        className="w-full rounded-lg border border-neutral-700 bg-neutral-800 py-2 font-medium text-neutral-200 hover:bg-neutral-700"
+                      >
+                        Remember tabs &amp; Return to ADM
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const id = `tab-${Date.now()}`;
+                          setTabs([{ id, title: 'Start', url: '' }]);
+                          setActiveTabId(id);
+                          setBrowserUrl('');
+                          setBrowseResult(null);
+                          setBrowserPaneActive(false);
+                          if (isTauri) invoke('browser_control', { action: 'close' }).catch(() => {});
+                          setShowBrowserMenu(false);
+                          setView('transfers');
+                        }}
+                        className="w-full rounded-lg border border-rose-500/30 bg-rose-500/10 py-2 font-medium text-rose-300 hover:bg-rose-500/20"
+                      >
+                        Close all tabs &amp; Exit Browser
+                      </button>
+                    </div>
+                  </div>
                 </div>
               )}
 
-              {/* ⬇ Smart Capture Picker Drawer (Grouped by Type, User Always Chooses) */}
-              {showCapturedDrawer && (
-                <div className="rounded-xl border border-emerald-500/30 bg-neutral-900 p-3">
+              {/* Tab Switcher Modal */}
+              {showBrowserTabsModal && (
+                <div className="rounded-xl border border-neutral-800 bg-neutral-900 p-3 text-xs">
                   <div className="mb-2 flex items-center justify-between">
-                    <span className="text-xs font-semibold text-emerald-400">
-                      Captured Files ({scannedLinks.length})
-                    </span>
-                    {scannedLinks.length > 0 && (
-                      <button
-                        onClick={() => {
-                          setScannedLinks([]);
-                          if (isTauri) invoke('clear_captured_media').catch(() => {});
-                        }}
-                        className="text-[11px] text-neutral-400 hover:text-neutral-200"
-                      >
-                        Clear
-                      </button>
-                    )}
+                    <span className="font-semibold text-neutral-200">Open Tabs ({tabs.length})</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const id = `tab-${Date.now()}`;
+                        setTabs((prev) => [...prev, { id, title: 'Start', url: '' }]);
+                        setActiveTabId(id);
+                        setBrowserUrl('');
+                        setBrowseResult(null);
+                        setBrowserPaneActive(false);
+                        setShowBrowserTabsModal(false);
+                      }}
+                      className="rounded-lg bg-emerald-600 px-2.5 py-1 font-semibold text-white"
+                    >
+                      + New Tab
+                    </button>
                   </div>
-                  {scannedLinks.length === 0 ? (
-                    <div className="text-xs text-neutral-400">
-                      Nothing captured yet. Play a video or open a page with audio, PDFs, or archives to capture them here.
-                    </div>
-                  ) : (
-                    <div className="max-h-64 space-y-3 overflow-y-auto pr-1">
-                      {(
-                        [
-                          {
-                            title: 'Video / Streams',
-                            items: scannedLinks.filter((l) =>
-                              ['directvideo', 'hls', 'dash'].includes(l.kind)
-                            ),
-                          },
-                          {
-                            title: 'Audio',
-                            items: scannedLinks.filter((l) => l.kind === 'directaudio'),
-                          },
-                          {
-                            title: 'Documents & Archives',
-                            items: scannedLinks.filter((l) =>
-                              ['document', 'archive', 'subtitle', 'unknown'].includes(l.kind)
-                            ),
-                          },
-                          {
-                            title: 'Torrents / Magnets',
-                            items: scannedLinks.filter((l) => l.kind === 'torrent'),
-                          },
-                        ] as const
-                      )
-                        .filter((g) => g.items.length > 0)
-                        .map((group) => (
-                          <div key={group.title}>
-                            <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-neutral-500">
-                              {group.title} ({group.items.length})
-                            </div>
-                            <div className="space-y-1.5">
-                              {group.items.map((l) => (
-                                <div
-                                  key={l.url}
-                                  className="flex items-center justify-between gap-2 rounded-lg border border-neutral-800 bg-neutral-950 p-2 text-xs"
-                                >
-                                  <div className="min-w-0 flex-1">
-                                    <div className="truncate font-medium text-neutral-100">
-                                      {l.filename || l.url}
-                                    </div>
-                                    <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] text-neutral-400">
-                                      <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-semibold uppercase text-emerald-300">
-                                        {l.kind}
-                                      </span>
-                                      {l.quality && (
-                                        <span className="rounded bg-purple-500/15 px-1.5 py-0.5 font-semibold text-purple-300">
-                                          {l.quality}
-                                        </span>
-                                      )}
-                                      {l.sizeBytes ? (
-                                        <span>{formatBytes(l.sizeBytes)}</span>
-                                      ) : null}
-                                      {l.host && <span className="truncate">{l.host}</span>}
-                                    </div>
-                                  </div>
-                                  <button
-                                    onClick={() => {
-                                      void openAddSheetFromCapture(l).catch((err) =>
-                                        setErrorMsg(String(err))
-                                      );
-                                    }}
-                                    className={`shrink-0 rounded px-2.5 py-1 text-[11px] font-semibold text-white ${
-                                      l.kind === 'torrent'
-                                        ? 'bg-purple-600 hover:bg-purple-500'
-                                        : 'bg-emerald-600 hover:bg-emerald-500'
-                                    }`}
-                                  >
-                                    {l.kind === 'torrent' ? 'Add Torrent' : 'Download'}
-                                  </button>
-                                </div>
-                              ))}
-                            </div>
-                          </div>
-                        ))}
-                    </div>
-                  )}
+                  <div className="grid gap-1.5 sm:grid-cols-2">
+                    {tabs.map((tab) => (
+                      <div
+                        key={tab.id}
+                        className={`flex items-center justify-between rounded-lg border px-2.5 py-2 ${
+                          tab.id === activeTabId ? 'border-emerald-500/50 bg-emerald-500/10' : 'border-neutral-800 bg-neutral-950'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveTabId(tab.id);
+                            setBrowserUrl(tab.url);
+                            setShowBrowserTabsModal(false);
+                            if (tab.url) navigateBrowser(tab.url, tab.id);
+                            else { setBrowseResult(null); setBrowserPaneActive(false); }
+                          }}
+                          className="min-w-0 flex-1 truncate text-left font-medium text-neutral-200"
+                        >
+                          {tab.title || formatTabTitle(tab.url)}
+                        </button>
+                        {tabs.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => setTabs((prev) => prev.filter((t) => t.id !== tab.id))}
+                            className="ml-2 text-neutral-500 hover:text-rose-400"
+                          >✕</button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
+
+              {/* ⬇ Smart Capture Picker Drawer (Categorized, Recommended Video, Subtitle Languages) */}
+              {showCapturedDrawer && (() => {
+                const filteredByPref = scannedLinks.filter((l) => {
+                  if (['directvideo', 'hls', 'dash'].includes(l.kind)) return captureEnabledTypes.video;
+                  if (l.kind === 'directaudio') return captureEnabledTypes.audio;
+                  if (l.kind === 'subtitle') return captureEnabledTypes.subtitles;
+                  if (l.kind === 'torrent') return captureEnabledTypes.torrents;
+                  return captureEnabledTypes.documents;
+                });
+                const hasVariantHls = filteredByPref.some((l) => l.kind === 'hls' && !/master\.m3u8/i.test(l.url));
+                const cleanedList = filteredByPref.filter((l) => !(hasVariantHls && l.kind === 'hls' && /master\.m3u8/i.test(l.url)));
+                const bestVideoUrl = cleanedList
+                  .filter((l) => ['directvideo', 'hls', 'dash'].includes(l.kind))
+                  .sort((a, b) => {
+                    const qa = parseInt((a.quality || '').replace(/\D/g, ''), 10) || 0;
+                    const qb = parseInt((b.quality || '').replace(/\D/g, ''), 10) || 0;
+                    return qb - qa || (b.sizeBytes || 0) - (a.sizeBytes || 0);
+                  })[0]?.url;
+
+                const catCounts = {
+                  all: cleanedList.length,
+                  video: cleanedList.filter((l) => ['directvideo', 'hls', 'dash'].includes(l.kind)).length,
+                  audio: cleanedList.filter((l) => l.kind === 'directaudio').length,
+                  documents: cleanedList.filter((l) => ['document', 'archive', 'unknown'].includes(l.kind)).length,
+                  subtitles: cleanedList.filter((l) => l.kind === 'subtitle').length,
+                  torrents: cleanedList.filter((l) => l.kind === 'torrent').length,
+                };
+                const visibleItems = cleanedList.filter((l) => {
+                  if (captureFilter === 'all') return true;
+                  if (captureFilter === 'video') return ['directvideo', 'hls', 'dash'].includes(l.kind);
+                  if (captureFilter === 'audio') return l.kind === 'directaudio';
+                  if (captureFilter === 'documents') return ['document', 'archive', 'unknown'].includes(l.kind);
+                  if (captureFilter === 'subtitles') return l.kind === 'subtitle';
+                  return l.kind === 'torrent';
+                });
+
+                return (
+                  <div className="rounded-xl border border-emerald-500/30 bg-neutral-900 p-3">
+                    <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-emerald-400">
+                        Captured Files ({cleanedList.length})
+                      </span>
+                      <div className="flex items-center gap-2 text-[11px]">
+                        {visibleItems.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSelectedCapturedUrls((prev) =>
+                                prev.length === visibleItems.length ? [] : visibleItems.map((x) => x.url)
+                              )
+                            }
+                            className="text-neutral-300 hover:text-white"
+                          >
+                            {selectedCapturedUrls.length === visibleItems.length ? 'Unselect All' : 'Select All'}
+                          </button>
+                        )}
+                        {scannedLinks.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setScannedLinks([]);
+                              setSelectedCapturedUrls([]);
+                              if (isTauri) invoke('clear_captured_media').catch(() => {});
+                            }}
+                            className="text-neutral-400 hover:text-neutral-200"
+                          >
+                            Clear All
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Category Tabs */}
+                    <div className="mb-2.5 flex gap-1 overflow-x-auto pb-1 text-[11px]">
+                      {([
+                        ['all', `All (${catCounts.all})`],
+                        ['video', `Video (${catCounts.video})`],
+                        ['audio', `Audio (${catCounts.audio})`],
+                        ['documents', `Docs (${catCounts.documents})`],
+                        ['subtitles', `Subtitles (${catCounts.subtitles})`],
+                        ['torrents', `Torrents (${catCounts.torrents})`],
+                      ] as const).map(([key, label]) => (
+                        <button
+                          key={key}
+                          type="button"
+                          onClick={() => setCaptureFilter(key)}
+                          className={`shrink-0 rounded-lg px-2.5 py-1 font-medium ${
+                            captureFilter === key ? 'bg-emerald-600 text-white' : 'bg-neutral-950 text-neutral-400 hover:text-neutral-200'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {visibleItems.length === 0 ? (
+                      <div className="text-xs text-neutral-400">
+                        Nothing captured in this category yet. Play a video or open a media/file link to capture it here.
+                      </div>
+                    ) : (
+                      <div className="max-h-64 space-y-1.5 overflow-y-auto pr-1">
+                        {visibleItems.map((l) => {
+                          const isRec = l.url === bestVideoUrl;
+                          const subLang = l.kind === 'subtitle' ? inferLangLabel(l.url, l.filename || '') : null;
+                          const displayName =
+                            ['hls', 'dash'].includes(l.kind) && !/\.(mp4|mkv)$/i.test(l.filename || '')
+                              ? `${(l.filename || 'stream').replace(/\.(m3u8|mpd)$/i, '')}.mp4`
+                              : l.filename || l.url;
+                          return (
+                            <div
+                              key={l.url}
+                              className={`flex items-center justify-between gap-2 rounded-lg border bg-neutral-950 p-2 text-xs ${
+                                isRec ? 'border-emerald-500/40' : 'border-neutral-800'
+                              }`}
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="truncate font-medium text-neutral-100">{displayName}</span>
+                                  {isRec && (
+                                    <span className="shrink-0 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[9px] font-bold uppercase text-emerald-300">
+                                      Recommended
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] text-neutral-400">
+                                  <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-semibold uppercase text-emerald-300">
+                                    {l.kind}
+                                  </span>
+                                  {l.quality && (
+                                    <span className="rounded bg-purple-500/15 px-1.5 py-0.5 font-semibold text-purple-300">
+                                      {l.quality}
+                                    </span>
+                                  )}
+                                  {subLang && (
+                                    <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-semibold text-amber-300">
+                                      {subLang}
+                                    </span>
+                                  )}
+                                  {l.sizeBytes ? <span>{formatBytes(l.sizeBytes)}</span> : null}
+                                  {l.host && <span className="truncate">{l.host}</span>}
+                                </div>
+                              </div>
+                              <div className="flex shrink-0 items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    navigator.clipboard?.writeText(l.url).catch(() => {});
+                                    showToast('Link copied');
+                                  }}
+                                  className="rounded border border-neutral-800 px-1.5 py-1 text-[10px] text-neutral-400 hover:text-neutral-200"
+                                  title="Copy Link"
+                                >
+                                  Copy
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void openAddSheetFromCapture(l).catch((err) => setErrorMsg(String(err)));
+                                  }}
+                                  className={`rounded px-2.5 py-1 text-[11px] font-semibold text-white ${
+                                    l.kind === 'torrent' ? 'bg-purple-600 hover:bg-purple-500' : 'bg-emerald-600 hover:bg-emerald-500'
+                                  }`}
+                                >
+                                  {l.kind === 'torrent' ? 'Add Torrent' : 'Download'}
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {/* Main Browser Content: Start Page (2nd Search Bar) OR Live Results/Page */}
               {!browseResult ? (
@@ -2869,6 +3238,112 @@ export default function App() {
                   Clean temp / failed .part files
                 </button>
               </div>
+
+              {/* Data Usage Tracker */}
+              <div className="rounded-xl border border-neutral-800 bg-neutral-950/60 p-4 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <div className="text-xs font-semibold text-neutral-200">Data Usage (Wi-Fi vs Cellular)</div>
+                  <div className="flex gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (isTauri) invoke<typeof dataUsage>('get_data_usage').then(setDataUsage).catch(() => {});
+                      }}
+                      className="rounded border border-neutral-700 px-2 py-1 text-[11px] text-neutral-300 hover:bg-neutral-800"
+                    >
+                      Refresh
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (isTauri) invoke<typeof dataUsage>('reset_data_usage').then(setDataUsage).catch(() => {});
+                      }}
+                      className="rounded border border-neutral-700 px-2 py-1 text-[11px] text-neutral-400 hover:bg-neutral-800"
+                    >
+                      Reset
+                    </button>
+                  </div>
+                </div>
+                {dataUsage ? (
+                  <div className="grid grid-cols-2 gap-2 text-[11px] tabular-nums">
+                    <div className="rounded-lg bg-neutral-900 p-2">
+                      <div className="text-neutral-500">Wi-Fi (Today / Month)</div>
+                      <div className="font-semibold text-emerald-400">
+                        {formatBytes(dataUsage.wifiBytesToday)} / {formatBytes(dataUsage.wifiBytesMonth)}
+                      </div>
+                    </div>
+                    <div className="rounded-lg bg-neutral-900 p-2">
+                      <div className="text-neutral-500">Cellular (Today / Month)</div>
+                      <div className="font-semibold text-amber-300">
+                        {formatBytes(dataUsage.cellularBytesToday)} / {formatBytes(dataUsage.cellularBytesMonth)}
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="text-[11px] text-neutral-500">Click Refresh to view Wi-Fi vs Cellular usage.</div>
+                )}
+              </div>
+
+              {/* Phone <-> PC Handoff */}
+              <div className="rounded-xl border border-neutral-800 bg-neutral-950/60 p-4 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <div className="text-xs font-semibold text-neutral-200">Phone ↔ PC Handoff</div>
+                    <div className="text-[11px] text-neutral-500">
+                      Send downloads from phone to your PC on the same Wi-Fi (off by default).
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (!isTauri) return;
+                      const next = !(handoffStatus?.enabled ?? false);
+                      const res = await invoke<typeof handoffStatus>('set_handoff_enabled', { enabled: next });
+                      setHandoffStatus(res);
+                      showToast(next ? 'PC Handoff receiver enabled' : 'PC Handoff receiver stopped');
+                    }}
+                    className={`rounded-lg border px-3 py-1.5 text-xs font-semibold ${
+                      handoffStatus?.enabled
+                        ? 'border-emerald-500/40 bg-emerald-500/20 text-emerald-300'
+                        : 'border-neutral-700 bg-neutral-900 text-neutral-300'
+                    }`}
+                  >
+                    {handoffStatus?.enabled ? 'Receiver: ON' : 'Enable Receiver'}
+                  </button>
+                </div>
+                {handoffStatus?.enabled && (
+                  <div className="rounded-lg border border-emerald-500/25 bg-neutral-900 p-2.5 text-[11px] text-neutral-300">
+                    <div>
+                      IP: <span className="font-mono text-emerald-300">{handoffStatus.localIps[0] || '0.0.0.0'}:{handoffStatus.port}</span>
+                    </div>
+                    <div>
+                      Pairing Token: <span className="font-mono text-emerald-300">{handoffStatus.token}</span>
+                    </div>
+                  </div>
+                )}
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <input
+                    type="text"
+                    value={pcTargetHost}
+                    onChange={(e) => {
+                      setPcTargetHost(e.target.value);
+                      try { localStorage.setItem('adm_pc_handoff_target', e.target.value); } catch {}
+                    }}
+                    placeholder="Paired PC IP:47832"
+                    className="rounded-lg border border-neutral-700 bg-neutral-950 px-3 py-1.5 text-xs text-neutral-100"
+                  />
+                  <input
+                    type="text"
+                    value={pcTargetToken}
+                    onChange={(e) => {
+                      setPcTargetToken(e.target.value);
+                      try { localStorage.setItem('adm_pc_handoff_token', e.target.value); } catch {}
+                    }}
+                    placeholder="PC Pairing Token"
+                    className="rounded-lg border border-neutral-700 bg-neutral-950 px-3 py-1.5 text-xs text-neutral-100"
+                  />
+                </div>
+              </div>
               <div className="flex items-center gap-3 pt-2">
                 <button
                   onClick={handleSaveSettings}
@@ -3278,6 +3753,24 @@ export default function App() {
           setBrowserUrl(u);
           setView('browser');
         }}
+        onSendToPc={
+          pcTargetHost.trim()
+            ? async (p) => {
+                await invoke('send_to_pc_handoff', {
+                  targetHost: pcTargetHost.trim(),
+                  token: pcTargetToken.trim(),
+                  payload: {
+                    url: p.url,
+                    filename: p.filename,
+                    headers: p.headers ?? null,
+                    isTorrent: p.url.startsWith('magnet:?'),
+                  },
+                });
+                setAddSheetData(null);
+                showToast('Sent to Paired PC');
+              }
+            : undefined
+        }
         formatBytes={(b) => formatBytes(b ?? undefined)}
       />
 

@@ -52,6 +52,11 @@ interface AddDownloadModalProps {
   }) => Promise<void>;
   onCopy: (text: string) => void;
   onPreview?: (url: string) => void;
+  onSendToPc?: (payload: {
+    url: string;
+    filename: string;
+    headers?: Record<string, string>;
+  }) => Promise<void>;
   formatBytes: (b?: number | null) => string;
 }
 
@@ -91,6 +96,7 @@ export function AddDownloadModal({
   onSubmit,
   onCopy,
   onPreview,
+  onSendToPc,
   formatBytes,
 }: AddDownloadModalProps) {
   const [baseName, setBaseName] = useState('');
@@ -411,6 +417,26 @@ export function AddDownloadModal({
             {submitting ? 'STARTING...' : 'START'}
           </button>
         </div>
+
+        {onSendToPc && (
+          <button
+            type="button"
+            disabled={submitting}
+            onClick={async () => {
+              const cleanBase = baseName.trim() || 'download';
+              const cleanExt = ext.trim().replace(/^\./, '');
+              const fullFilename = cleanExt ? `${cleanBase}.${cleanExt}` : cleanBase;
+              await onSendToPc({
+                url: data.url,
+                filename: fullFilename,
+                headers: data.headers,
+              });
+            }}
+            className="mt-2 w-full min-h-[38px] rounded-xl border border-indigo-500/40 bg-indigo-500/10 text-[11px] font-semibold text-indigo-300 transition hover:bg-indigo-500/20 disabled:opacity-50"
+          >
+            Send to Paired PC
+          </button>
+        )}
       </div>
     </div>
   );

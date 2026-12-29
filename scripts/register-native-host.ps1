@@ -30,7 +30,7 @@ $FirefoxManifest = @{
 $ChromiumJsonPath = Join-Path $ManifestDir "com.adm.native_host.chromium.json"
 $FirefoxJsonPath = Join-Path $ManifestDir "com.adm.native_host.firefox.json"
 
-// Write without UTF-8 BOM (Set-Content -Encoding UTF8 writes BOM in PowerShell 5.1)
+# Write without UTF-8 BOM (Set-Content -Encoding UTF8 writes BOM in PowerShell 5.1)
 $utf8NoBom = New-Object System.Text.UTF8Encoding $false
 [System.IO.File]::WriteAllText($ChromiumJsonPath, $ChromiumManifest, $utf8NoBom)
 [System.IO.File]::WriteAllText($FirefoxJsonPath, $FirefoxManifest, $utf8NoBom)

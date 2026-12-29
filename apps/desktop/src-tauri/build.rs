@@ -190,6 +190,7 @@ class DownloadForegroundService : Service() {
     private val notifId = 1001
     private var idleTicks = 0
     private val notifiedCompleted = Collections.synchronizedSet(HashSet<String>())
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     private val ticker = object : Runnable {
         override fun run() {
@@ -207,6 +208,7 @@ class DownloadForegroundService : Service() {
         } else {
             startForeground(notifId, notif)
         }
+        registerNetworkWatcher()
         handler.post(ticker)
     }
 
@@ -217,8 +219,44 @@ class DownloadForegroundService : Service() {
 
     override fun onDestroy() {
         handler.removeCallbacks(ticker)
+        unregisterNetworkWatcher()
         releaseWakeLock()
         super.onDestroy()
+    }
+
+    private fun registerNetworkWatcher() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: android.net.Network) {
+                    updateWifiState()
+                    try { File(filesDir, "adm_network_online.txt").writeText("online") } catch (_: Exception) {}
+                }
+                override fun onCapabilitiesChanged(network: android.net.Network, caps: NetworkCapabilities) {
+                    updateWifiState()
+                    try { File(filesDir, "adm_network_online.txt").writeText("online") } catch (_: Exception) {}
+                }
+                override fun onLost(network: android.net.Network) {
+                    updateWifiState()
+                    try { File(filesDir, "adm_network_online.txt").writeText("offline") } catch (_: Exception) {}
+                }
+            }
+            cm.registerDefaultNetworkCallback(cb)
+            networkCallback = cb
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun unregisterNetworkWatcher() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+        try {
+            val cb = networkCallback ?: return
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            cm?.unregisterNetworkCallback(cb)
+            networkCallback = null
+        } catch (_: Exception) {
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -635,6 +673,23 @@ class MainActivity : TauriActivity() {
     if (hasFocus) {
       installCaptureWebViewClient()
     }
+  }
+
+  override fun onDestroy() {
+    try {
+      mainHandler.removeCallbacksAndMessages(null)
+    } catch (_: Exception) {
+    }
+    activeWebView = null
+    try {
+      sniffExecutor.shutdownNow()
+    } catch (_: Exception) {
+    }
+    try {
+      captureExecutor.shutdownNow()
+    } catch (_: Exception) {
+    }
+    super.onDestroy()
   }
 
   private fun scheduleAttachCheck() {
@@ -1371,12 +1426,37 @@ class MainActivity : TauriActivity() {
       return orig.shouldInterceptRequest(view, request)
     }
 
+    private fun handleOverrideUrl(view: WebView?, u: String?, isRedirect: Boolean): Boolean {
+      if (u.isNullOrBlank()) return false
+      val low = u.trim().lowercase()
+      if (low.startsWith("magnet:") || low.endsWith(".torrent") || low.contains(".torrent?") || low.contains(".torrent#")) {
+        val pageUrl = try { view?.url } catch (_: Exception) { null }
+        AdmJsBridge().triggerDownload(u.trim(), null, pageUrl, null, null, null, null)
+        mainHandler.post {
+          try {
+            android.widget.Toast.makeText(this@MainActivity, "Added torrent to ADM", android.widget.Toast.LENGTH_SHORT).show()
+          } catch (_: Exception) {}
+        }
+        return true
+      }
+      if ((low.startsWith("http://") || low.startsWith("https://")) && isAdUrl(u)) {
+        reportShieldBlocked()
+        Log.i(tag, "[shield] blocked ad redirect (${shortUrl(u)}) isRedirect=$isRedirect")
+        return true
+      }
+      return false
+    }
+
     override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+      val u = request?.url?.toString()
+      val isRedirect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) request?.isRedirect == true else false
+      if (handleOverrideUrl(view, u, isRedirect)) return true
       return orig.shouldOverrideUrlLoading(view, request)
     }
 
     @Suppress("DEPRECATION")
     override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
+      if (handleOverrideUrl(view, url, false)) return true
       return orig.shouldOverrideUrlLoading(view, url)
     }
 

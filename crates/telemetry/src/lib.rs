@@ -33,10 +33,27 @@ pub fn redact_sensitive(input: &str) -> String {
             false,
             &['&', ' ', '\r', '\n', ';', '#', '"', '\'', ')', ','],
         ),
+        (
+            "sig=",
+            false,
+            &['&', ' ', '\r', '\n', ';', '#', '"', '\'', ')', ','],
+        ),
+        (
+            "password=",
+            false,
+            &['&', ' ', '\r', '\n', ';', '#', '"', '\'', ')', ','],
+        ),
+        (
+            "secret=",
+            false,
+            &['&', ' ', '\r', '\n', ';', '#', '"', '\'', ')', ','],
+        ),
         ("bearer ", true, &[' ', '\r', '\n', ';', '&', '"', '\'']),
         ("basic ", true, &[' ', '\r', '\n', ';', '&', '"', '\'']),
         ("authorization:", true, &['\r', '\n']),
         ("cookie:", true, &['\r', '\n']),
+        ("set-cookie:", true, &['\r', '\n']),
+        ("x-api-key:", true, &['\r', '\n']),
     ];
     for (key_lower, skip_ws, stops) in rules {
         let mut search_from = 0usize;

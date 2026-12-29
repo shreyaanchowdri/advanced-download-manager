@@ -15,9 +15,26 @@ async fn main() {
 
     let db_path = std::env::var("ADM_DB_PATH")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| std::env::temp_dir().join("adm-native.db"));
-    let default_dest = std::env::var("ADM_DOWNLOAD_DIR")
-        .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().to_string());
+        .unwrap_or_else(|_| {
+            std::env::var_os("LOCALAPPDATA")
+                .or_else(|| std::env::var_os("XDG_DATA_HOME"))
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+                .unwrap_or_else(std::env::temp_dir)
+                .join("AdvancedDownloadManager")
+                .join("adm.db")
+        });
+    if let Some(parent) = db_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let default_dest = std::env::var("ADM_DOWNLOAD_DIR").unwrap_or_else(|_| {
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(|h| PathBuf::from(h).join("Downloads"))
+            .unwrap_or_else(std::env::temp_dir)
+            .to_string_lossy()
+            .to_string()
+    });
 
     let repo = match StorageRepository::connect(&db_path).await {
         Ok(r) => r,

@@ -42,11 +42,24 @@ pub fn sanitize_filename(raw: &str) -> String {
             _ => c,
         })
         .collect();
-    let truncated: String = cleaned
-        .trim_matches(|c: char| c.is_whitespace() || c == '.')
-        .chars()
-        .take(180)
-        .collect();
+    let clean_trimmed = cleaned.trim_matches(|c: char| c.is_whitespace() || c == '.');
+    let truncated: String = if clean_trimmed.chars().count() > 180 {
+        if let Some(dot_idx) = clean_trimmed.rfind('.') {
+            let ext = &clean_trimmed[dot_idx..];
+            let ext_chars = ext.chars().count();
+            if ext_chars > 1 && ext_chars <= 16 {
+                let keep_stem = 180usize.saturating_sub(ext_chars);
+                let stem_part: String = clean_trimmed[..dot_idx].chars().take(keep_stem).collect();
+                format!("{stem_part}{ext}")
+            } else {
+                clean_trimmed.chars().take(180).collect()
+            }
+        } else {
+            clean_trimmed.chars().take(180).collect()
+        }
+    } else {
+        clean_trimmed.to_string()
+    };
     let trimmed = truncated.trim_matches(|c: char| c.is_whitespace() || c == '.');
     if trimmed.is_empty() {
         return "download.bin".to_string();

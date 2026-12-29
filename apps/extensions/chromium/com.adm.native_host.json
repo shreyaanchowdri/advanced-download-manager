@@ -1,6 +1,6 @@
 {
   "name": "com.adm.native_host",
-  "description": "Advanced Download Manager Native Messaging Host",
+  "description": "Advanced Download Manager Native Messaging Host (template; run scripts/register-native-host.ps1 with your Chrome extension ID)",
   "path": "C:\\Program Files\\Advanced Download Manager\\adm-native-host.exe",
   "type": "stdio",
   "allowed_origins": [

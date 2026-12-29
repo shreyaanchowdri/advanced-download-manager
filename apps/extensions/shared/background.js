@@ -47,11 +47,28 @@ api.contextMenus.onClicked.addListener((info, tab) => {
   }).catch((err) => console.error('ADM native bridge error:', err));
 });
 
+const recentHandoffs = new Map();
+function isDuplicateRecent(url) {
+  const now = Date.now();
+  const prev = recentHandoffs.get(url);
+  if (prev && now - prev < 2000) return true;
+  recentHandoffs.set(url, now);
+  if (recentHandoffs.size > 100) {
+    for (const [k, t] of recentHandoffs) {
+      if (now - t > 10000) recentHandoffs.delete(k);
+    }
+  }
+  return false;
+}
+
 // Intercept browser downloads and hand off to Rust DownloadEngine
 if (api.downloads && api.downloads.onDeterminingFilename) {
-  // Chromium: can cancel the download before it starts
-  api.downloads.onDeterminingFilename.addListener((item) => {
-    if (!item.url || !/^https?:\/\//i.test(item.url)) return;
+  // Chromium: must invoke suggest() when listener returns true
+  api.downloads.onDeterminingFilename.addListener((item, suggest) => {
+    if (!item.url || !/^https?:\/\//i.test(item.url) || isDuplicateRecent(item.url)) {
+      if (typeof suggest === 'function') suggest();
+      return false;
+    }
     sendToNativeHost({
       action: 'create_download',
       url: item.url,
@@ -59,24 +76,32 @@ if (api.downloads && api.downloads.onDeterminingFilename) {
       referrer: item.referrer || null,
     })
       .then(() => {
-        // Only cancel after native host confirms success
-        api.downloads.cancel(item.id).catch(() => {});
+        api.downloads.cancel(item.id, () => {
+          void api.runtime.lastError;
+        });
       })
       .catch((err) => {
         console.error('ADM native handoff error:', err);
-        // Do NOT cancel - let the browser download proceed
+      })
+      .finally(() => {
+        if (typeof suggest === 'function') suggest();
       });
+    return true;
   });
 } else if (api.downloads && api.downloads.onCreated) {
-  // Firefox: downloads.onCreated fires after download starts, cannot cancel
+  // Firefox: cancel + erase browser copy after native host accepts it
   api.downloads.onCreated.addListener((item) => {
     if (!item.url || !/^https?:\/\//i.test(item.url)) return;
-    if (item.state === 'complete') return;
+    if (item.state === 'complete' || isDuplicateRecent(item.url)) return;
     sendToNativeHost({
       action: 'create_download',
       url: item.url,
       filename: item.filename || null,
       referrer: item.referrer || null,
-    }).catch((err) => console.error('ADM native handoff error:', err));
+    })
+      .then(() => {
+        api.downloads.cancel(item.id).then(() => api.downloads.erase({ id: item.id })).catch(() => {});
+      })
+      .catch((err) => console.error('ADM native handoff error:', err));
   });
 }

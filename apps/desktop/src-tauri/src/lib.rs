@@ -118,6 +118,26 @@ const DEFAULT_AD_HOSTS: &[&str] = &[
     "trafficfactory.com",
     "xaxis.com",
     "zeotap.com",
+    "adsterra.com",
+    "a-ads.com",
+    "adcolony.com",
+    "adroll.com",
+    "adthrive.com",
+    "mediavine.com",
+    "mgid.com",
+    "monetag.com",
+    "onclasrv.com",
+    "onclickalgo.com",
+    "popmyads.com",
+    "pushground.com",
+    "richpush.co",
+    "hilltopads.net",
+    "realsrv.com",
+    "tsyndicate.com",
+    "exosrv.com",
+    "vungle.com",
+    "unityads.unity3d.com",
+    "inmobi.com",
 ];
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -254,6 +274,35 @@ fn now_iso_lite() -> String {
     format!("{secs}")
 }
 
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DataUsageStats {
+    wifi_bytes_today: u64,
+    cellular_bytes_today: u64,
+    wifi_bytes_month: u64,
+    cellular_bytes_month: u64,
+    day_key: String,
+    month_key: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HandoffStatus {
+    enabled: bool,
+    port: u16,
+    token: String,
+    local_ips: Vec<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HandoffPayload {
+    url: String,
+    filename: Option<String>,
+    headers: Option<HashMap<String, String>>,
+    is_torrent: Option<bool>,
+}
+
 struct AppState {
     engine: Arc<DownloadEngine>,
     torrents: Arc<TorrentEngine>,
@@ -270,6 +319,10 @@ struct AppState {
     pending_next_id: std::sync::atomic::AtomicUsize,
     download_meta: Arc<tokio::sync::RwLock<HashMap<String, DownloadMeta>>>,
     media_pause_flags: Arc<tokio::sync::Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>>,
+    handoff_enabled: Arc<std::sync::atomic::AtomicBool>,
+    handoff_token: String,
+    handoff_port: u16,
+    data_usage: Arc<tokio::sync::RwLock<DataUsageStats>>,
 }
 
 fn spawn_hls_dash_task(
@@ -1246,6 +1299,271 @@ async fn clean_temp_files(state: State<'_, AppState>) -> Result<CleanTempResult,
     })
     .await
     .map_err(|e| e.to_string())
+}
+
+fn current_day_month_keys() -> (String, String) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let day = secs / 86_400;
+    let month = secs / (86_400 * 30);
+    (format!("d-{day}"), format!("m-{month}"))
+}
+
+fn load_data_usage(data_dir: &Path) -> DataUsageStats {
+    let path = data_dir.join("data_usage.json");
+    let mut stats = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<DataUsageStats>(&s).ok())
+        .unwrap_or_default();
+    let (dk, mk) = current_day_month_keys();
+    if stats.day_key != dk {
+        stats.wifi_bytes_today = 0;
+        stats.cellular_bytes_today = 0;
+        stats.day_key = dk;
+    }
+    if stats.month_key != mk {
+        stats.wifi_bytes_month = 0;
+        stats.cellular_bytes_month = 0;
+        stats.month_key = mk;
+    }
+    stats
+}
+
+fn save_data_usage(data_dir: &Path, stats: &DataUsageStats) {
+    let path = data_dir.join("data_usage.json");
+    if let Ok(json) = serde_json::to_string_pretty(stats) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+fn detect_local_ips() -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect("8.8.8.8:80").is_ok() {
+            if let Ok(addr) = sock.local_addr() {
+                let ip = addr.ip().to_string();
+                if !ip.starts_with("127.") {
+                    out.push(ip);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[tauri::command]
+async fn get_data_usage(state: State<'_, AppState>) -> Result<DataUsageStats, String> {
+    let mut guard = state.data_usage.write().await;
+    let (dk, mk) = current_day_month_keys();
+    if guard.day_key != dk {
+        guard.wifi_bytes_today = 0;
+        guard.cellular_bytes_today = 0;
+        guard.day_key = dk;
+    }
+    if guard.month_key != mk {
+        guard.wifi_bytes_month = 0;
+        guard.cellular_bytes_month = 0;
+        guard.month_key = mk;
+    }
+    Ok(guard.clone())
+}
+
+#[tauri::command]
+async fn reset_data_usage(state: State<'_, AppState>) -> Result<DataUsageStats, String> {
+    let (dk, mk) = current_day_month_keys();
+    let fresh = DataUsageStats {
+        wifi_bytes_today: 0,
+        cellular_bytes_today: 0,
+        wifi_bytes_month: 0,
+        cellular_bytes_month: 0,
+        day_key: dk,
+        month_key: mk,
+    };
+    *state.data_usage.write().await = fresh.clone();
+    save_data_usage(&state.data_dir, &fresh);
+    Ok(fresh)
+}
+
+#[tauri::command]
+async fn record_data_usage(state: State<'_, AppState>, bytes_delta: u64) -> Result<(), String> {
+    if bytes_delta == 0 {
+        return Ok(());
+    }
+    let on_wifi = is_on_wifi(&state.data_dir);
+    let mut guard = state.data_usage.write().await;
+    let (dk, mk) = current_day_month_keys();
+    if guard.day_key != dk {
+        guard.wifi_bytes_today = 0;
+        guard.cellular_bytes_today = 0;
+        guard.day_key = dk;
+    }
+    if guard.month_key != mk {
+        guard.wifi_bytes_month = 0;
+        guard.cellular_bytes_month = 0;
+        guard.month_key = mk;
+    }
+    if on_wifi {
+        guard.wifi_bytes_today = guard.wifi_bytes_today.saturating_add(bytes_delta);
+        guard.wifi_bytes_month = guard.wifi_bytes_month.saturating_add(bytes_delta);
+    } else {
+        guard.cellular_bytes_today = guard.cellular_bytes_today.saturating_add(bytes_delta);
+        guard.cellular_bytes_month = guard.cellular_bytes_month.saturating_add(bytes_delta);
+    }
+    save_data_usage(&state.data_dir, &guard);
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_handoff_status(state: State<'_, AppState>) -> Result<HandoffStatus, String> {
+    Ok(HandoffStatus {
+        enabled: state
+            .handoff_enabled
+            .load(std::sync::atomic::Ordering::Relaxed),
+        port: state.handoff_port,
+        token: state.handoff_token.clone(),
+        local_ips: detect_local_ips(),
+    })
+}
+
+#[tauri::command]
+async fn set_handoff_enabled(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<HandoffStatus, String> {
+    let was_enabled = state
+        .handoff_enabled
+        .swap(enabled, std::sync::atomic::Ordering::SeqCst);
+    if enabled && !was_enabled {
+        let flag = state.handoff_enabled.clone();
+        let token = state.handoff_token.clone();
+        let port = state.handoff_port;
+        let app_clone = app.clone();
+        tauri::async_runtime::spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let Ok(listener) = tokio::net::TcpListener::bind(("0.0.0.0", port)).await else {
+                flag.store(false, std::sync::atomic::Ordering::SeqCst);
+                return;
+            };
+            while flag.load(std::sync::atomic::Ordering::Relaxed) {
+                let accept_res =
+                    tokio::time::timeout(std::time::Duration::from_millis(800), listener.accept())
+                        .await;
+                let Ok(Ok((mut stream, _))) = accept_res else {
+                    continue;
+                };
+                let expected_token = token.clone();
+                let app_req = app_clone.clone();
+                tauri::async_runtime::spawn(async move {
+                    let mut buf = vec![0u8; 32768];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    let mut parts = req_str.splitn(2, "\r\n\r\n");
+                    let head = parts.next().unwrap_or("");
+                    let body = parts.next().unwrap_or("");
+                    let mut hdr_token = String::new();
+                    for line in head.lines().skip(1) {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("x-adm-token") {
+                                hdr_token = v.trim().to_string();
+                            }
+                        }
+                    }
+                    if hdr_token != expected_token {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    if let Ok(payload) = serde_json::from_str::<HandoffPayload>(body.trim()) {
+                        let _ = app_req.emit("handoff-received", payload.clone());
+                        if payload.is_torrent.unwrap_or(false)
+                            || payload
+                                .url
+                                .trim_start()
+                                .to_lowercase()
+                                .starts_with("magnet:")
+                        {
+                            let st = app_req.state::<AppState>();
+                            let _ = add_torrent(app_req.clone(), st, payload.url, None).await;
+                        } else {
+                            let st = app_req.state::<AppState>();
+                            let settings =
+                                st.engine.storage.get_settings(&st.default_dest).await.ok();
+                            let dest = settings
+                                .map(|s| s.default_destination)
+                                .unwrap_or_else(|| st.default_dest.clone());
+                            let _ = create_download(
+                                app_req.clone(),
+                                st,
+                                DownloadRequest {
+                                    url: payload.url,
+                                    filename: payload.filename,
+                                    destination: Some(dest),
+                                    category: None,
+                                    connections: None,
+                                    headers: payload.headers,
+                                    wifi_only: Some(false),
+                                    source_page: None,
+                                },
+                            )
+                            .await;
+                        }
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                            .await;
+                    } else {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                    }
+                });
+            }
+        });
+    }
+    get_handoff_status(state).await
+}
+
+#[tauri::command]
+async fn send_to_pc_handoff(
+    target_host: String,
+    token: String,
+    payload: HandoffPayload,
+) -> Result<(), String> {
+    let clean = target_host.trim().trim_end_matches('/');
+    let endpoint = if clean.starts_with("http://") || clean.starts_with("https://") {
+        if clean.ends_with("/handoff") {
+            clean.to_string()
+        } else {
+            format!("{clean}/handoff")
+        }
+    } else if clean.contains(':') {
+        format!("http://{clean}/handoff")
+    } else {
+        format!("http://{clean}:47832/handoff")
+    };
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(6))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .post(&endpoint)
+        .header("X-ADM-Token", token.trim())
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("PC handoff failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("PC rejected handoff (HTTP {})", resp.status()));
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -4229,6 +4547,14 @@ pub fn run() {
             }
 
             let initial_shields = adblock_cfg.shields_enabled;
+            let initial_usage = Arc::new(tokio::sync::RwLock::new(load_data_usage(&data_dir)));
+            let handoff_token = format!(
+                "{:08x}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.subsec_nanos() ^ (d.as_secs() as u32))
+                    .unwrap_or(0x41444d31)
+            );
             app.manage(AppState {
                 engine,
                 torrents,
@@ -4245,6 +4571,10 @@ pub fn run() {
                 pending_next_id: std::sync::atomic::AtomicUsize::new(PENDING_TORRENT_ID_START),
                 download_meta,
                 media_pause_flags,
+                handoff_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                handoff_token,
+                handoff_port: 47832,
+                data_usage: initial_usage,
             });
             Ok(())
         })
@@ -4298,6 +4628,12 @@ pub fn run() {
             compute_file_checksums,
             get_storage_stats,
             clean_temp_files,
+            get_data_usage,
+            reset_data_usage,
+            record_data_usage,
+            get_handoff_status,
+            set_handoff_enabled,
+            send_to_pc_handoff,
             pause_all_transfers,
             resume_all_transfers,
             clear_completed_downloads,
