@@ -178,6 +178,8 @@ export default function App() {
     globalSpeedLimitBps: 0,
     proxyUrl: '',
   });
+  const [folderPickerOpen, setFolderPickerOpen] = useState(false);
+  const [destError, setDestError] = useState<string | null>(null);
   const [urlInput, setUrlInput] = useState('');
   const [customDest, setCustomDest] = useState('');
   const [addingTransfer, setAddingTransfer] = useState(false);
@@ -696,6 +698,7 @@ export default function App() {
 
   async function handleSaveSettings() {
     setErrorMsg(null);
+    setDestError(null);
     const cleaned: AppSettings = {
       ...settings,
       maxConcurrentDownloads: Math.max(1, Math.min(10, Number(settings.maxConcurrentDownloads) || 3)),
@@ -715,7 +718,9 @@ export default function App() {
       setSavedNotice(true);
       setTimeout(() => setSavedNotice(false), 2000);
     } catch (err) {
-      setErrorMsg(String(err));
+      const errMsg = String(err);
+      setDestError(errMsg);
+      setErrorMsg(errMsg);
     }
   }
 
@@ -2128,12 +2133,33 @@ export default function App() {
             <div className="max-w-2xl space-y-4 rounded-xl border border-neutral-800 bg-neutral-900 p-6">
               <div>
                 <label className="text-xs text-neutral-400">Default Download Folder</label>
-                <input
-                  type="text"
-                  value={settings.defaultDestination}
-                  onChange={(e) => setSettings({ ...settings, defaultDestination: e.target.value })}
-                  className="mt-1 w-full rounded-lg border border-neutral-700 bg-neutral-950 px-3 py-2 text-sm"
-                />
+                <div className="mt-1 flex gap-2">
+                  <input
+                    type="text"
+                    value={settings.defaultDestination}
+                    onChange={(e) => {
+                      setSettings({ ...settings, defaultDestination: e.target.value });
+                      setDestError(null);
+                    }}
+                    placeholder="e.g. /storage/emulated/0/ADM Downloads"
+                    className="flex-1 rounded-lg border border-neutral-700 bg-neutral-950 px-3 py-2 text-sm"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setFolderPickerOpen(true)}
+                    className="rounded-lg border border-neutral-700 bg-neutral-800 px-3 py-2 text-sm text-neutral-300 hover:bg-neutral-700"
+                  >
+                    Browse
+                  </button>
+                </div>
+                {destError && (
+                  <p className="mt-1 text-xs text-red-400">{destError}</p>
+                )}
+                <p className="mt-1 text-xs text-neutral-500">
+                  Examples: <code className="text-emerald-400">/storage/emulated/0/ADM Downloads</code>,
+                  <code className="text-emerald-400">/storage/emulated/0/Download</code>,
+                  <code className="text-emerald-400">/storage/emulated/0/DCIM/Camera</code>
+                </p>
               </div>
               <div className="grid grid-cols-2 gap-4">
                 <div>
@@ -2236,6 +2262,64 @@ export default function App() {
               </div>
             </div>
           )}
+          
+          {/* Folder Picker Modal */}
+          {folderPickerOpen && (
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+              <div className="flex max-h-[85vh] w-full max-w-lg flex-col rounded-xl border border-neutral-800 bg-neutral-900 p-4 shadow-2xl">
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-sm font-semibold text-neutral-100">Select Download Folder</div>
+                    <div className="truncate text-[11px] text-neutral-500">
+                      Choose where downloaded files are saved
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => setFolderPickerOpen(false)}
+                    className="rounded border border-neutral-700 px-2 py-1 text-xs text-neutral-300 hover:bg-neutral-800"
+                  >
+                    Close
+                  </button>
+                </div>
+                <div className="overflow-y-auto max-h-[60vh] space-y-1">
+                  {[
+                    ['/storage/emulated/0/ADM Downloads', 'ADM Downloads'],
+                    ['/storage/emulated/0/Download', 'Download'],
+                    ['/storage/emulated/0/DCIM/Camera', 'DCIM/Camera'],
+                    ['/storage/emulated/0/Documents', 'Documents'],
+                    ['/storage/emulated/0/Movies', 'Movies'],
+                    ['/storage/emulated/0/Music', 'Music'],
+                  ].map(([path, label]) => (
+                    <button
+                      key={path}
+                      type="button"
+                      onClick={() => {
+                        setSettings({ ...settings, defaultDestination: path });
+                        setFolderPickerOpen(false);
+                      }}
+                      className="w-full text-left rounded-lg border border-neutral-700 bg-neutral-950 px-3 py-2 text-sm text-neutral-300 hover:bg-neutral-800 hover:border-emerald-500/50"
+                    >
+                      <div className="font-medium">{label}</div>
+                      <div className="text-[10px] text-neutral-500">{path}</div>
+                    </button>
+                  ))}
+                  <div className="mt-3 pt-3 border-t border-neutral-800">
+                    <div className="text-xs font-semibold text-neutral-400 mb-2">Or type a custom path:</div>
+                    <input
+                      type="text"
+                      value={settings.defaultDestination}
+                      onChange={(e) => {
+                        setSettings({ ...settings, defaultDestination: e.target.value });
+                        setDestError(null);
+                      }}
+                      className="w-full rounded-lg border border-neutral-700 bg-neutral-950 px-3 py-2 text-sm"
+                    />
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+          
         </div>
       )}
 

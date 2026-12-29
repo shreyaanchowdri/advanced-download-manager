@@ -1863,7 +1863,20 @@ async fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String>
 #[tauri::command]
 async fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<(), String> {
     let dest_path = Path::new(&settings.default_destination);
-    std::fs::create_dir_all(dest_path).map_err(|e| format!("Invalid destination folder: {e}"))?;
+    // Try to create the directory if it doesn't exist
+    if !dest_path.exists() {
+        std::fs::create_dir_all(dest_path).map_err(|e| {
+            format!(
+                "Cannot create destination folder '{}': {}. Make sure the path is valid and you have write permission.",
+                settings.default_destination, e
+            )
+        })?;
+    } else if !dest_path.is_dir() {
+        return Err(format!(
+            "Destination path '{}' is not a folder",
+            settings.default_destination
+        ));
+    }
     state
         .engine
         .set_proxy(settings.proxy_url.as_deref())
