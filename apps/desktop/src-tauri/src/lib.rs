@@ -1,9 +1,11 @@
 use download_engine::DownloadEngine;
 use media_engine::{
-    analyze_media_url, download_and_mux_with_ffmpeg, download_dash_to_file, download_hls_to_file,
+    analyze_media_url, download_dash_to_file, download_hls_to_file,
     extract_browse_result, scan_page_links, BrowsePageResult, MediaAnalysis, MediaKind,
     ProtectionStatus, ScannedLink,
 };
+#[cfg(not(target_os = "android"))]
+use media_engine::download_and_mux_with_ffmpeg;
 use security::{safe_destination_path, validate_download_url};
 use shared_types::{
     infer_category, AppSettings, DownloadPriority, DownloadProgress, DownloadRequest,
@@ -740,8 +742,11 @@ async fn start_capture_bridge(app: AppHandle, expected_token: String) -> u16 {
                     } else if blocked_flag {
                         let _ = app.emit("browser-shield-blocked", 1u32);
                     } else if let Some(target) = captured_url {
-                        let is_magnet = target.to_lowercase().starts_with("magnet:?");
-                        if is_magnet || validate_download_url(&target).is_ok() {
+                        let low_src = target.to_lowercase();
+                        let is_torrent_src = low_src.starts_with("magnet:?")
+                            || low_src.ends_with(".torrent")
+                            || low_src.contains(".torrent?");
+                        if is_torrent_src || validate_download_url(&target).is_ok() {
                             let kind = media_engine::classify_url(&target, None);
                             let mut fwd_headers = std::collections::HashMap::new();
                             if let Some(r) = ref_hdr.clone() {
@@ -1058,7 +1063,6 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
   const captured = [];
   const MEDIA_RE = /\.(m3u8|mpd|mp4|webm|mkv|mov|avi|m4v|m4s|ts|m2ts|flv|vob|3gp|ogv|mp3|m4a|aac|flac|wav|ogg|opus|m4b|wma|amr|vtt|srt|ass|ssa|sub|pdf|doc|docx|ppt|pptx|xls|xlsx|epub|zip|rar|7z|tar\.gz|iso|exe|msi|apk|torrent)(\?|$)/i;
   function isMediaUrl(abs) {{
-    if (abs.toLowerCase().startsWith('magnet:?')) return true;
     if (MEDIA_RE.test(abs)) return true;
     const low = abs.toLowerCase();
     return low.includes('/videoplayback') || low.includes('googlevideo.com') || low.includes('/api/timedtext') || low.includes('mime=video') || low.includes('mime%3dvideo') || low.includes('mime=audio') || low.includes('mime%3daudio') || low.includes('.m3u8') || low.includes('.mpd');
@@ -1121,6 +1125,10 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
       const abs = u.toLowerCase().startsWith('magnet:?') ? u : new URL(u, location.href).toString();
       if (abs.startsWith("http://127.0.0.1:{port}/")) return;
       if (!/^(https?:\/\/|magnet:\?)/i.test(abs)) return;
+      if (abs.toLowerCase().startsWith('magnet:?') || /\.torrent(\?|$)/i.test(abs)) {{
+        origFetchRef(DL_ENDPOINT + encodeURIComponent(abs) + hdrQuery()).catch(() => {{}});
+        return;
+      }}
       const info = addCapturedItem(abs);
       if (info) {{
         origFetchRef(ENDPOINT + encodeURIComponent(info.url) + hdrQuery()).catch(() => {{}});
