@@ -214,6 +214,36 @@ export default function App() {
   const [showBrowserMenu, setShowBrowserMenu] = useState(false);
   const [browserPaneActive, setBrowserPaneActive] = useState(false);
   const browserPaneRef = useRef<HTMLDivElement | null>(null);
+  const [themeMode, setThemeMode] = useState<'system' | 'dark' | 'light'>(() => {
+    try {
+      const saved = localStorage.getItem('adm_theme');
+      return saved === 'light' || saved === 'dark' || saved === 'system' ? saved : 'system';
+    } catch {
+      return 'system';
+    }
+  });
+  const [systemPrefersLight, setSystemPrefersLight] = useState(() =>
+    typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: light)').matches
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia('(prefers-color-scheme: light)');
+    const onChange = (e: MediaQueryListEvent) => setSystemPrefersLight(e.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  const resolvedTheme = themeMode === 'system' ? (systemPrefersLight ? 'light' : 'dark') : themeMode;
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = resolvedTheme;
+    try {
+      localStorage.setItem('adm_theme', themeMode);
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [resolvedTheme, themeMode]);
 
   const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
   const lastTorrentSigRef = useRef('');
@@ -757,8 +787,18 @@ export default function App() {
           </div>
         </div>
 
-        {/* Mobile: Globe Browser button + live speed pill */}
-        <div className="flex items-center gap-2 md:hidden">
+        {/* Mobile: Theme toggle + Globe Browser button + live speed pill */}
+        <div className="flex items-center gap-1.5 md:hidden">
+          <button
+            type="button"
+            onClick={() =>
+              setThemeMode((m) => (m === 'system' ? 'dark' : m === 'dark' ? 'light' : 'system'))
+            }
+            className="flex h-7 w-7 items-center justify-center rounded-full border border-neutral-700 bg-neutral-800 text-xs text-neutral-200"
+            title={`Theme: ${themeMode}`}
+          >
+            {themeMode === 'system' ? '🌓' : themeMode === 'light' ? '☀' : '🌙'}
+          </button>
           <button
             type="button"
             onClick={() => setView('browser')}
@@ -828,6 +868,16 @@ export default function App() {
             title="Clear completed/cancelled HTTP downloads"
           >
             Clear Done
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              setThemeMode((m) => (m === 'system' ? 'dark' : m === 'dark' ? 'light' : 'system'))
+            }
+            className="rounded-md border border-neutral-700 bg-neutral-800/80 px-2 py-1 text-xs text-neutral-300 hover:bg-neutral-700"
+            title={`Theme: ${themeMode} (click to switch)`}
+          >
+            {themeMode === 'system' ? '🌓 System' : themeMode === 'light' ? '☀ Light' : '🌙 Dark'}
           </button>
           {view === 'transfers' && (
             <input
@@ -2036,6 +2086,31 @@ export default function App() {
                   placeholder="http://127.0.0.1:8080"
                   className="mt-1 w-full rounded-lg border border-neutral-700 bg-neutral-950 px-3 py-2 text-sm"
                 />
+              </div>
+              <div>
+                <label className="text-xs text-neutral-400">Appearance (Theme)</label>
+                <div className="mt-1.5 flex gap-2">
+                  {(
+                    [
+                      ['system', '🌓 System'],
+                      ['dark', '🌙 Dark'],
+                      ['light', '☀ Light'],
+                    ] as const
+                  ).map(([mode, label]) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      onClick={() => setThemeMode(mode)}
+                      className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                        themeMode === mode
+                          ? 'border-emerald-500 bg-emerald-600 text-white'
+                          : 'border-neutral-700 bg-neutral-950 text-neutral-300 hover:bg-neutral-800'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
               </div>
               <div className="flex items-center gap-3 pt-2">
                 <button
