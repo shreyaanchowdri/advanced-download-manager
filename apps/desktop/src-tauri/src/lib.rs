@@ -322,6 +322,7 @@ struct AppState {
     handoff_enabled: Arc<std::sync::atomic::AtomicBool>,
     handoff_token: String,
     handoff_port: u16,
+    handoff_task: Arc<tokio::sync::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>>,
     data_usage: Arc<tokio::sync::RwLock<DataUsageStats>>,
 }
 
@@ -449,6 +450,15 @@ fn spawn_hls_dash_task(
 
         match res {
             Ok(total_bytes) => {
+                if !dest.exists() {
+                    let ts_alt = dest.with_extension("ts");
+                    if ts_alt.exists() {
+                        job.destination = ts_alt.to_string_lossy().to_string();
+                        if let Some(fname) = ts_alt.file_name().and_then(|s| s.to_str()) {
+                            job.filename = fname.to_string();
+                        }
+                    }
+                }
                 job.total_bytes = Some(total_bytes);
                 job.downloaded_bytes = total_bytes;
                 job.percentage = Some(100.0);
@@ -1450,38 +1460,88 @@ async fn set_handoff_enabled(
     let was_enabled = state
         .handoff_enabled
         .swap(enabled, std::sync::atomic::Ordering::SeqCst);
+    if !enabled {
+        if let Some(handle) = state.handoff_task.lock().await.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
+        return get_handoff_status(state).await;
+    }
     if enabled && !was_enabled {
+        if let Some(handle) = state.handoff_task.lock().await.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
         let flag = state.handoff_enabled.clone();
         let token = state.handoff_token.clone();
         let port = state.handoff_port;
         let app_clone = app.clone();
-        tauri::async_runtime::spawn(async move {
-            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-            let Ok(listener) = tokio::net::TcpListener::bind(("0.0.0.0", port)).await else {
+        let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
+            .await
+            .map_err(|e| {
                 flag.store(false, std::sync::atomic::Ordering::SeqCst);
-                return;
-            };
+                format!("Failed to start handoff listener on port {port}: {e}")
+            })?;
+        let handle = tauri::async_runtime::spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
             while flag.load(std::sync::atomic::Ordering::Relaxed) {
-                let accept_res =
-                    tokio::time::timeout(std::time::Duration::from_millis(800), listener.accept())
-                        .await;
-                let Ok(Ok((mut stream, _))) = accept_res else {
-                    continue;
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
                 };
                 let expected_token = token.clone();
                 let app_req = app_clone.clone();
                 tauri::async_runtime::spawn(async move {
-                    let mut buf = vec![0u8; 32768];
-                    let Ok(n) = stream.read(&mut buf).await else {
+                    let mut buf = Vec::<u8>::with_capacity(4096);
+                    let mut tmp = [0u8; 4096];
+                    let mut header_end: Option<usize> = None;
+                    let mut content_len: usize = 0;
+                    let read_deadline =
+                        tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+                    loop {
+                        let rem =
+                            read_deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if rem.is_zero() || buf.len() >= 131_072 {
+                            break;
+                        }
+                        let Ok(Ok(n)) = tokio::time::timeout(rem, stream.read(&mut tmp)).await
+                        else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let end = pos + 4;
+                                header_end = Some(end);
+                                let head_str = String::from_utf8_lossy(&buf[..pos]);
+                                for line in head_str.lines().skip(1) {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end {
+                            if buf.len() >= end + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    let Some(end) = header_end else {
                         return;
                     };
-                    if n == 0 {
-                        return;
-                    }
-                    let req_str = String::from_utf8_lossy(&buf[..n]);
-                    let mut parts = req_str.splitn(2, "\r\n\r\n");
-                    let head = parts.next().unwrap_or("");
-                    let body = parts.next().unwrap_or("");
+                    let head = String::from_utf8_lossy(&buf[..end - 4]);
+                    let body_end = (end + content_len).min(buf.len());
+                    let body_slice = if content_len > 0 {
+                        &buf[end..body_end]
+                    } else {
+                        &buf[end..]
+                    };
+                    let body = String::from_utf8_lossy(body_slice);
                     let mut hdr_token = String::new();
                     for line in head.lines().skip(1) {
                         if let Some((k, v)) = line.split_once(':') {
@@ -1541,6 +1601,7 @@ async fn set_handoff_enabled(
                 });
             }
         });
+        *state.handoff_task.lock().await = Some(handle);
     }
     get_handoff_status(state).await
 }
@@ -4318,6 +4379,65 @@ pub fn run() {
             > = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
 
             let initial_usage = Arc::new(tokio::sync::RwLock::new(load_data_usage(&data_dir)));
+            {
+                let engine_u = Arc::clone(&engine);
+                let torrents_u = Arc::clone(&torrents);
+                let data_dir_u = data_dir.clone();
+                let usage_u = Arc::clone(&initial_usage);
+                tauri::async_runtime::spawn(async move {
+                    let mut last_bytes = HashMap::<String, u64>::new();
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+                        let mut delta: u64 = 0;
+                        if let Ok(dls) = engine_u.storage.list_downloads().await {
+                            for d in dls {
+                                if let Some(prev) = last_bytes.insert(d.id, d.downloaded_bytes) {
+                                    if d.downloaded_bytes > prev {
+                                        delta = delta.saturating_add(d.downloaded_bytes - prev);
+                                    }
+                                }
+                            }
+                        }
+                        if let Ok(ts) = torrents_u.list_torrents().await {
+                            for t in ts {
+                                let k = format!("tor:{}", t.info_hash);
+                                if let Some(prev) = last_bytes.insert(k, t.downloaded_bytes) {
+                                    if t.downloaded_bytes > prev {
+                                        delta = delta.saturating_add(t.downloaded_bytes - prev);
+                                    }
+                                }
+                            }
+                        }
+                        if delta > 0 {
+                            let on_wifi = is_on_wifi(&data_dir_u);
+                            let mut guard = usage_u.write().await;
+                            let (dk, mk) = current_day_month_keys();
+                            if guard.day_key != dk {
+                                guard.wifi_bytes_today = 0;
+                                guard.cellular_bytes_today = 0;
+                                guard.day_key = dk;
+                            }
+                            if guard.month_key != mk {
+                                guard.wifi_bytes_month = 0;
+                                guard.cellular_bytes_month = 0;
+                                guard.month_key = mk;
+                            }
+                            if on_wifi {
+                                guard.wifi_bytes_today =
+                                    guard.wifi_bytes_today.saturating_add(delta);
+                                guard.wifi_bytes_month =
+                                    guard.wifi_bytes_month.saturating_add(delta);
+                            } else {
+                                guard.cellular_bytes_today =
+                                    guard.cellular_bytes_today.saturating_add(delta);
+                                guard.cellular_bytes_month =
+                                    guard.cellular_bytes_month.saturating_add(delta);
+                            }
+                            save_data_usage(&data_dir_u, &guard);
+                        }
+                    }
+                });
+            }
 
             if cfg!(target_os = "android") {
                 sync_android_bridge_file_with(
@@ -4341,7 +4461,6 @@ pub fn run() {
                 let mediastore_exported_proc = data_dir.join("adm_mediastore_exported.processing");
                 let pending_intents_path = data_dir.join("adm_pending_intents.txt");
                 let pending_intents_proc = data_dir.join("adm_pending_intents.processing");
-                let usage_notify = Arc::clone(&initial_usage);
                 tauri::async_runtime::spawn(async move {
                     let mut known_completed = std::collections::HashSet::<String>::new();
                     let mut seeded_completed = false;
@@ -4350,7 +4469,6 @@ pub fn run() {
                     let mut completed_events: Vec<serde_json::Value> = Vec::new();
                     let mut was_wifi = true;
                     let mut was_online = true;
-                    let mut last_recorded_bytes = HashMap::<String, u64>::new();
                     let mut offline_paused = std::collections::HashSet::<String>::new();
                     loop {
                         tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
@@ -4460,7 +4578,6 @@ pub fn run() {
                         }
                         was_wifi = now_wifi;
                         was_online = now_online;
-                        let mut loop_delta_bytes: u64 = 0;
 
                         // Drain MediaStore exported public paths back into SQLite
                         if tokio::fs::try_exists(&mediastore_exported_path)
@@ -4550,14 +4667,6 @@ pub fn run() {
                         let mut newly_completed_paths = Vec::<(String, String)>::new();
                         if let Ok(dls) = engine_notify.storage.list_downloads().await {
                             for d in dls {
-                                let prev =
-                                    last_recorded_bytes.insert(d.id.clone(), d.downloaded_bytes);
-                                if let Some(p) = prev {
-                                    if d.downloaded_bytes > p {
-                                        loop_delta_bytes =
-                                            loop_delta_bytes.saturating_add(d.downloaded_bytes - p);
-                                    }
-                                }
                                 if d.status == DownloadStatus::Completed {
                                     if !seeded_completed {
                                         known_completed.insert(d.id.clone());
@@ -4604,14 +4713,6 @@ pub fn run() {
                         }
                         if let Ok(ts) = torrents_notify.list_torrents().await {
                             for t in ts {
-                                let tor_key = format!("tor:{}", t.info_hash);
-                                let prev = last_recorded_bytes.insert(tor_key, t.downloaded_bytes);
-                                if let Some(p) = prev {
-                                    if t.downloaded_bytes > p {
-                                        loop_delta_bytes =
-                                            loop_delta_bytes.saturating_add(t.downloaded_bytes - p);
-                                    }
-                                }
                                 let s = t.status.to_ascii_lowercase();
                                 if s == "completed" {
                                     if !seeded_torrents {
@@ -4638,32 +4739,6 @@ pub fn run() {
                                 }
                             }
                             seeded_torrents = true;
-                        }
-                        if loop_delta_bytes > 0 {
-                            let mut guard = usage_notify.write().await;
-                            let (dk, mk) = current_day_month_keys();
-                            if guard.day_key != dk {
-                                guard.wifi_bytes_today = 0;
-                                guard.cellular_bytes_today = 0;
-                                guard.day_key = dk;
-                            }
-                            if guard.month_key != mk {
-                                guard.wifi_bytes_month = 0;
-                                guard.cellular_bytes_month = 0;
-                                guard.month_key = mk;
-                            }
-                            if now_wifi {
-                                guard.wifi_bytes_today =
-                                    guard.wifi_bytes_today.saturating_add(loop_delta_bytes);
-                                guard.wifi_bytes_month =
-                                    guard.wifi_bytes_month.saturating_add(loop_delta_bytes);
-                            } else {
-                                guard.cellular_bytes_today =
-                                    guard.cellular_bytes_today.saturating_add(loop_delta_bytes);
-                                guard.cellular_bytes_month =
-                                    guard.cellular_bytes_month.saturating_add(loop_delta_bytes);
-                            }
-                            save_data_usage(&data_dir_notify, &guard);
                         }
                         if completed_events.len() > 20 {
                             let drain_n = completed_events.len() - 20;
@@ -4743,6 +4818,7 @@ pub fn run() {
                 handoff_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 handoff_token,
                 handoff_port: 47832,
+                handoff_task: Arc::new(tokio::sync::Mutex::new(None)),
                 data_usage: initial_usage,
             });
             Ok(())

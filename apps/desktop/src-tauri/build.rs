@@ -429,8 +429,11 @@ class DownloadForegroundService : Service() {
         isExporting = true
         Thread {
             try {
-                val lines = procFile.readLines().map { it.trim() }.filter { it.isNotEmpty() }.distinct()
-                procFile.delete()
+                val lines = try {
+                    procFile.readLines().map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+                } finally {
+                    try { procFile.delete() } catch (_: Exception) {}
+                }
                 @Suppress("DEPRECATION")
                 val publicDlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
                 val publicDlPath = publicDlDir?.absolutePath
@@ -476,20 +479,41 @@ class DownloadForegroundService : Service() {
                                     values.clear()
                                     values.put(MediaStore.Downloads.IS_PENDING, 0)
                                     contentResolver.update(uri, values, null, null)
+                                    var actualDataPath: String? = null
+                                    var actualDisplayName: String? = null
+                                    try {
+                                        contentResolver.query(
+                                            uri,
+                                            arrayOf(MediaStore.MediaColumns.DATA, MediaStore.MediaColumns.DISPLAY_NAME),
+                                            null,
+                                            null,
+                                            null
+                                        )?.use { c ->
+                                            if (c.moveToFirst()) {
+                                                val dIdx = c.getColumnIndex(MediaStore.MediaColumns.DATA)
+                                                if (dIdx >= 0) actualDataPath = c.getString(dIdx)
+                                                val nIdx = c.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                                                if (nIdx >= 0) actualDisplayName = c.getString(nIdx)
+                                            }
+                                        }
+                                    } catch (_: Exception) {}
                                     val subSuffix = relSub.removePrefix("${Environment.DIRECTORY_DOWNLOADS}/")
-                                    val publicDest = if (publicDlDir != null) {
-                                        File(File(publicDlDir, subSuffix), src.name).absolutePath
-                                    } else {
-                                        uri.toString()
+                                    val publicDest = when {
+                                        !actualDataPath.isNullOrBlank() -> actualDataPath!!
+                                        publicDlDir != null && !actualDisplayName.isNullOrBlank() ->
+                                            File(File(publicDlDir, subSuffix), actualDisplayName!!).absolutePath
+                                        else -> uri.toString()
                                     }
-                                    MediaScannerConnection.scanFile(this, arrayOf(publicDest), arrayOf(mime), null)
+                                    if (!publicDest.startsWith("content://")) {
+                                        MediaScannerConnection.scanFile(this, arrayOf(publicDest), arrayOf(mime), null)
+                                    }
                                     if (appPrivateRoot != null && src.absolutePath.startsWith(appPrivateRoot)) {
                                         src.delete()
                                     }
                                     if (dlId.isNotEmpty()) {
                                         exportedOut.appendText("$dlId|$publicDest\n")
                                     }
-                                    Log.i("ADMStorage", "[storage] exported ${src.name} -> $relSub ($copiedBytes B)")
+                                    Log.i("ADMStorage", "[storage] exported ${actualDisplayName ?: src.name} -> $publicDest ($copiedBytes B)")
                                 } else {
                                     try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}
                                     Log.w("ADMStorage", "[storage] size mismatch for ${src.name}: copied=$copiedBytes expected=$expectedLen")
@@ -1497,6 +1521,20 @@ class MainActivity : TauriActivity() {
       } catch (_: Exception) {
       }
       applyIncognitoMode(view)
+      try {
+        val low = (url ?: "").lowercase()
+        val isLocalUi = low.isEmpty() ||
+          low.startsWith("http://tauri.localhost") ||
+          low.startsWith("https://tauri.localhost") ||
+          low.startsWith("http://127.0.0.1") ||
+          low.startsWith("http://localhost") ||
+          low.startsWith("file://")
+        view?.settings?.apply {
+          setSupportZoom(!isLocalUi)
+          builtInZoomControls = !isLocalUi
+          displayZoomControls = false
+        }
+      } catch (_: Exception) {}
       orig.onPageStarted(view, url, favicon)
     }
 

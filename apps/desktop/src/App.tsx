@@ -324,7 +324,7 @@ export default function App() {
   const [showBrowserMenu, setShowBrowserMenu] = useState(false);
   const [browserPaneActive, setBrowserPaneActive] = useState(false);
   const browserPaneRef = useRef<HTMLDivElement | null>(null);
-  const touchStartXRef = useRef<number | null>(null);
+  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
   const [showCategoryDrawer, setShowCategoryDrawer] = useState(false);
   const [addSheetData, setAddSheetData] = useState<AddDownloadSheetData | null>(null);
   const [propertiesItem, setPropertiesItem] = useState<DownloadProgress | null>(null);
@@ -1555,14 +1555,18 @@ export default function App() {
                       <div
                         key={item.key}
                         onTouchStart={(e) => {
-                          touchStartXRef.current = e.touches[0]?.clientX ?? null;
+                          const t = e.touches[0];
+                          touchStartRef.current = t ? { x: t.clientX, y: t.clientY } : null;
                         }}
                         onTouchEnd={(e) => {
-                          const startX = touchStartXRef.current;
-                          touchStartXRef.current = null;
-                          if (startX === null) return;
-                          const endX = e.changedTouches[0]?.clientX ?? startX;
-                          const dx = endX - startX;
+                          const start = touchStartRef.current;
+                          touchStartRef.current = null;
+                          if (!start) return;
+                          const t = e.changedTouches[0];
+                          if (!t) return;
+                          const dx = t.clientX - start.x;
+                          const dy = t.clientY - start.y;
+                          if (Math.abs(dx) <= 72 || Math.abs(dx) <= Math.abs(dy) * 1.8) return;
                           if (dx > 72) {
                             if (norm === 'completed' && item.kind === 'http') {
                               void handleOpenCompletedFile(item.raw);
@@ -2182,7 +2186,11 @@ export default function App() {
               <div className="flex flex-col">
                 <form
                   onSubmit={handleBrowserNavigate}
-                  className="flex items-center gap-1.5 rounded-xl border border-neutral-800 bg-neutral-900 p-1.5"
+                  className={`flex items-center gap-1.5 rounded-xl border p-1.5 ${
+                    resolvedTheme === 'light'
+                      ? 'border-slate-200 bg-white text-slate-900'
+                      : 'border-neutral-800 bg-neutral-900'
+                  }`}
                 >
                   <button
                     type="button"
@@ -2190,13 +2198,19 @@ export default function App() {
                     className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border text-xs font-bold ${
                       privateMode
                         ? 'border-amber-500/50 bg-amber-500/15 text-amber-300'
-                        : 'border-neutral-700 bg-neutral-950 text-neutral-200 hover:bg-neutral-800'
+                        : resolvedTheme === 'light'
+                          ? 'border-slate-300 bg-slate-100 text-slate-800 hover:bg-slate-200'
+                          : 'border-neutral-700 bg-neutral-950 text-neutral-200 hover:bg-neutral-800'
                     }`}
                     title="Manage Tabs"
                   >
                     {privateMode ? '🕵' : tabs.length}
                   </button>
-                  <div className="flex min-w-0 flex-1 items-center gap-1.5 rounded-lg bg-neutral-950 px-2.5 py-1 focus-within:ring-1 focus-within:ring-emerald-500">
+                  <div
+                    className={`flex min-w-0 flex-1 items-center gap-1.5 rounded-lg px-2.5 py-1 focus-within:ring-1 focus-within:ring-emerald-500 ${
+                      resolvedTheme === 'light' ? 'bg-slate-100' : 'bg-neutral-950'
+                    }`}
+                  >
                     <span
                       className={`shrink-0 text-xs ${
                         browserUrl.startsWith('https://')
@@ -2215,7 +2229,9 @@ export default function App() {
                       onChange={(e) => setBrowserUrl(e.target.value)}
                       onFocus={(e) => e.currentTarget.select()}
                       placeholder="Search or type URL / magnet:?..."
-                      className="min-w-0 flex-1 bg-transparent py-0.5 text-xs text-neutral-100 outline-none sm:text-sm"
+                      className={`min-w-0 flex-1 bg-transparent py-0.5 text-xs outline-none sm:text-sm ${
+                        resolvedTheme === 'light' ? 'text-slate-900' : 'text-neutral-100'
+                      }`}
                     />
                   </div>
                   <button
@@ -2363,9 +2379,21 @@ export default function App() {
               {/* Right-Side Slide-Over Browser Drawer (⋮) */}
               {showBrowserMenu && (
                 <div className="fixed inset-0 z-50 flex justify-end bg-black/60 backdrop-blur-sm">
-                  <div className="flex h-full w-80 max-w-[88vw] flex-col border-l border-neutral-800 bg-neutral-900 p-4 shadow-2xl overflow-y-auto text-xs">
-                    <div className="mb-3 flex items-center justify-between border-b border-neutral-800 pb-2.5">
-                      <span className="text-sm font-bold text-neutral-100">Browser Menu</span>
+                  <div
+                    className={`flex h-full w-80 max-w-[88vw] flex-col border-l p-4 shadow-2xl overflow-y-auto text-xs ${
+                      resolvedTheme === 'light'
+                        ? 'border-slate-200 bg-white text-slate-900'
+                        : 'border-neutral-800 bg-neutral-900 text-neutral-100'
+                    }`}
+                  >
+                    <div className="mb-3 flex items-center justify-between border-b border-neutral-800/40 pb-2.5">
+                      <span
+                        className={`text-sm font-bold ${
+                          resolvedTheme === 'light' ? 'text-slate-900' : 'text-neutral-100'
+                        }`}
+                      >
+                        Browser Menu
+                      </span>
                       <button
                         type="button"
                         onClick={() => setShowBrowserMenu(false)}
@@ -3532,10 +3560,22 @@ export default function App() {
               </div>
 
               {/* About Card */}
-              <div className="rounded-xl border border-neutral-800 bg-neutral-950/60 p-4 space-y-2">
+              <div
+                className={`rounded-xl border p-4 space-y-2 ${
+                  resolvedTheme === 'light'
+                    ? 'border-slate-200 bg-slate-50 text-slate-900'
+                    : 'border-neutral-800 bg-neutral-950/60'
+                }`}
+              >
                 <div className="flex items-center justify-between">
                   <div>
-                    <div className="text-xs font-semibold text-neutral-200">About Advanced DM</div>
+                    <div
+                      className={`text-xs font-semibold ${
+                        resolvedTheme === 'light' ? 'text-slate-900' : 'text-neutral-200'
+                      }`}
+                    >
+                      About Advanced DM
+                    </div>
                     <div className="text-[11px] text-neutral-400">
                       v0.1.0 • {isAndroid ? 'Android' : 'Desktop'} • HTTP Range + HLS/DASH + librqbit 9.1.0
                     </div>

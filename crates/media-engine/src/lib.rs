@@ -1631,9 +1631,55 @@ where
 
     file.flush().await?;
     drop(file);
-    tokio::fs::rename(&part_path, output_path).await?;
+    finalize_stream_output(&part_path, output_path).await?;
     let _ = tokio::fs::remove_file(&state_path).await;
     Ok(total_bytes)
+}
+
+async fn finalize_stream_output(part_path: &Path, output_path: &Path) -> Result<(), MediaError> {
+    let is_mp4 = output_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
+    if is_mp4 {
+        let ffmpeg_bin = if cfg!(windows) {
+            "ffmpeg.exe"
+        } else {
+            "ffmpeg"
+        };
+        if let Ok(out) = tokio::process::Command::new(ffmpeg_bin)
+            .args(["-y", "-loglevel", "error", "-i"])
+            .arg(part_path)
+            .args(["-c", "copy", "-movflags", "+faststart"])
+            .arg(output_path)
+            .output()
+            .await
+        {
+            if out.status.success()
+                && tokio::fs::metadata(output_path)
+                    .await
+                    .map(|m| m.len() > 0)
+                    .unwrap_or(false)
+            {
+                let _ = tokio::fs::remove_file(part_path).await;
+                return Ok(());
+            }
+        }
+        // If ffmpeg is unavailable (e.g. Android), inspect for raw MPEG-TS sync byte 0x47
+        if let Ok(mut f) = tokio::fs::File::open(part_path).await {
+            use tokio::io::AsyncReadExt as _;
+            let mut head = [0u8; 192];
+            if let Ok(n) = f.read(&mut head).await {
+                if n >= 189 && head[0] == 0x47 && head[188] == 0x47 {
+                    let ts_path = output_path.with_extension("ts");
+                    tokio::fs::rename(part_path, &ts_path).await?;
+                    return Ok(());
+                }
+            }
+        }
+    }
+    tokio::fs::rename(part_path, output_path).await?;
+    Ok(())
 }
 
 fn expand_dash_fmt_token(out: &mut String, prefix: &str, value: u64) {
