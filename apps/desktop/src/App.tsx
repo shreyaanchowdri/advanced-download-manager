@@ -212,9 +212,39 @@ export default function App() {
   const [browseResult, setBrowseResult] = useState<BrowsePageResult | null>(null);
   const [showCapturedDrawer, setShowCapturedDrawer] = useState(false);
   const [showBrowserMenu, setShowBrowserMenu] = useState(false);
+  const [browserPaneActive, setBrowserPaneActive] = useState(false);
+  const browserPaneRef = useRef<HTMLDivElement | null>(null);
 
   const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
   const lastTorrentSigRef = useRef('');
+
+  useEffect(() => {
+    if (!isTauri) return;
+    const syncBounds = () => {
+      const visible =
+        view === 'browser' &&
+        browserPaneActive &&
+        !showCapturedDrawer &&
+        !showBrowserMenu &&
+        window.innerWidth >= 768;
+      const rect = browserPaneRef.current?.getBoundingClientRect();
+      invoke('set_browser_bounds', {
+        x: rect ? rect.left : 16,
+        y: rect ? rect.top : 160,
+        width: rect ? rect.width : 800,
+        height: rect ? rect.height : 500,
+        visible,
+      }).catch(() => {});
+    };
+    syncBounds();
+    const ro = browserPaneRef.current ? new ResizeObserver(syncBounds) : null;
+    if (ro && browserPaneRef.current) ro.observe(browserPaneRef.current);
+    window.addEventListener('resize', syncBounds);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', syncBounds);
+    };
+  }, [isTauri, view, browserPaneActive, showCapturedDrawer, showBrowserMenu, tabs.length]);
 
   const refreshDownloads = useCallback(async () => {
     if (!isTauri) return;
@@ -662,11 +692,17 @@ export default function App() {
         await refreshTorrents();
         return;
       }
+      const rect = browserPaneRef.current?.getBoundingClientRect();
       await invoke('open_live_browser', {
         url: query,
         shieldsEnabled,
         privateMode,
+        bounds:
+          rect && rect.width > 20 && rect.height > 20
+            ? { x: rect.left, y: rect.top, width: rect.width, height: rect.height }
+            : null,
       });
+      setBrowserPaneActive(true);
       setTabs((prev) =>
         prev.map((t) =>
           t.id === tabId ? { ...t, url: query, title: query.slice(0, 24) || 'Browser' } : t
@@ -1533,12 +1569,45 @@ export default function App() {
                     setActiveTabId(id);
                     setBrowserUrl('');
                     setBrowseResult(null);
+                    setBrowserPaneActive(false);
                   }}
                   className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-neutral-700 bg-neutral-950 text-xs font-bold text-neutral-200 hover:bg-neutral-800"
                   title="New Tab"
                 >
                   {tabs.length}
                 </button>
+                {browserPaneActive && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => isTauri && invoke('browser_control', { action: 'back' }).catch(() => {})}
+                      className="hidden h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-neutral-700 bg-neutral-950 text-sm text-neutral-200 hover:bg-neutral-800 md:flex"
+                      title="Back"
+                    >
+                      ←
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => isTauri && invoke('browser_control', { action: 'forward' }).catch(() => {})}
+                      className="hidden h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-neutral-700 bg-neutral-950 text-sm text-neutral-200 hover:bg-neutral-800 md:flex"
+                      title="Forward"
+                    >
+                      →
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBrowserPaneActive(false);
+                        setBrowseResult(null);
+                        if (isTauri) invoke('browser_control', { action: 'close' }).catch(() => {});
+                      }}
+                      className="hidden h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-neutral-700 bg-neutral-950 text-xs text-neutral-200 hover:bg-neutral-800 md:flex"
+                      title="Browser Home"
+                    >
+                      ⌂
+                    </button>
+                  </>
+                )}
                 <input
                   type="text"
                   value={browserUrl}
@@ -1597,6 +1666,7 @@ export default function App() {
                             setBrowserUrl(tab.url);
                             if (!tab.url) {
                               setBrowseResult(null);
+                              setBrowserPaneActive(false);
                             } else {
                               navigateBrowser(tab.url, tab.id);
                             }
@@ -1615,6 +1685,7 @@ export default function App() {
                               setActiveTabId(fresh.id);
                               setBrowserUrl('');
                               setBrowseResult(null);
+                              setBrowserPaneActive(false);
                               return;
                             }
                             setTabs(next);
@@ -1624,6 +1695,7 @@ export default function App() {
                               setBrowserUrl(target.url);
                               if (!target.url) {
                                 setBrowseResult(null);
+                                setBrowserPaneActive(false);
                               } else {
                                 navigateBrowser(target.url, target.id);
                               }
@@ -1754,7 +1826,10 @@ export default function App() {
 
               {/* Main Browser Content: Start Page (2nd Search Bar) OR Live Results/Page */}
               {!browseResult ? (
-                <div className="flex flex-1 flex-col items-center justify-center rounded-xl border border-neutral-800 bg-neutral-900/50 px-4 py-8 overflow-y-auto">
+                <div
+                  ref={browserPaneRef}
+                  className="flex flex-1 flex-col items-center justify-center rounded-xl border border-neutral-800 bg-neutral-900/50 px-4 py-8 overflow-y-auto"
+                >
                   <div className="mb-5 text-3xl font-bold tracking-tight text-neutral-100">
                     Search &amp; Grab
                   </div>

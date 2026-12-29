@@ -1617,6 +1617,14 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
     )
 }
 
+#[derive(serde::Deserialize)]
+struct BrowserBounds {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
 #[tauri::command]
 async fn open_live_browser(
     app: AppHandle,
@@ -1624,6 +1632,7 @@ async fn open_live_browser(
     url: String,
     shields_enabled: Option<bool>,
     private_mode: Option<bool>,
+    bounds: Option<BrowserBounds>,
 ) -> Result<(), String> {
     let target = resolve_search_or_url(&url, "https://www.google.com/search?q=");
     let parsed = validate_download_url(&target).map_err(|e| e.to_string())?;
@@ -1632,7 +1641,7 @@ async fn open_live_browser(
 
     #[cfg(mobile)]
     {
-        let _ = incognito;
+        let _ = (incognito, bounds);
         state
             .mobile_shields
             .store(shields, std::sync::atomic::Ordering::Relaxed);
@@ -1656,18 +1665,33 @@ async fn open_live_browser(
         static LAST_SHIELDS: AtomicBool = AtomicBool::new(true);
         static LAST_INCOGNITO: AtomicBool = AtomicBool::new(false);
 
-        if let Some(win) = app.get_webview_window("adm-browser") {
+        let b = bounds.unwrap_or(BrowserBounds {
+            x: 16.0,
+            y: 160.0,
+            width: 1080.0,
+            height: 540.0,
+        });
+        let w = b.width.max(120.0);
+        let h = b.height.max(120.0);
+
+        if let Some(wv) = app.get_webview("adm-browser") {
             let same_mode = LAST_SHIELDS.load(Ordering::Relaxed) == shields
                 && LAST_INCOGNITO.load(Ordering::Relaxed) == incognito;
             if same_mode {
-                let _ = win.navigate(parsed);
-                let _ = win.set_focus();
+                let _ = wv.set_position(tauri::LogicalPosition::new(b.x, b.y));
+                let _ = wv.set_size(tauri::LogicalSize::new(w, h));
+                let _ = wv.show();
+                let _ = wv.navigate(parsed);
                 return Ok(());
             }
-            let _ = win.close();
+            let _ = wv.close();
         }
         LAST_SHIELDS.store(shields, Ordering::Relaxed);
         LAST_INCOGNITO.store(incognito, Ordering::Relaxed);
+
+        let Some(main_win) = app.get_window("main") else {
+            return Err("Main window is unavailable".into());
+        };
 
         let port = state.capture_port;
         let token = state.capture_token.clone();
@@ -1677,59 +1701,90 @@ async fn open_live_browser(
         let torrents = Arc::clone(&state.torrents);
         let engine_nav = Arc::clone(&state.engine);
         let def_dest_nav = state.default_dest.clone();
-        tauri::WebviewWindowBuilder::new(&app, "adm-browser", tauri::WebviewUrl::External(parsed))
-            .title(if incognito {
-                "ADM Live Browser (Private)"
-            } else {
-                "ADM Live Browser"
-            })
-            .incognito(incognito)
-            .inner_size(1160.0, 760.0)
-            .initialization_script_for_all_frames(&init_js)
-            .on_navigation(move |nav_url| {
-                let s = nav_url.as_str();
-                if s.starts_with("magnet:?") {
-                    let t = Arc::clone(&torrents);
-                    let eng = Arc::clone(&engine_nav);
-                    let def_d = def_dest_nav.clone();
-                    let u = s.to_string();
-                    let a = app_nav.clone();
-                    tauri::async_runtime::spawn(async move {
-                        let dest = eng
-                            .storage
-                            .get_settings(&def_d)
-                            .await
-                            .map(|st| st.default_destination)
-                            .unwrap_or(def_d);
-                        match t.add_torrent_to_dir(&u, Some(&dest)).await {
-                            Ok(tp) => {
-                                let _ = eng
-                                    .storage
-                                    .upsert_saved_torrent(&SavedTorrent {
-                                        info_hash: tp.info_hash,
-                                        source: u.clone(),
-                                        name: tp.name,
-                                        destination: dest,
-                                        status: tp.status,
-                                    })
-                                    .await;
-                                let _ = a.emit("browser-magnet-captured", u);
+        let builder =
+            tauri::webview::WebviewBuilder::new("adm-browser", tauri::WebviewUrl::External(parsed))
+                .incognito(incognito)
+                .initialization_script_for_all_frames(&init_js)
+                .on_navigation(move |nav_url| {
+                    let s = nav_url.as_str();
+                    if s.starts_with("magnet:?") {
+                        let t = Arc::clone(&torrents);
+                        let eng = Arc::clone(&engine_nav);
+                        let def_d = def_dest_nav.clone();
+                        let u = s.to_string();
+                        let a = app_nav.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let dest = eng
+                                .storage
+                                .get_settings(&def_d)
+                                .await
+                                .map(|st| st.default_destination)
+                                .unwrap_or(def_d);
+                            match t.add_torrent_to_dir(&u, Some(&dest)).await {
+                                Ok(tp) => {
+                                    let _ = eng
+                                        .storage
+                                        .upsert_saved_torrent(&SavedTorrent {
+                                            info_hash: tp.info_hash,
+                                            source: u.clone(),
+                                            name: tp.name,
+                                            destination: dest,
+                                            status: tp.status,
+                                        })
+                                        .await;
+                                    let _ = a.emit("browser-magnet-captured", u);
+                                }
+                                Err(e) => {
+                                    let _ = a.emit("torrent-error", e.to_string());
+                                }
                             }
-                            Err(e) => {
-                                let _ = a.emit("torrent-error", e.to_string());
-                            }
-                        }
-                    });
-                    return false;
-                }
-                if s.starts_with("http://") || s.starts_with("https://") {
-                    let _ = app_nav.emit("browser-navigated", s.to_string());
-                }
-                true
-            })
-            .build()
+                        });
+                        return false;
+                    }
+                    if s.starts_with("http://") || s.starts_with("https://") {
+                        let _ = app_nav.emit("browser-navigated", s.to_string());
+                    }
+                    true
+                });
+
+        main_win
+            .add_child(
+                builder,
+                tauri::LogicalPosition::new(b.x, b.y),
+                tauri::LogicalSize::new(w, h),
+            )
             .map_err(|e| e.to_string())?;
 
+        Ok(())
+    }
+}
+
+#[tauri::command]
+async fn set_browser_bounds(
+    app: AppHandle,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    visible: bool,
+) -> Result<(), String> {
+    #[cfg(mobile)]
+    {
+        let _ = (app, x, y, width, height, visible);
+        Ok(())
+    }
+    #[cfg(not(mobile))]
+    {
+        let Some(wv) = app.get_webview("adm-browser") else {
+            return Ok(());
+        };
+        if visible && width > 20.0 && height > 20.0 {
+            let _ = wv.set_position(tauri::LogicalPosition::new(x, y));
+            let _ = wv.set_size(tauri::LogicalSize::new(width, height));
+            let _ = wv.show();
+        } else {
+            let _ = wv.hide();
+        }
         Ok(())
     }
 }
@@ -1775,21 +1830,21 @@ async fn browser_control(
     #[cfg(not(mobile))]
     {
         let _ = state;
-        let Some(win) = app.get_webview_window("adm-browser") else {
-            return Err("Live browser window is not open".into());
+        let Some(wv) = app.get_webview("adm-browser") else {
+            return Ok(());
         };
         match action.as_str() {
-            "back" => win.eval("history.back()").map_err(|e| e.to_string()),
-            "forward" => win.eval("history.forward()").map_err(|e| e.to_string()),
-            "reload" => win.eval("location.reload()").map_err(|e| e.to_string()),
-            "zoom_in" => win
+            "back" => wv.eval("history.back()").map_err(|e| e.to_string()),
+            "forward" => wv.eval("history.forward()").map_err(|e| e.to_string()),
+            "reload" => wv.eval("location.reload()").map_err(|e| e.to_string()),
+            "zoom_in" => wv
                 .eval("document.body.style.zoom = (parseFloat(document.body.style.zoom || '1') + 0.1).toFixed(2)")
                 .map_err(|e| e.to_string()),
-            "zoom_out" => win
+            "zoom_out" => wv
                 .eval("document.body.style.zoom = Math.max(0.5, parseFloat(document.body.style.zoom || '1') - 0.1).toFixed(2)")
                 .map_err(|e| e.to_string()),
-            "zoom_reset" => win.eval("document.body.style.zoom = '1'").map_err(|e| e.to_string()),
-            "close" => win.close().map_err(|e| e.to_string()),
+            "zoom_reset" => wv.eval("document.body.style.zoom = '1'").map_err(|e| e.to_string()),
+            "close" => wv.hide().map_err(|e| e.to_string()),
             _ => Ok(()),
         }
     }
@@ -2101,6 +2156,7 @@ pub fn run() {
             scan_page_media,
             search_or_browse,
             open_live_browser,
+            set_browser_bounds,
             browser_control,
             add_torrent,
             list_torrents,
