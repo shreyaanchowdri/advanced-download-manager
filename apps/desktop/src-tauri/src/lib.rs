@@ -1379,6 +1379,7 @@ async fn start_capture_bridge(
                         }
                     }
                     if req_token.as_deref() != Some(token.as_str()) {
+                        eprintln!("[capture] 401 unauthorized token on {}", parsed.path());
                         let _ = socket
                             .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                             .await;
@@ -1754,6 +1755,8 @@ async fn start_capture_bridge(
                                 )
                                 .await;
                             }
+                        } else {
+                            eprintln!("[capture] rejected url={target}");
                         }
                     }
                 }

@@ -517,6 +517,9 @@ class MainActivity : TauriActivity() {
     }
     val candidates = listOfNotNull(
       filesDir?.let { File(it, "adm_capture_bridge.json") },
+      filesDir?.let { File(File(it, packageName), "adm_capture_bridge.json") },
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) dataDir?.let { File(it, "adm_capture_bridge.json") } else null,
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) dataDir?.let { File(File(it, "files"), "adm_capture_bridge.json") } else null,
       getExternalFilesDir(null)?.let { File(it, "adm_capture_bridge.json") }
     )
     for (f in candidates) {
@@ -537,11 +540,16 @@ class MainActivity : TauriActivity() {
             lastBridgeLoadMs = now
             return Pair(p, t)
           }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+          Log.w(tag, "[capture] bridge parse error (${f.absolutePath}): ${e.message}")
         }
       }
     }
-    return if (bridgePort > 0 && bridgeToken.isNotEmpty()) Pair(bridgePort, bridgeToken) else null
+    if (bridgePort > 0 && bridgeToken.isNotEmpty()) {
+      return Pair(bridgePort, bridgeToken)
+    }
+    Log.w(tag, "[capture] bridge info missing; checked=${candidates.joinToString { "${it.absolutePath}:${it.exists()}" }}")
+    return null
   }
 
   private fun hostMatchesSet(host: String, set: Set<String>): Boolean {
@@ -694,7 +702,12 @@ class MainActivity : TauriActivity() {
     sizeBytes: Long? = null,
     quality: String? = null
   ) {
-    val info = loadBridgeInfo() ?: return
+    val info = loadBridgeInfo()
+    if (info == null) {
+      Log.w(tag, "[capture] forward error: bridge info unavailable for ${shortUrl(url)}")
+      return
+    }
+    var conn: HttpURLConnection? = null
     try {
       val sb = StringBuilder("http://127.0.0.1:")
         .append(info.first)
@@ -709,15 +722,22 @@ class MainActivity : TauriActivity() {
       if (!ct.isNullOrEmpty()) sb.append("&ct=").append(URLEncoder.encode(ct, "UTF-8"))
       if (sizeBytes != null && sizeBytes > 0) sb.append("&size=").append(sizeBytes)
       if (!quality.isNullOrEmpty()) sb.append("&quality=").append(URLEncoder.encode(quality, "UTF-8"))
-      val conn = URL(sb.toString()).openConnection() as HttpURLConnection
-      conn.connectTimeout = 1500
-      conn.readTimeout = 1500
-      conn.requestMethod = "GET"
+      conn = (URL(sb.toString()).openConnection() as HttpURLConnection).apply {
+        connectTimeout = 2000
+        readTimeout = 2000
+        requestMethod = "GET"
+      }
       val code = conn.responseCode
-      conn.disconnect()
-      Log.i(tag, "[capture] emitted to bridge (${shortUrl(url)}) status=$code ct=${ct ?: "-"}")
-    } catch (e: Exception) {
-      Log.w(tag, "[capture] bridge send failed: ${e.message}")
+      val respBody = try {
+        (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.use { it.readText() }?.take(120) ?: ""
+      } catch (_: Exception) {
+        ""
+      }
+      Log.i(tag, "[capture] bridge response status=$code body=${if (respBody.isEmpty()) "-" else respBody} (${shortUrl(url)}) ct=${ct ?: "-"}")
+    } catch (t: Throwable) {
+      Log.w(tag, "[capture] forward error: ${t.javaClass.simpleName}: ${t.message} (${shortUrl(url)})")
+    } finally {
+      try { conn?.disconnect() } catch (_: Exception) {}
     }
   }
 
@@ -745,12 +765,18 @@ class MainActivity : TauriActivity() {
         manifestCapturedOnPage = true
       }
       captureExecutor.execute {
-        sendToBridge(url, referer, origin, ua, cookie)
+        try {
+          sendToBridge(url, referer, origin, ua, cookie)
+        } catch (t: Throwable) {
+          Log.w(tag, "[capture] forward error (direct): ${t.javaClass.simpleName}: ${t.message} (${shortUrl(url)})")
+        }
       }
       return
     }
     sniffExecutor.execute {
       var conn: HttpURLConnection? = null
+      val lowUrl = url.lowercase()
+      val hasExplicitMediaHint = lowUrl.contains(".m3u8") || lowUrl.contains(".mpd") || lowUrl.contains(".mp4")
       try {
         conn = (URL(url).openConnection() as HttpURLConnection).apply {
           requestMethod = "GET"
@@ -765,7 +791,12 @@ class MainActivity : TauriActivity() {
         }
         val status = conn.responseCode
         if (status !in 200..299) {
-          Log.i(tag, "[capture] sniff reject status=$status ${shortUrl(url)}")
+          if (hasExplicitMediaHint) {
+            Log.i(tag, "[capture] sniff status=$status, forwarding explicit media fallback ${shortUrl(url)}")
+            sendToBridge(url, referer, origin, ua, cookie)
+          } else {
+            Log.i(tag, "[capture] sniff drop status=$status ${shortUrl(url)}")
+          }
           return@execute
         }
         val ct = (conn.contentType ?: "").lowercase()
@@ -785,14 +816,15 @@ class MainActivity : TauriActivity() {
         }
         val headText = if (readTotal > 0) String(buf, 0, readTotal, Charsets.UTF_8) else ""
         val trimmedHead = headText.trimStart()
-        val isHls = ct.contains("mpegurl") || trimmedHead.startsWith("#EXTM3U")
-        val isDash = ct.contains("dash+xml") || trimmedHead.startsWith("<MPD") || trimmedHead.contains("<MPD")
+        val isHls = ct.contains("mpegurl") || trimmedHead.startsWith("#EXTM3U") || lowUrl.contains(".m3u8")
+        val isDash = ct.contains("dash+xml") || trimmedHead.startsWith("<MPD") || trimmedHead.contains("<MPD") || lowUrl.contains(".mpd")
         val isVideo = ct.startsWith("video/")
         val isAudio = ct.startsWith("audio/")
         val isPdf = ct.contains("application/pdf")
+        Log.i(tag, "[capture] sniff result status=$status ct=${if (ct.isEmpty()) "-" else ct} bytes=$readTotal hls=$isHls dash=$isDash ${shortUrl(url)}")
 
-        if (isVideo && !isHls && !isDash && totalSize != null && totalSize in 1 until 100_000L) {
-          Log.i(tag, "[capture] sniff reject small video (${totalSize}B) ${shortUrl(url)}")
+        if (isVideo && !isHls && !isDash && !lowUrl.contains(".m3u8") && !lowUrl.contains(".mpd") && totalSize != null && totalSize in 1 until 100_000L) {
+          Log.i(tag, "[capture] sniff drop small direct video (${totalSize}B < 100KB) ${shortUrl(url)}")
           return@execute
         }
 
@@ -807,10 +839,15 @@ class MainActivity : TauriActivity() {
           Log.i(tag, "[capture] sniff hit ct=$effectiveCt size=${totalSize ?: -1} q=${quality ?: "-"} ${shortUrl(url)}")
           sendToBridge(url, referer, origin, ua, cookie, effectiveCt, totalSize, quality)
         } else {
-          Log.i(tag, "[capture] sniff reject non-media ct=$ct ${shortUrl(url)}")
+          Log.i(tag, "[capture] sniff drop non-media ct=${if (ct.isEmpty()) "-" else ct} bytes=$readTotal ${shortUrl(url)}")
         }
-      } catch (e: Exception) {
-        Log.i(tag, "[capture] sniff error=${e.message} ${shortUrl(url)}")
+      } catch (t: Throwable) {
+        if (hasExplicitMediaHint) {
+          Log.i(tag, "[capture] sniff error=${t.javaClass.simpleName}: ${t.message}, forwarding explicit media fallback ${shortUrl(url)}")
+          sendToBridge(url, referer, origin, ua, cookie)
+        } else {
+          Log.i(tag, "[capture] sniff drop error=${t.javaClass.simpleName}: ${t.message} ${shortUrl(url)}")
+        }
       } finally {
         try { conn?.disconnect() } catch (_: Exception) {}
       }
