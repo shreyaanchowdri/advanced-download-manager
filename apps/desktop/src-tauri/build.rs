@@ -342,8 +342,38 @@ class MainActivity : TauriActivity() {
     }
 }
 
+fn sync_android_icons() {
+    let res_dir = std::path::Path::new("gen/android/app/src/main/res");
+    if !res_dir.exists() {
+        return;
+    }
+    let mipmaps: &[(&str, &[u8])] = &[
+        ("mipmap-mdpi", include_bytes!("icons/android-48.png")),
+        ("mipmap-hdpi", include_bytes!("icons/android-72.png")),
+        ("mipmap-xhdpi", include_bytes!("icons/android-96.png")),
+        ("mipmap-xxhdpi", include_bytes!("icons/android-144.png")),
+        ("mipmap-xxxhdpi", include_bytes!("icons/android-192.png")),
+    ];
+    for (dir_name, bytes) in mipmaps {
+        let dir = res_dir.join(dir_name);
+        if dir.exists() {
+            for file in [
+                "ic_launcher.png",
+                "ic_launcher_round.png",
+                "ic_launcher_foreground.png",
+            ] {
+                let p = dir.join(file);
+                if p.exists() && std::fs::read(&p).ok().as_deref() != Some(*bytes) {
+                    let _ = std::fs::write(&p, bytes);
+                }
+            }
+        }
+    }
+}
+
 fn main() {
     patch_android_manifest();
     write_android_foreground_service();
+    sync_android_icons();
     tauri_build::build()
 }

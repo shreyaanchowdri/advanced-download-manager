@@ -758,8 +758,22 @@ export default function App() {
       {/* Top Toolbar (Desktop) / Clean Header (Mobile) */}
       <header className="flex shrink-0 items-center justify-between gap-2 border-b border-neutral-800 bg-neutral-900/95 px-3 py-2.5 md:py-2">
         <div className="flex min-w-0 items-center gap-2.5">
-          <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-gradient-to-br from-emerald-500 to-teal-500 text-xs font-extrabold text-white">
-            ADM
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-neutral-900 to-neutral-800 border border-emerald-500/40 shadow-sm">
+            <svg viewBox="0 0 32 32" className="h-5 w-5" fill="none" aria-hidden="true">
+              <defs>
+                <linearGradient id="admLogoGrad" x1="6" y1="4" x2="26" y2="28" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stopColor="#34d399" />
+                  <stop offset="100%" stopColor="#22d3ee" />
+                </linearGradient>
+              </defs>
+              <path
+                d="M16 5v15m0 0-6-6m6 6 6-6M7 26h18"
+                stroke="url(#admLogoGrad)"
+                strokeWidth="3"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
           </div>
           <span className="text-sm font-semibold tracking-tight text-neutral-100">
             Advanced DM
