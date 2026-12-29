@@ -5682,6 +5682,7 @@ name = "torrent-engine"
 version = "0.1.0"
 dependencies = [
  "librqbit",
+ "reqwest 0.12.28",
  "shared-types",
  "thiserror 2.0.24",
  "tokio",
