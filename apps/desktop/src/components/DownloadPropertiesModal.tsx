@@ -15,6 +15,7 @@ interface DownloadPropertiesModalProps {
   onOpenFile: (item: DownloadProgress) => void;
   onToggleWifiOnly: (id: string, wifiOnly: boolean) => void;
   formatBytes: (b?: number) => string;
+  isLight?: boolean;
 }
 
 function formatDuration(secs?: number): string {
@@ -35,6 +36,7 @@ export function DownloadPropertiesModal({
   onOpenFile,
   onToggleWifiOnly,
   formatBytes,
+  isLight = false,
 }: DownloadPropertiesModalProps) {
   const [checksums, setChecksums] = useState<FileChecksums | null>(null);
   const [hashing, setHashing] = useState(false);
@@ -73,14 +75,18 @@ export function DownloadPropertiesModal({
       onClick={onClose}
     >
       <div
-        className="max-h-[88vh] w-full max-w-lg overflow-y-auto rounded-t-[20px] border border-slate-800 bg-[#121821] p-4 pb-[max(1rem,env(safe-area-inset-bottom))] text-slate-100 shadow-2xl sm:rounded-2xl sm:p-5"
+        className={`max-h-[88vh] w-full max-w-lg overflow-y-auto rounded-t-[20px] border p-4 pb-[max(1rem,env(safe-area-inset-bottom))] shadow-2xl sm:rounded-2xl sm:p-5 ${
+          isLight
+            ? 'border-slate-200 bg-white text-slate-900'
+            : 'border-slate-800 bg-[#121821] text-slate-100'
+        }`}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-slate-700 sm:hidden" />
 
         <div className="mb-3 flex items-start justify-between gap-3">
           <div className="min-w-0">
-            <h3 className="break-words text-sm font-semibold text-white">{item.filename}</h3>
+            <h3 className={`break-words text-sm font-semibold ${isLight ? 'text-slate-900' : 'text-white'}`}>{item.filename}</h3>
             <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px]">
               <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 font-semibold text-emerald-400">
                 {item.mediaType || item.category.toUpperCase()}

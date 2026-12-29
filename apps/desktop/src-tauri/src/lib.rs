@@ -2,8 +2,8 @@ use download_engine::DownloadEngine;
 #[cfg(not(target_os = "android"))]
 use media_engine::download_and_mux_with_ffmpeg_with_headers;
 use media_engine::{
-    analyze_media_url_with_headers, download_dash_to_file_resumable,
-    download_dash_to_file_with_headers, download_hls_to_file_resumable,
+    analyze_media_url_with_headers, download_dash_to_file_resumable_with_concurrency,
+    download_dash_to_file_with_headers, download_hls_to_file_resumable_with_concurrency,
     download_hls_to_file_with_headers, extract_browse_result, scan_page_links, BrowsePageResult,
     MediaAnalysis, MediaKind, ProtectionStatus, ScannedLink,
 };
@@ -359,14 +359,27 @@ fn spawn_hls_dash_task(
         let app_prog = app.clone();
         let meta_prog = Arc::clone(&download_meta);
         let job_id_prog = job.id.clone();
+        let seg_concurrency = engine
+            .storage
+            .get_settings(&default_dest)
+            .await
+            .ok()
+            .and_then(|s| s.speed_preset)
+            .map(|p| match p.as_str() {
+                "turbo" => 16usize,
+                "saver" => 4usize,
+                _ => 10usize,
+            })
+            .unwrap_or(10usize);
 
         let res = if is_dash {
-            download_dash_to_file_resumable(
+            download_dash_to_file_resumable_with_concurrency(
                 &client,
                 &url_dl,
                 &dest,
                 headers.as_ref(),
                 Some(pause_flag.as_ref()),
+                seg_concurrency,
                 |bytes, done, total| {
                     if last_emit.elapsed().as_millis() >= 400 || done == total {
                         last_emit = std::time::Instant::now();
@@ -394,12 +407,13 @@ fn spawn_hls_dash_task(
             )
             .await
         } else {
-            download_hls_to_file_resumable(
+            download_hls_to_file_resumable_with_concurrency(
                 &client,
                 &url_dl,
                 &dest,
                 headers.as_ref(),
                 Some(pause_flag.as_ref()),
+                seg_concurrency,
                 |bytes, done, total| {
                     if last_emit.elapsed().as_millis() >= 400 || done == total {
                         last_emit = std::time::Instant::now();
@@ -4120,6 +4134,7 @@ async fn browser_control(
                 .map_err(|e| e.to_string()),
             "zoom_reset" => wv.eval("document.body.style.zoom = '1'").map_err(|e| e.to_string()),
             "close" => wv.hide().map_err(|e| e.to_string()),
+            "desktop_on" | "desktop_off" => Ok(()),
             _ => Ok(()),
         }
     }
@@ -4336,6 +4351,7 @@ pub fn run() {
                     let mut was_wifi = true;
                     let mut was_online = true;
                     let mut last_recorded_bytes = HashMap::<String, u64>::new();
+                    let mut offline_paused = std::collections::HashSet::<String>::new();
                     loop {
                         tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
 
@@ -4344,6 +4360,93 @@ pub fn run() {
                             std::fs::read_to_string(data_dir_notify.join("adm_network_online.txt"))
                                 .map(|s| s.trim() != "offline")
                                 .unwrap_or(true);
+
+                        if was_wifi && !now_wifi {
+                            let global_wifi = engine_notify
+                                .storage
+                                .get_settings(&default_dest_notify)
+                                .await
+                                .map(|s| s.wifi_only)
+                                .unwrap_or(false);
+                            if let Ok(dls) = engine_notify.storage.list_downloads().await {
+                                let meta_snap = meta_notify.read().await.clone();
+                                for mut d in dls {
+                                    if matches!(
+                                        d.status,
+                                        DownloadStatus::Downloading | DownloadStatus::Connecting
+                                    ) {
+                                        let item_wifi = meta_snap
+                                            .get(&d.id)
+                                            .map(|m| m.wifi_only)
+                                            .unwrap_or(false);
+                                        if global_wifi || item_wifi {
+                                            if let Some(flag) =
+                                                flags_notify.lock().await.get(&d.id).cloned()
+                                            {
+                                                flag.store(
+                                                    true,
+                                                    std::sync::atomic::Ordering::SeqCst,
+                                                );
+                                            }
+                                            let _ = engine_notify.pause(&d.id).await;
+                                            d.status = DownloadStatus::Queued;
+                                            d.speed_bytes_per_second = 0;
+                                            d.eta_seconds = None;
+                                            d.error = Some("Waiting for Wi-Fi".to_string());
+                                            let _ = engine_notify.storage.upsert_download(&d).await;
+                                            let _ = app_notify.emit(
+                                                "download-progress",
+                                                enrich_download(d, meta_snap.get(&d.id)),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if was_online && !now_online {
+                            if let Ok(dls) = engine_notify.storage.list_downloads().await {
+                                let meta_snap = meta_notify.read().await.clone();
+                                for mut d in dls {
+                                    if matches!(
+                                        d.status,
+                                        DownloadStatus::Downloading | DownloadStatus::Connecting
+                                    ) {
+                                        offline_paused.insert(d.id.clone());
+                                        if let Some(flag) =
+                                            flags_notify.lock().await.get(&d.id).cloned()
+                                        {
+                                            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                                        }
+                                        let _ = engine_notify.pause(&d.id).await;
+                                        d.status = DownloadStatus::Paused;
+                                        d.speed_bytes_per_second = 0;
+                                        d.eta_seconds = None;
+                                        d.error = Some("Reconnecting (offline)...".to_string());
+                                        let _ = engine_notify.storage.upsert_download(&d).await;
+                                        let _ = app_notify.emit(
+                                            "download-progress",
+                                            enrich_download(d, meta_snap.get(&d.id)),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
+                        if now_online && !was_online && !offline_paused.is_empty() {
+                            if let Ok(dls) = engine_notify.storage.list_downloads().await {
+                                for mut d in dls {
+                                    if offline_paused.remove(&d.id)
+                                        && d.status == DownloadStatus::Paused
+                                    {
+                                        d.status = DownloadStatus::Queued;
+                                        d.error = None;
+                                        let _ = engine_notify.storage.upsert_download(&d).await;
+                                    }
+                                }
+                            }
+                        }
+
                         if (now_wifi && !was_wifi) || (now_online && !was_online) {
                             pump_download_queue(
                                 app_notify.clone(),

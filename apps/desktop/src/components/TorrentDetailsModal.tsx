@@ -13,6 +13,7 @@ interface TorrentDetailsModalProps {
   formatBytes: (bytes: number) => string;
   formatEta: (seconds?: number) => string;
   statusBadgeClass: (status: string) => string;
+  isLight?: boolean;
 }
 
 function getTrackerScheme(url: string): string {
@@ -43,6 +44,7 @@ export function TorrentDetailsModal({
   formatBytes,
   formatEta,
   statusBadgeClass,
+  isLight = false,
 }: TorrentDetailsModalProps) {
   const [tab, setTab] = useState<InspectorTab>('details');
   const [copiedField, setCopiedField] = useState<'hash' | 'magnet' | null>(null);
@@ -132,7 +134,11 @@ export function TorrentDetailsModal({
       onClick={onClose}
     >
       <div
-        className="flex max-h-[88vh] w-full flex-col rounded-t-2xl border border-neutral-800 bg-neutral-900 shadow-2xl md:max-w-2xl md:rounded-2xl"
+        className={`flex max-h-[88vh] w-full flex-col rounded-t-2xl border shadow-2xl md:max-w-2xl md:rounded-2xl ${
+          isLight
+            ? 'border-slate-200 bg-white text-slate-900'
+            : 'border-neutral-800 bg-neutral-900 text-neutral-100'
+        }`}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Drag handle on mobile */}
@@ -157,7 +163,7 @@ export function TorrentDetailsModal({
                 </span>
               )}
             </div>
-            <h2 className="mt-1.5 truncate text-sm font-semibold text-neutral-100">
+            <h2 className={`mt-1.5 truncate text-sm font-semibold ${isLight ? 'text-slate-900' : 'text-neutral-100'}`}>
               {details ? details.name : 'Loading torrent details...'}
             </h2>
           </div>

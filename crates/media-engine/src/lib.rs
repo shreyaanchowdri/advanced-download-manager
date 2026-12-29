@@ -1327,6 +1327,35 @@ pub async fn download_hls_to_file_resumable<F, S>(
     output_path: &Path,
     headers: Option<&std::collections::HashMap<String, String>>,
     pause_flag: Option<&std::sync::atomic::AtomicBool>,
+    on_progress: F,
+    on_status: S,
+) -> Result<u64, MediaError>
+where
+    F: FnMut(u64, usize, usize),
+    S: FnMut(&str),
+{
+    download_hls_to_file_resumable_with_concurrency(
+        client,
+        m3u8_url,
+        output_path,
+        headers,
+        pause_flag,
+        12,
+        on_progress,
+        on_status,
+    )
+    .await
+}
+
+/// Resumable HLS (.m3u8) downloader with configurable segment concurrency (Turbo=16, Balanced=10, Saver=4).
+#[allow(clippy::too_many_arguments)]
+pub async fn download_hls_to_file_resumable_with_concurrency<F, S>(
+    client: &NetworkClient,
+    m3u8_url: &str,
+    output_path: &Path,
+    headers: Option<&std::collections::HashMap<String, String>>,
+    pause_flag: Option<&std::sync::atomic::AtomicBool>,
+    concurrency: usize,
     mut on_progress: F,
     mut on_status: S,
 ) -> Result<u64, MediaError>
@@ -1337,6 +1366,7 @@ where
     use std::collections::HashMap;
     use std::sync::atomic::Ordering;
     use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+    let chunk_size = concurrency.clamp(2, 24);
 
     let mut playlist_url = m3u8_url.to_string();
     let mut text = fetch_text_with_headers(client, &playlist_url, headers)
@@ -1512,7 +1542,7 @@ where
 
     let mut last_written_init: Option<HlsInitMap> = None;
 
-    for chunk in segments[done_segs..].chunks(12) {
+    for chunk in segments[done_segs..].chunks(chunk_size) {
         if pause_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
             file.flush().await?;
             let st = SegmentResumeState {
@@ -1944,6 +1974,35 @@ pub async fn download_dash_to_file_resumable<F, S>(
     output_path: &Path,
     headers: Option<&std::collections::HashMap<String, String>>,
     pause_flag: Option<&std::sync::atomic::AtomicBool>,
+    on_progress: F,
+    on_status: S,
+) -> Result<u64, MediaError>
+where
+    F: FnMut(u64, usize, usize),
+    S: FnMut(&str),
+{
+    download_dash_to_file_resumable_with_concurrency(
+        client,
+        mpd_url,
+        output_path,
+        headers,
+        pause_flag,
+        12,
+        on_progress,
+        on_status,
+    )
+    .await
+}
+
+/// Resumable DASH (.mpd) downloader with configurable segment concurrency.
+#[allow(clippy::too_many_arguments)]
+pub async fn download_dash_to_file_resumable_with_concurrency<F, S>(
+    client: &NetworkClient,
+    mpd_url: &str,
+    output_path: &Path,
+    headers: Option<&std::collections::HashMap<String, String>>,
+    pause_flag: Option<&std::sync::atomic::AtomicBool>,
+    concurrency: usize,
     mut on_progress: F,
     mut on_status: S,
 ) -> Result<u64, MediaError>
@@ -1953,6 +2012,7 @@ where
 {
     use std::sync::atomic::Ordering;
     use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+    let chunk_size = concurrency.clamp(2, 24);
 
     let text = fetch_text_with_headers(client, mpd_url, headers)
         .await
@@ -2014,7 +2074,7 @@ where
         }
     }
 
-    for chunk in segments[done_segs..].chunks(12) {
+    for chunk in segments[done_segs..].chunks(chunk_size) {
         if pause_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
             file.flush().await?;
             let st = SegmentResumeState {

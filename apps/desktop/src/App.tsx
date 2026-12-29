@@ -324,6 +324,7 @@ export default function App() {
   const [showBrowserMenu, setShowBrowserMenu] = useState(false);
   const [browserPaneActive, setBrowserPaneActive] = useState(false);
   const browserPaneRef = useRef<HTMLDivElement | null>(null);
+  const touchStartXRef = useRef<number | null>(null);
   const [showCategoryDrawer, setShowCategoryDrawer] = useState(false);
   const [addSheetData, setAddSheetData] = useState<AddDownloadSheetData | null>(null);
   const [propertiesItem, setPropertiesItem] = useState<DownloadProgress | null>(null);
@@ -396,6 +397,13 @@ export default function App() {
     mq.addEventListener('change', onChange);
     return () => mq.removeEventListener('change', onChange);
   }, []);
+
+  useEffect(() => {
+    if (view !== 'settings' || !isTauri) return;
+    void refreshStorageStats();
+    invoke<typeof dataUsage>('get_data_usage').then(setDataUsage).catch(() => {});
+    invoke<typeof handoffStatus>('get_handoff_status').then(setHandoffStatus).catch(() => {});
+  }, [view]);
 
   const resolvedTheme = themeMode === 'system' ? (systemPrefersLight ? 'light' : 'dark') : themeMode;
 
@@ -576,6 +584,7 @@ export default function App() {
       if (!url) return;
       setBrowserUrl(url);
       setScannedLinks([]);
+      setSelectedCapturedUrls([]);
       invoke('clear_captured_media').catch(() => {});
       const currentTabId = activeTabIdRef.current;
       setTabs((prev) =>
@@ -1506,6 +1515,15 @@ export default function App() {
                     </button>
                   ))}
                 </div>
+                {filteredTransfers.length > 0 && (
+                  <div className="rounded-xl border border-slate-800/70 bg-slate-900/40 p-2">
+                    <SpeedGraph
+                      currentSpeedBps={totalSpeed}
+                      samples={speedHistory}
+                      formatBytes={formatBytes}
+                    />
+                  </div>
+                )}
                 {filteredTransfers.length === 0 ? (
                   <div className="rounded-lg border border-dashed border-neutral-800 px-4 py-12 text-center text-xs text-neutral-500">
                     <div>No transfers match this filter. Paste a URL, magnet link, or `.torrent` above.</div>
@@ -1532,9 +1550,32 @@ export default function App() {
                         typeBadge === 'DASH' ||
                         typeBadge === 'VIDEO' ||
                         typeBadge === 'AUDIO');
+                    const isReconnecting = !!(item.error && /^reconnecting/i.test(item.error));
                     return (
                       <div
                         key={item.key}
+                        onTouchStart={(e) => {
+                          touchStartXRef.current = e.touches[0]?.clientX ?? null;
+                        }}
+                        onTouchEnd={(e) => {
+                          const startX = touchStartXRef.current;
+                          touchStartXRef.current = null;
+                          if (startX === null) return;
+                          const endX = e.changedTouches[0]?.clientX ?? startX;
+                          const dx = endX - startX;
+                          if (dx > 72) {
+                            if (norm === 'completed' && item.kind === 'http') {
+                              void handleOpenCompletedFile(item.raw);
+                            } else if (norm === 'downloading' || norm === 'queued') {
+                              void handlePauseTransfer(item);
+                            } else {
+                              void handleResumeTransfer(item);
+                            }
+                          } else if (dx < -72) {
+                            void handleRemoveTransfer(item, false);
+                            showToast(`Removed ${item.name}`);
+                          }
+                        }}
                         onClick={() => {
                           setSelectedKey(item.key);
                           if (item.kind === 'torrent') {
@@ -1546,12 +1587,18 @@ export default function App() {
                         className={`cursor-pointer rounded-xl border p-3 transition ${
                           isSelected
                             ? 'border-emerald-500/50 bg-emerald-600/10'
-                            : 'border-slate-800 bg-[#121821]'
+                            : resolvedTheme === 'light'
+                              ? 'border-slate-200 bg-white text-slate-900 shadow-sm'
+                              : 'border-slate-800 bg-[#121821]'
                         }`}
                       >
                         <div className="flex items-start justify-between gap-2">
                           <div className="min-w-0 flex-1">
-                            <div className="line-clamp-2 text-xs font-semibold text-slate-100">
+                            <div
+                              className={`line-clamp-2 text-xs font-semibold ${
+                                resolvedTheme === 'light' ? 'text-slate-900' : 'text-slate-100'
+                              }`}
+                            >
                               {item.name}
                             </div>
                             <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] text-slate-400 tabular-nums">
@@ -1603,6 +1650,8 @@ export default function App() {
                           <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-slate-800">
                             <div
                               className={`h-full w-full origin-left transition-transform duration-150 ${
+                                norm === 'downloading' ? 'animate-pulse ' : ''
+                              }${
                                 item.kind === 'torrent' ? 'bg-purple-500' : 'bg-emerald-500'
                               }`}
                               style={{ transform: `scaleX(${pct / 100})` }}
@@ -1614,7 +1663,13 @@ export default function App() {
                         </div>
 
                         {item.error && (
-                          <div className="mt-2 rounded bg-rose-500/10 px-2 py-1 text-[10px] text-rose-300 break-words">
+                          <div
+                            className={`mt-2 rounded px-2 py-1 text-[10px] break-words ${
+                              isReconnecting
+                                ? 'bg-amber-500/15 text-amber-300'
+                                : 'bg-rose-500/10 text-rose-300'
+                            }`}
+                          >
                             {item.error}
                           </div>
                         )}
@@ -2401,6 +2456,34 @@ export default function App() {
                       </button>
                       <button
                         type="button"
+                        onClick={() => {
+                          setBrowseResult(null);
+                          setBrowserPaneActive(false);
+                          if (isTauri) invoke('browser_control', { action: 'close' }).catch(() => {});
+                          setShowBrowserMenu(false);
+                          showToast(`Bookmarks (${bookmarks.length})`);
+                        }}
+                        className="flex w-full items-center justify-between rounded-lg border border-neutral-800 bg-neutral-950 px-3 py-2 hover:bg-neutral-800"
+                      >
+                        <span>★ Bookmarks</span>
+                        <span className="text-neutral-500">{bookmarks.length}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setBrowseResult(null);
+                          setBrowserPaneActive(false);
+                          if (isTauri) invoke('browser_control', { action: 'close' }).catch(() => {});
+                          setShowBrowserMenu(false);
+                          showToast(`History (${history.length})`);
+                        }}
+                        className="flex w-full items-center justify-between rounded-lg border border-neutral-800 bg-neutral-950 px-3 py-2 hover:bg-neutral-800"
+                      >
+                        <span>🕒 History</span>
+                        <span className="text-neutral-500">{history.length}</span>
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => { setShowBrowserMenu(false); setView('transfers'); }}
                         className="flex w-full items-center justify-between rounded-lg border border-neutral-800 bg-neutral-950 px-3 py-2 hover:bg-neutral-800"
                       >
@@ -2539,6 +2622,50 @@ export default function App() {
                       >
                         <span>↗ Open in external browser</span>
                       </button>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            try {
+                              const raw = document.cookie || '';
+                              const payload = JSON.stringify({ url: browserUrl, cookies: raw }, null, 2);
+                              navigator.clipboard?.writeText(payload).catch(() => {});
+                              showToast(raw ? 'Cookies copied as JSON' : 'No accessible JS cookies on this page');
+                            } catch {
+                              showToast('Cookie export unavailable');
+                            }
+                            setShowBrowserMenu(false);
+                          }}
+                          className="rounded-lg border border-neutral-800 bg-neutral-950 px-2 py-1.5 text-[11px] text-neutral-300 hover:bg-neutral-800"
+                        >
+                          Export Cookies
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              const txt = (await navigator.clipboard?.readText()) || '';
+                              if (!txt.trim()) {
+                                showToast('Copy JSON or Netscape cookies first');
+                                return;
+                              }
+                              const parsed = txt.trim().startsWith('{')
+                                ? (JSON.parse(txt) as { cookies?: string }).cookies || ''
+                                : txt;
+                              parsed.split(';').forEach((kv) => {
+                                if (kv.includes('=')) document.cookie = kv.trim();
+                              });
+                              showToast('Cookies imported');
+                            } catch {
+                              showToast('Invalid cookie format in clipboard');
+                            }
+                            setShowBrowserMenu(false);
+                          }}
+                          className="rounded-lg border border-neutral-800 bg-neutral-950 px-2 py-1.5 text-[11px] text-neutral-300 hover:bg-neutral-800"
+                        >
+                          Import Cookies
+                        </button>
+                      </div>
                     </div>
 
                     {/* Session */}
@@ -2809,6 +2936,19 @@ export default function App() {
                                 </div>
                               </div>
                               <div className="flex shrink-0 items-center gap-1">
+                                {l.kind !== 'torrent' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setShowCapturedDrawer(false);
+                                      navigateBrowser(l.url);
+                                    }}
+                                    className="rounded border border-neutral-800 px-1.5 py-1 text-[10px] text-cyan-300 hover:bg-neutral-800"
+                                    title="Preview / Play"
+                                  >
+                                    Preview
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   onClick={() => {
@@ -3212,13 +3352,18 @@ export default function App() {
                     <button
                       key={preset}
                       type="button"
-                      onClick={() =>
-                        setSettings({
+                      onClick={() => {
+                        const nextSettings = {
                           ...settings,
                           speedPreset: preset,
                           defaultConnections: conns,
-                        })
-                      }
+                        };
+                        setSettings(nextSettings);
+                        if (isTauri) {
+                          invoke('save_settings', { settings: nextSettings }).catch(() => {});
+                        }
+                        showToast(`Speed preset: ${label}`);
+                      }}
                       className={`rounded-lg border px-3 py-2 text-xs font-medium transition-colors ${
                         (settings.speedPreset ?? 'balanced') === preset
                           ? 'border-emerald-500 bg-emerald-600 text-white'
@@ -3562,6 +3707,7 @@ export default function App() {
           formatBytes={formatBytes}
           formatEta={formatEta}
           statusBadgeClass={statusBadgeClass}
+          isLight={resolvedTheme === 'light'}
         />
       )}
 
@@ -3846,6 +3992,7 @@ export default function App() {
             : undefined
         }
         formatBytes={(b) => formatBytes(b ?? undefined)}
+        isLight={resolvedTheme === 'light'}
       />
 
       <DownloadPropertiesModal
@@ -3862,6 +4009,7 @@ export default function App() {
           setPropertiesItem((prev) => (prev && prev.id === id ? { ...prev, wifiOnly } : prev));
         }}
         formatBytes={formatBytes}
+        isLight={resolvedTheme === 'light'}
       />
 
       {toastMsg && (
