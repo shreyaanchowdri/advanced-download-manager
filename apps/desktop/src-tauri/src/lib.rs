@@ -1098,8 +1098,10 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
       return {{ url: abs, key: abs, label: abs, filename: '' }};
     }}
   }}
-  function addCapturedItem(abs) {{
-    if (!isMediaUrl(abs)) return;
+  const NON_MEDIA_EXT_RE = /\.(js|mjs|css|png|jpe?g|gif|svg|webp|ico|woff2?|ttf|eot|otf|json|html?|xml|wasm)(\?|$)/i;
+  function addCapturedItem(abs, force) {{
+    if (!force && !isMediaUrl(abs)) return;
+    if (force && NON_MEDIA_EXT_RE.test(abs)) return;
     const info = normalizeAndDescribe(abs);
     if (seen.has(info.key)) return;
     seen.add(info.key);
@@ -1112,7 +1114,7 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
     if (navigator.userAgent) q += '&ua=' + encodeURIComponent(navigator.userAgent);
     return q;
   }}
-  function report(u) {{
+  function report(u, force) {{
     try {{
       if (u && typeof u === 'object' && typeof u.href === 'string') u = u.href;
       if (!u || typeof u !== 'string') return;
@@ -1120,15 +1122,21 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
       const abs = u.toLowerCase().startsWith('magnet:?') ? u : new URL(u, location.href).toString();
       if (abs.startsWith("http://127.0.0.1:{port}/")) return;
       if (!/^(https?:\/\/|magnet:\?)/i.test(abs)) return;
+      if (isAd(abs)) return;
       if (abs.toLowerCase().startsWith('magnet:?') || /\.torrent(\?|$)/i.test(abs)) {{
         origFetchRef(DL_ENDPOINT + encodeURIComponent(abs) + hdrQuery()).catch(() => {{}});
         return;
       }}
-      const info = addCapturedItem(abs);
+      const info = addCapturedItem(abs, !!force);
       if (info) {{
         origFetchRef(ENDPOINT + encodeURIComponent(info.url) + hdrQuery()).catch(() => {{}});
       }}
     }} catch (_) {{}}
+  }}
+  function isMediaContentType(ct) {{
+    if (!ct) return false;
+    const low = ct.toLowerCase();
+    return low.startsWith('video/') || low.startsWith('audio/') || low.includes('mpegurl') || low.includes('dash+xml');
   }}
   if (!IS_CHALLENGE_PAGE) {{
     const origFetch = window.fetch;
@@ -1141,10 +1149,17 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
         origFetchRef(SHIELD_PING).catch(() => {{}});
         return Promise.reject(new Error("Blocked by ADM Shields"));
       }}
-      report(u);
-      return origFetch.apply(this, arguments);
+      report(u, false);
+      return origFetch.apply(this, arguments).then((res) => {{
+        try {{
+          const ct = res && res.headers ? res.headers.get('content-type') : '';
+          if (isMediaContentType(ct)) report(res.url || u, true);
+        }} catch (_) {{}}
+        return res;
+      }});
     }};
     const origOpen = XMLHttpRequest.prototype.open;
+    const origSend = XMLHttpRequest.prototype.send;
     XMLHttpRequest.prototype.open = function(method, u) {{
       if (SHIELDS && u && isAd(u)) {{
         origFetchRef(SHIELD_PING).catch(() => {{}});
@@ -1152,8 +1167,20 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
         args[1] = 'about:blank';
         return origOpen.apply(this, args);
       }}
-      report(u);
+      try {{ this.__admUrl = typeof u === 'string' ? u : (u?.href || ''); }} catch (_) {{}}
+      report(u, false);
       return origOpen.apply(this, arguments);
+    }};
+    XMLHttpRequest.prototype.send = function() {{
+      try {{
+        this.addEventListener('load', function() {{
+          try {{
+            const ct = this.getResponseHeader && this.getResponseHeader('content-type');
+            if (isMediaContentType(ct)) report(this.responseURL || this.__admUrl, true);
+          }} catch (_) {{}}
+        }}, {{ once: true }});
+      }} catch (_) {{}}
+      return origSend.apply(this, arguments);
     }};
     // Block ad images and iframes (not just fetch/XHR)
     try {{
@@ -1225,9 +1252,9 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
       const origPlay = HTMLMediaElement.prototype.play;
       HTMLMediaElement.prototype.play = function() {{
         try {{
-          report(this.currentSrc || this.src);
+          report(this.currentSrc || this.src, true);
           if (this.querySelectorAll) {{
-            this.querySelectorAll('source[src]').forEach((s) => report(s.src));
+            this.querySelectorAll('source[src]').forEach((s) => report(s.src, true));
           }}
         }} catch (_) {{}}
         return origPlay.apply(this, arguments);
@@ -1235,33 +1262,60 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
       const origLoad = HTMLMediaElement.prototype.load;
       HTMLMediaElement.prototype.load = function() {{
         try {{
-          report(this.currentSrc || this.src);
+          report(this.currentSrc || this.src, true);
           if (this.querySelectorAll) {{
-            this.querySelectorAll('source[src]').forEach((s) => report(s.src));
+            this.querySelectorAll('source[src]').forEach((s) => report(s.src, true));
           }}
         }} catch (_) {{}}
         return origLoad.apply(this, arguments);
       }};
+      const origMediaSrc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
+      if (origMediaSrc && origMediaSrc.set && origMediaSrc.get) {{
+        Object.defineProperty(HTMLMediaElement.prototype, 'src', {{
+          configurable: true,
+          enumerable: true,
+          get: origMediaSrc.get,
+          set(u) {{
+            try {{ report(u, true); }} catch (_) {{}}
+            origMediaSrc.set.call(this, u);
+          }}
+        }});
+      }}
+      ['play', 'playing', 'loadedmetadata', 'loadstart'].forEach((ev) => {{
+        document.addEventListener(ev, (e) => {{
+          const el = e && e.target;
+          if (el && (el.tagName === 'VIDEO' || el.tagName === 'AUDIO')) {{
+            report(el.currentSrc || el.src, true);
+            if (el.querySelectorAll) {{
+              el.querySelectorAll('source[src]').forEach((s) => report(s.src, true));
+            }}
+          }}
+        }}, true);
+      }});
     }} catch (_) {{}}
   }}
   function scanPlayerData(data) {{
     try {{
       if (!data || typeof data !== 'object') return;
       if (data.streamingData) {{
-        (data.streamingData.formats || []).forEach((f) => f && f.url && report(f.url));
-        (data.streamingData.adaptiveFormats || []).forEach((f) => f && f.url && report(f.url));
+        (data.streamingData.formats || []).forEach((f) => f && f.url && report(f.url, true));
+        (data.streamingData.adaptiveFormats || []).forEach((f) => f && f.url && report(f.url, true));
       }}
       if (data.captions && data.captions.playerCaptionsTracklistRenderer) {{
-        (data.captions.playerCaptionsTracklistRenderer.captionTracks || []).forEach((c) => c && c.baseUrl && report(c.baseUrl));
+        (data.captions.playerCaptionsTracklistRenderer.captionTracks || []).forEach((c) => c && c.baseUrl && report(c.baseUrl, true));
       }}
     }} catch (_) {{}}
   }}
   function scanDom(includeLinks) {{
     if (IS_CHALLENGE_PAGE) return;
-    const sel = includeLinks ? 'video, audio, source, track, a' : 'video, audio, source, track';
-    document.querySelectorAll(sel).forEach((el) => {{
-      report(el.currentSrc || el.src || el.href);
+    document.querySelectorAll('video, audio, source, track').forEach((el) => {{
+      report(el.currentSrc || el.src || el.href, true);
     }});
+    if (includeLinks) {{
+      document.querySelectorAll('a[href]').forEach((el) => {{
+        report(el.href, false);
+      }});
+    }}
     document.querySelectorAll('iframe[src]').forEach((fr) => {{
       try {{
         const abs = new URL(fr.src, location.href).toString();
@@ -1274,7 +1328,7 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
     }});
     try {{
       const entries = performance.getEntriesByType('resource');
-      entries.forEach((entry) => report(entry.name));
+      entries.forEach((entry) => report(entry.name, false));
     }} catch (_) {{}}
     scanPlayerData(window.ytInitialPlayerResponse);
   }}
@@ -1284,7 +1338,7 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
       .then((r) => r.ok ? r.json() : [])
       .then((items) => {{
         if (Array.isArray(items)) {{
-          items.forEach((it) => it && it.url && addCapturedItem(it.url));
+          items.forEach((it) => it && it.url && addCapturedItem(it.url, true));
           if (onCountChange) onCountChange();
         }}
       }})
@@ -1439,9 +1493,10 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
     }});
     setInterval(() => {{
       scanDom(false);
+      syncFromBridge();
       if (shadow.activeElement !== u) u.value = location.href;
       if (onCountChange) onCountChange();
-    }}, 6000);
+    }}, 3000);
     document.documentElement.appendChild(host);
   }}
   let mutTimer = null;
