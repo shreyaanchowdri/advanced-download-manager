@@ -273,12 +273,10 @@ class DownloadForegroundService : Service() {
     if main_act_path.exists() {
         let act_code = r#"package com.adm.desktop
 
-import android.app.Activity
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.http.SslError
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.View
@@ -289,9 +287,6 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import androidx.activity.ComponentActivity
-import androidx.activity.result.ActivityResultLauncher
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.enableEdgeToEdge
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -310,26 +305,6 @@ class MainActivity : TauriActivity() {
   private var bridgePort: Int = 0
   private var bridgeToken: String = ""
   private var pickedFolder: String = ""
-
-  private val pickFolderLauncher = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-    uri?.let { pickedUri ->
-      pickedFolder = pickedUri.toString()
-      val takeFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-      contentResolver.takePersistableUriPermission(pickedUri, takeFlags)
-    }
-  }
-
-  fun pickFolder() {
-    pickFolderLauncher.launch(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE))
-  }
-
-  fun getPickedFolder(): String {
-    return pickedFolder
-  }
-
-  override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-    super.onActivityResult(requestCode, resultCode, data)
-  }
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
