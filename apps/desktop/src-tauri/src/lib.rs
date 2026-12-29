@@ -2196,16 +2196,36 @@ fn build_browser_init_js(
     scanPlayerData(window.ytInitialPlayerResponse);
   }}
   let onCountChange = null;
+  function applyCapturedList(items) {{
+    if (!Array.isArray(items)) return;
+    items.forEach((it) => it && it.url && addCapturedItem(it.url, true, it));
+    if (onCountChange) onCountChange();
+  }}
+  if (window === window.top) {{
+    window.__admReceiveCapturedList = applyCapturedList;
+  }}
   function syncFromBridge() {{
+    try {{
+      if (window.AdmBridge && typeof window.AdmBridge.getCapturedListJson === 'function') {{
+        const raw = window.AdmBridge.getCapturedListJson();
+        if (raw) applyCapturedList(JSON.parse(raw));
+        return;
+      }}
+    }} catch (err) {{
+      if (!window.__admListErrLogged) {{
+        window.__admListErrLogged = true;
+        console.warn('[capture] AdmBridge list failed:', err);
+      }}
+    }}
     origFetchRef(LIST_ENDPOINT)
       .then((r) => r.ok ? r.json() : [])
-      .then((items) => {{
-        if (Array.isArray(items)) {{
-          items.forEach((it) => it && it.url && addCapturedItem(it.url, true, it));
-          if (onCountChange) onCountChange();
+      .then((items) => applyCapturedList(items))
+      .catch((err) => {{
+        if (!window.__admListErrLogged) {{
+          window.__admListErrLogged = true;
+          console.warn('[capture] list fetch failed:', err);
         }}
-      }})
-      .catch(() => {{}});
+      }});
   }}
   let lastHref = location.href;
   function handleSpaNav() {{
@@ -2293,9 +2313,21 @@ fn build_browser_init_js(
     shadow.getElementById('f').onclick = () => history.forward();
     shadow.getElementById('r').onclick = () => location.reload();
     function triggerDownload(item, btn) {{
+      btn.textContent = item.isTorrent ? 'Adding...' : 'Queuing...';
+      try {{
+        if (window.AdmBridge && typeof window.AdmBridge.triggerDownload === 'function') {{
+          let ck = '';
+          try {{ if (document.cookie && document.cookie.length <= 2048) ck = document.cookie; }} catch (_) {{}}
+          const orig = (location.origin && location.origin !== 'null') ? location.origin : '';
+          const ok = window.AdmBridge.triggerDownload(item.url, item.filename || '', location.href, orig, navigator.userAgent || '', ck);
+          if (ok) {{
+            btn.textContent = item.isTorrent ? 'Added ✓' : 'Queued ✓';
+            return;
+          }}
+        }}
+      }} catch (_) {{}}
       let target = DL_ENDPOINT + encodeURIComponent(item.url) + hdrQuery();
       if (item.filename) target += '&name=' + encodeURIComponent(item.filename);
-      btn.textContent = item.isTorrent ? 'Adding...' : 'Queuing...';
       origFetchRef(target).then((r) => {{
         if (r.ok || r.status === 204) {{
           btn.textContent = item.isTorrent ? 'Added ✓' : 'Queued ✓';
@@ -2333,6 +2365,11 @@ fn build_browser_init_js(
         m.textContent = '⬇ ' + captured.length;
         if (captured.length > 0) m.classList.add('has');
         else m.classList.remove('has');
+        try {{
+          if (window.AdmBridge && typeof window.AdmBridge.logPillCount === 'function') {{
+            window.AdmBridge.logPillCount(captured.length);
+          }}
+        }} catch (_) {{}}
         if (d.classList.contains('open')) renderDrawer();
       }}
     }};
@@ -2351,6 +2388,12 @@ fn build_browser_init_js(
         if (!v) return;
         nav.classList.remove('open');
         if (/^magnet:\?/i.test(v)) {{
+          try {{
+            if (window.AdmBridge && typeof window.AdmBridge.triggerDownload === 'function') {{
+              const orig = (location.origin && location.origin !== 'null') ? location.origin : '';
+              if (window.AdmBridge.triggerDownload(v, '', location.href, orig, navigator.userAgent || '', '')) return;
+            }}
+          }} catch (_) {{}}
           origFetchRef(DL_ENDPOINT + encodeURIComponent(v) + hdrQuery()).catch(() => {{}});
           return;
         }}

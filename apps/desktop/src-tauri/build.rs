@@ -407,6 +407,7 @@ import android.util.Log
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.SslErrorHandler
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -438,6 +439,7 @@ class MainActivity : TauriActivity() {
   private val captureExecutor = Executors.newSingleThreadExecutor()
   private val sniffExecutor = Executors.newFixedThreadPool(4)
   private val mainHandler = Handler(Looper.getMainLooper())
+  @Volatile private var activeWebView: WebView? = null
   private val seenMedia = Collections.synchronizedSet(HashSet<String>())
   private val sniffCache = object : LinkedHashMap<String, Long>(256, 0.75f, true) {
     override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean = size > 500
@@ -770,10 +772,102 @@ class MainActivity : TauriActivity() {
         ""
       }
       Log.i(tag, "[capture] bridge response status=$code body=${if (respBody.isEmpty()) "-" else respBody} (${shortUrl(url)}) ct=${ct ?: "-"}")
+      if (code in 200..299) {
+        pushCapturedListToWebView()
+      }
     } catch (t: Throwable) {
       Log.w(tag, "[capture] forward error: ${t.javaClass.simpleName}: ${t.message} (${shortUrl(url)})")
     } finally {
       try { conn?.disconnect() } catch (_: Exception) {}
+    }
+  }
+
+  private fun fetchCapturedListJson(): String {
+    val info = loadBridgeInfo() ?: return "[]"
+    var conn: HttpURLConnection? = null
+    return try {
+      val listUrl = "http://127.0.0.1:${info.first}/list?token=${URLEncoder.encode(info.second, "UTF-8")}"
+      conn = (URL(listUrl).openConnection() as HttpURLConnection).apply {
+        connectTimeout = 1500
+        readTimeout = 1500
+        requestMethod = "GET"
+      }
+      if (conn.responseCode in 200..299) {
+        conn.inputStream?.bufferedReader()?.use { it.readText() }?.takeIf { it.trimStart().startsWith("[") } ?: "[]"
+      } else {
+        "[]"
+      }
+    } catch (_: Throwable) {
+      "[]"
+    } finally {
+      try { conn?.disconnect() } catch (_: Exception) {}
+    }
+  }
+
+  private fun pushCapturedListToWebView() {
+    val wv = activeWebView ?: return
+    val json = fetchCapturedListJson()
+    val quoted = JSONObject.quote(json)
+    mainHandler.post {
+      try {
+        wv.evaluateJavascript(
+          "try{if(window.__admReceiveCapturedList){window.__admReceiveCapturedList(JSON.parse($quoted));}}catch(_){}",
+          null
+        )
+      } catch (_: Throwable) {
+      }
+    }
+  }
+
+  inner class AdmJsBridge {
+    @JavascriptInterface
+    fun getCapturedListJson(): String {
+      return fetchCapturedListJson()
+    }
+
+    @JavascriptInterface
+    fun triggerDownload(
+      url: String,
+      filename: String?,
+      referer: String?,
+      origin: String?,
+      ua: String?,
+      cookie: String?
+    ): Boolean {
+      val info = loadBridgeInfo() ?: return false
+      captureExecutor.execute {
+        var conn: HttpURLConnection? = null
+        try {
+          val sb = StringBuilder("http://127.0.0.1:")
+            .append(info.first)
+            .append("/capture?token=")
+            .append(URLEncoder.encode(info.second, "UTF-8"))
+            .append("&dl=1&url=")
+            .append(URLEncoder.encode(url, "UTF-8"))
+          if (!filename.isNullOrEmpty()) sb.append("&name=").append(URLEncoder.encode(filename, "UTF-8"))
+          if (!referer.isNullOrEmpty()) sb.append("&ref=").append(URLEncoder.encode(referer, "UTF-8"))
+          if (!origin.isNullOrEmpty()) sb.append("&origin=").append(URLEncoder.encode(origin, "UTF-8"))
+          if (!ua.isNullOrEmpty()) sb.append("&ua=").append(URLEncoder.encode(ua, "UTF-8"))
+          if (!cookie.isNullOrEmpty() && cookie.length <= 2048) sb.append("&cookie=").append(URLEncoder.encode(cookie, "UTF-8"))
+          conn = (URL(sb.toString()).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 2000
+            readTimeout = 2000
+            requestMethod = "GET"
+          }
+          val code = conn.responseCode
+          Log.i(tag, "[capture] native dl trigger status=$code (${shortUrl(url)})")
+        } catch (t: Throwable) {
+          Log.w(tag, "[capture] native dl trigger error: ${t.javaClass.simpleName}: ${t.message}")
+        } finally {
+          try { conn?.disconnect() } catch (_: Exception) {}
+        }
+      }
+      return true
+    }
+
+    @JavascriptInterface
+    fun logPillCount(count: Int) {
+      Log.i(tag, "[capture] pill updated count=$count")
     }
   }
 
@@ -1057,6 +1151,10 @@ class MainActivity : TauriActivity() {
 
     override fun onPageFinished(view: WebView?, url: String?) {
       orig.onPageFinished(view, url)
+      if (view != null) {
+        activeWebView = view
+        captureExecutor.execute { pushCapturedListToWebView() }
+      }
     }
 
     override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
@@ -1080,10 +1178,15 @@ class MainActivity : TauriActivity() {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
     loadBridgeInfo(true)
     val wv = findWebView(window.decorView) ?: return
+    activeWebView = wv
     val orig = wv.webViewClient
     if (orig is AdmCaptureWebViewClient) return
+    try {
+      wv.addJavascriptInterface(AdmJsBridge(), "AdmBridge")
+    } catch (_: Throwable) {
+    }
     wv.webViewClient = AdmCaptureWebViewClient(orig)
-    Log.i(tag, "[capture] shouldInterceptRequest attached to WebView (${wv.javaClass.simpleName})")
+    Log.i(tag, "[capture] shouldInterceptRequest + AdmBridge attached to WebView (${wv.javaClass.simpleName})")
   }
 
   override fun onNewIntent(intent: Intent) {
