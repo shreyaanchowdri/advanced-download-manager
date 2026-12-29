@@ -43,3 +43,12 @@ On a machine with Android SDK/NDK and Rust Android targets:
 npm run tauri:android:init
 npm run tauri:android:build
 ```
+
+## Behavior notes (fixed)
+
+- **Magnet / `.torrent` links are torrents, not web pages or capturable media.** Pasting a magnet in the main tab, opening one on a browsed page, or picking one from the capture area adds it through the torrent engine (`add_torrent`). They are never listed as "captured files".
+- **Media auto-capture only captures real media** (played `video`/`audio`, `source`/`track` srcs, HLS/DASH manifests and stream URLs, subtitle, PDF, document and archive links). Torrents, ordinary page links and ad URLs are ignored by the capture scanner.
+- **Captured items** (⬇ badge in the browser) can be analyzed (HLS/DASH) or queued for download; magnet/torrent rows are routed to the Transfers view.
+- **The Android app no longer pops the "don't ask again" style POST_NOTIFICATIONS permission dialog on launch**; notification permission is declared in the manifest only.
+- **Android builds** compile warning-free: the `download_and_mux_with_ffmpeg` import is gated to non-Android targets, the foreground service Kotlin templates are import-complete, and the MainActivity lifecycle fix (`super.onCreate()` before `enableEdgeToEdge()`) is applied.
+- **Single branch**: all work is merged into `main`; the temporary `fix-all-bugs` branch has been removed.
