@@ -13,16 +13,21 @@ use tokio::sync::{OnceCell, RwLock};
 const FALLBACK_TRACKERS: &[&str] = &[
     "udp://tracker.opentrackr.org:1337/announce",
     "http://tracker.opentrackr.org:1337/announce",
+    "https://tracker.tamersunion.org:443/announce",
+    "https://tracker.gbitt.info:443/announce",
+    "https://tracker.moeking.me:443/announce",
+    "https://tracker.renfei.net:443/announce",
+    "https://tracker.lilithraws.org:443/announce",
+    "https://tracker.cloudyne.net:443/announce",
+    "http://tracker.bt4g.com:2095/announce",
+    "http://open.acgnxtracker.com:80/announce",
+    "http://vps02.net.orel.ru:80/announce",
     "udp://open.demonii.com:1337/announce",
     "udp://exodus.desync.com:6969/announce",
     "udp://tracker.torrent.eu.org:451/announce",
     "udp://open.stealth.si:80/announce",
-    "https://tracker.tamersunion.org:443/announce",
-    "https://tracker.gbitt.info:443/announce",
-    "http://open.acgnxtracker.com:80/announce",
     "udp://tracker.bittor.pw:1337/announce",
     "udp://public.popcorn-tracker.org:6969/announce",
-    "https://tracker.moeking.me:443/announce",
     "udp://explodie.org:6969/announce",
     "udp://tracker1.bt.moack.co.kr:80/announce",
 ];
@@ -72,6 +77,45 @@ pub fn validate_torrent_source(source: &str) -> Result<(), TorrentError> {
     ))
 }
 
+async fn try_fetch_magnet_cache(magnet: &str) -> Option<Vec<u8>> {
+    let parsed = url::Url::parse(magnet).ok()?;
+    let xt = parsed
+        .query_pairs()
+        .find(|(k, _)| k.eq_ignore_ascii_case("xt"))
+        .map(|(_, v)| v.into_owned())?;
+    let hash = xt
+        .strip_prefix("urn:btih:")
+        .or_else(|| xt.strip_prefix("URN:BTIH:"))?
+        .trim()
+        .to_ascii_uppercase();
+    if hash.len() != 40 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(4))
+        .user_agent("Mozilla/5.0")
+        .build()
+        .ok()?;
+    for url in [
+        format!("https://itorrents.org/torrent/{hash}.torrent"),
+        format!("https://btcache.me/torrent/{hash}"),
+    ] {
+        if let Ok(resp) = client.get(&url).send().await {
+            if resp.status().is_success() {
+                if let Ok(bytes) = resp.bytes().await {
+                    if bytes.len() > 32
+                        && bytes.starts_with(b"d")
+                        && bytes.windows(4).any(|w| w == b"info")
+                    {
+                        return Some(bytes.to_vec());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 pub struct TorrentEngine {
     output_dir: Arc<RwLock<PathBuf>>,
     session: OnceCell<Arc<Session>>,
@@ -97,7 +141,7 @@ impl TorrentEngine {
                 let _ = tokio::fs::create_dir_all(&dir).await;
                 let make_opts = |dht, use_listener: bool, fastresume: bool| {
                     let listen = use_listener.then(|| ListenerOptions {
-                        mode: ListenerMode::TcpOnly,
+                        mode: ListenerMode::TcpAndUtp,
                         enable_upnp_port_forwarding: !cfg!(target_os = "android"),
                         ..Default::default()
                     });
@@ -191,7 +235,13 @@ impl TorrentEngine {
             }
         };
 
-        let add = if is_magnet_uri(&cleaned) || is_http_torrent_url(&cleaned) {
+        let add = if is_magnet_uri(&cleaned) {
+            if let Some(bytes) = try_fetch_magnet_cache(&cleaned).await {
+                AddTorrent::TorrentFileBytes(bytes.into())
+            } else {
+                AddTorrent::from_url(cleaned)
+            }
+        } else if is_http_torrent_url(&cleaned) {
             AddTorrent::from_url(cleaned)
         } else {
             AddTorrent::from_local_filename(&cleaned)

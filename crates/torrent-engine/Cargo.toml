@@ -9,3 +9,4 @@ librqbit = { version = "9.1.0", default-features = false, features = ["rust-tls"
 tokio.workspace = true
 thiserror.workspace = true
 url.workspace = true
+reqwest.workspace = true
