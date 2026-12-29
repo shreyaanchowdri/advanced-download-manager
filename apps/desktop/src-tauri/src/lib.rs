@@ -3191,6 +3191,14 @@ fn build_browser_init_js(
     }} catch (_) {{ return false; }}
   }}
   const IS_CHALLENGE_PAGE = /cloudflare\.com$/i.test(location.hostname) || location.pathname.startsWith('/cdn-cgi/');
+  if (ACTIVE_SHIELDS && !IS_CHALLENGE_PAGE && !document.getElementById('__adm_cosmetic_css')) {{
+    try {{
+      const st = document.createElement('style');
+      st.id = '__adm_cosmetic_css';
+      st.textContent = '.adsbygoogle,ins.adsbygoogle,[id^="div-gpt-ad"],iframe[src*="doubleclick.net"],iframe[src*="googlesyndication.com"],[class*="ad-banner"],[class*="sticky-ad"]{{display:none!important;visibility:hidden!important;height:0!important;}}';
+      (document.head || document.documentElement).appendChild(st);
+    }} catch (_) {{}}
+  }}
   const origFetchRef = window.fetch.bind(window);
   function sendClear() {{
     try {{

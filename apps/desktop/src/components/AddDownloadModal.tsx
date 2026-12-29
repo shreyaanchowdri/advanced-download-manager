@@ -381,6 +381,12 @@ export function AddDownloadModal({
             </div>
           )}
 
+          {(data.estimatedSizeBytes ?? 0) > 500 * 1024 * 1024 && !wifiOnly && (
+            <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-300">
+              Large download ({formatBytes(data.estimatedSizeBytes)}). Enable &ldquo;Wi-Fi only&rdquo; to avoid high cellular data usage.
+            </div>
+          )}
+
           <label className="flex cursor-pointer items-center justify-between rounded-lg border border-slate-800 bg-[#0B0F14] px-3 py-2">
             <span className="text-xs text-slate-300">Download on Wi-Fi only</span>
             <input

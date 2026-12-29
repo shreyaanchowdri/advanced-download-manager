@@ -3344,6 +3344,39 @@ export default function App() {
                   />
                 </div>
               </div>
+
+              {/* About Card */}
+              <div className="rounded-xl border border-neutral-800 bg-neutral-950/60 p-4 space-y-2">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <div className="text-xs font-semibold text-neutral-200">About Advanced DM</div>
+                    <div className="text-[11px] text-neutral-400">
+                      v0.1.0 • {isAndroid ? 'Android' : 'Desktop'} • HTTP Range + HLS/DASH + librqbit 9.1.0
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const diag = [
+                        `App: Advanced DM v0.1.0 (${isAndroid ? 'Android' : 'Desktop'})`,
+                        `Destination: ${settings.defaultDestination}`,
+                        `Speed Preset: ${settings.speedPreset ?? 'balanced'} (${settings.defaultConnections} conns)`,
+                        `Wi-Fi Only: ${settings.wifiOnly ? 'true' : 'false'}`,
+                        `Shields: ${shieldsEnabled ? 'ON' : 'OFF'} (blocked=${shieldsBlocked})`,
+                        `Storage Free: ${storageStats ? formatBytes(storageStats.freeBytes) : 'unknown'}`,
+                      ].join('\n');
+                      navigator.clipboard?.writeText(diag).catch(() => {});
+                      showToast('Diagnostics copied');
+                    }}
+                    className="rounded-lg border border-neutral-700 bg-neutral-900 px-2.5 py-1 text-[11px] font-medium text-neutral-300 hover:bg-neutral-800"
+                  >
+                    Copy diagnostics
+                  </button>
+                </div>
+                <div className="truncate text-[10px] text-neutral-500">
+                  Storage: {settings.defaultDestination}
+                </div>
+              </div>
               <div className="flex items-center gap-3 pt-2">
                 <button
                   onClick={handleSaveSettings}
