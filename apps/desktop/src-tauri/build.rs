@@ -1,6 +1,25 @@
 fn patch_android_manifest() {
     let manifest_path = std::path::Path::new("gen/android/app/src/main/AndroidManifest.xml");
     println!("cargo:rerun-if-changed={}", manifest_path.display());
+    if let Some(res_main_dir) = manifest_path.parent() {
+        let xml_dir = res_main_dir.join("res/xml");
+        let nsc_path = xml_dir.join("network_security_config.xml");
+        let nsc_xml = concat!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n",
+            "<network-security-config>\n",
+            "    <domain-config cleartextTrafficPermitted=\"true\">\n",
+            "        <domain includeSubdomains=\"false\">127.0.0.1</domain>\n",
+            "        <domain includeSubdomains=\"false\">localhost</domain>\n",
+            "    </domain-config>\n",
+            "</network-security-config>\n"
+        );
+        if res_main_dir.exists()
+            && std::fs::read_to_string(&nsc_path).ok().as_deref() != Some(nsc_xml)
+        {
+            let _ = std::fs::create_dir_all(&xml_dir);
+            let _ = std::fs::write(&nsc_path, nsc_xml);
+        }
+    }
     let Ok(mut content) = std::fs::read_to_string(manifest_path) else {
         return;
     };
@@ -22,6 +41,13 @@ fn patch_android_manifest() {
         content = content.replace(
             "<application",
             "<application android:usesCleartextTraffic=\"true\"",
+        );
+    }
+
+    if !content.contains("android:networkSecurityConfig=") && content.contains("<application") {
+        content = content.replace(
+            "<application",
+            "<application android:networkSecurityConfig=\"@xml/network_security_config\"",
         );
     }
 
