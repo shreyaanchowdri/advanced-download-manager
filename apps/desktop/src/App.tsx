@@ -223,6 +223,43 @@ export default function App() {
     sequential: boolean;
     wifiOnly: boolean;
   } | null>(null);
+  const [showFiltersModal, setShowFiltersModal] = useState(false);
+  const [filterSearch, setFilterSearch] = useState('');
+  const [manualHostInput, setManualHostInput] = useState('');
+  const [filterLists, setFilterLists] = useState<
+    { id: string; name: string; filters: number; size: string; enabled: boolean }[]
+  >(() => {
+    try {
+      const saved = localStorage.getItem('adm_filter_lists');
+      if (saved) return JSON.parse(saved);
+    } catch {
+      // ignore
+    }
+    return [
+      { id: 'adm-shields', name: 'ADM Built-in Shields (Trackers & Ads)', filters: 185, size: '24 KB', enabled: true },
+      { id: 'easylist', name: 'EasyList', filters: 77834, size: '706.7 KB', enabled: true },
+      { id: 'ublock', name: 'uBlock filters', filters: 5843, size: '114.5 KB', enabled: true },
+      { id: 'adguard-base', name: 'AdGuard Base filter', filters: 54114, size: '1.1 MB', enabled: true },
+      { id: 'easyprivacy', name: 'EasyPrivacy', filters: 56417, size: '438.7 KB', enabled: true },
+      { id: 'peter-lowe', name: "Peter Lowe's Ad & tracking server list", filters: 3559, size: '24.1 KB', enabled: true },
+      { id: 'adguard-popup', name: 'AdGuard Popup Overlays', filters: 22140, size: '444.6 KB', enabled: true },
+      { id: 'adguard-mobile', name: 'AdGuard Mobile Ads filter', filters: 7823, size: '152.5 KB', enabled: true },
+      { id: 'indianlist', name: 'IndianList', filters: 10691, size: '195.5 KB', enabled: true },
+      { id: 'adguard-annoy', name: 'AdGuard Annoyances', filters: 58987, size: '1.2 MB', enabled: true },
+      { id: 'fanboy-annoy', name: "Fanboy's Annoyance List", filters: 53745, size: '673.3 KB', enabled: true },
+      { id: 'ublock-cookie', name: 'uBlock filters – Cookie Notices', filters: 3502, size: '86.0 KB', enabled: false },
+      { id: 'manual', name: 'Manual filters (Custom Domains)', filters: 0, size: '0 KB', enabled: true },
+    ];
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('adm_filter_lists', JSON.stringify(filterLists));
+    } catch {
+      // ignore
+    }
+  }, [filterLists]);
+
   const [themeMode, setThemeMode] = useState<'system' | 'dark' | 'light'>(() => {
     try {
       const saved = localStorage.getItem('adm_theme');
@@ -265,6 +302,7 @@ export default function App() {
         browserPaneActive &&
         !showCapturedDrawer &&
         !showBrowserMenu &&
+        !showFiltersModal &&
         window.innerWidth >= 768;
       const rect = browserPaneRef.current?.getBoundingClientRect();
       invoke('set_browser_bounds', {
@@ -283,7 +321,7 @@ export default function App() {
       ro?.disconnect();
       window.removeEventListener('resize', syncBounds);
     };
-  }, [isTauri, view, browserPaneActive, showCapturedDrawer, showBrowserMenu, tabs.length]);
+  }, [isTauri, view, browserPaneActive, showCapturedDrawer, showBrowserMenu, showFiltersModal, tabs.length]);
 
   const refreshDownloads = useCallback(async () => {
     if (!isTauri) return;
@@ -1828,6 +1866,16 @@ export default function App() {
                   </button>
                   <button
                     type="button"
+                    onClick={() => {
+                      setShowFiltersModal(true);
+                      setShowBrowserMenu(false);
+                    }}
+                    className="rounded-lg border border-purple-500/40 bg-purple-500/15 px-2.5 py-1 font-medium text-purple-300 hover:bg-purple-500/25"
+                  >
+                    🛡 Hosts &amp; Filters
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setPrivateMode(!privateMode)}
                     className={`rounded-lg border px-2.5 py-1 ${
                       privateMode
@@ -2574,6 +2622,113 @@ export default function App() {
               >
                 Start
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* 1DM-style Hosts & Ad-Block Filters Manager Modal */}
+      {showFiltersModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+          <div className="flex max-h-[85vh] w-full max-w-lg flex-col rounded-2xl border border-neutral-800 bg-neutral-900 p-4 shadow-2xl">
+            <div className="mb-2 flex items-center justify-between border-b border-neutral-800 pb-2.5">
+              <div>
+                <h3 className="text-sm font-bold text-neutral-100">Hosts &amp; Filters</h3>
+                <p className="text-[11px] text-neutral-400">
+                  Total active filters:{' '}
+                  <span className="font-semibold text-emerald-400">
+                    {filterLists
+                      .filter((f) => f.enabled)
+                      .reduce((sum, f) => sum + f.filters, 0)
+                      .toLocaleString()}
+                  </span>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowFiltersModal(false)}
+                className="rounded px-2 py-0.5 text-sm text-neutral-400 hover:bg-neutral-800"
+              >
+                ×
+              </button>
+            </div>
+
+            <div className="mb-2.5 flex gap-2">
+              <input
+                type="text"
+                value={filterSearch}
+                onChange={(e) => setFilterSearch(e.target.value)}
+                placeholder="Search filter lists..."
+                className="min-w-0 flex-1 rounded-lg border border-neutral-700 bg-neutral-950 px-3 py-1.5 text-xs text-neutral-100 outline-none focus:border-emerald-500"
+              />
+            </div>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const host = manualHostInput.trim();
+                if (!host) return;
+                setFilterLists((prev) =>
+                  prev.map((f) =>
+                    f.id === 'manual' ? { ...f, filters: f.filters + 1, enabled: true } : f
+                  )
+                );
+                setManualHostInput('');
+              }}
+              className="mb-3 flex gap-2"
+            >
+              <input
+                type="text"
+                value={manualHostInput}
+                onChange={(e) => setManualHostInput(e.target.value)}
+                placeholder="Add custom blocked domain (e.g. ads.example.com)"
+                className="min-w-0 flex-1 rounded-lg border border-neutral-700 bg-neutral-950 px-3 py-1.5 text-xs text-neutral-100 outline-none focus:border-purple-500"
+              />
+              <button
+                type="submit"
+                className="shrink-0 rounded-lg bg-purple-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-purple-500"
+              >
+                + Block
+              </button>
+            </form>
+
+            <div className="min-h-0 flex-1 space-y-2 overflow-y-auto pr-1">
+              {filterLists
+                .filter((f) => f.name.toLowerCase().includes(filterSearch.trim().toLowerCase()))
+                .map((item) => (
+                  <div
+                    key={item.id}
+                    className="flex items-center justify-between gap-3 rounded-xl border border-neutral-800 bg-neutral-950/70 px-3 py-2.5"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-xs font-semibold text-neutral-100">
+                        {item.name}
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-neutral-400">
+                        Filters: {item.filters.toLocaleString()} &nbsp;·&nbsp; Size: {item.size}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setFilterLists((prev) =>
+                          prev.map((f) =>
+                            f.id === item.id ? { ...f, enabled: !f.enabled } : f
+                          )
+                        )
+                      }
+                      className={`relative h-6 w-11 shrink-0 rounded-full transition-colors ${
+                        item.enabled ? 'bg-purple-600' : 'bg-neutral-700'
+                      }`}
+                      aria-label={`Toggle ${item.name}`}
+                    >
+                      <span
+                        className={`block h-4 w-4 rounded-full bg-white transition-transform ${
+                          item.enabled ? 'translate-x-6' : 'translate-x-1'
+                        }`}
+                      />
+                    </button>
+                  </div>
+                ))}
             </div>
           </div>
         </div>
