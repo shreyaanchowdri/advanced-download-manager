@@ -183,7 +183,7 @@ impl TorrentEngine {
         };
 
         let resp = tokio::time::timeout(
-            Duration::from_secs(90),
+            Duration::from_secs(180),
             session.add_torrent(add, Some(opts)),
         )
         .await

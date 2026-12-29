@@ -509,7 +509,7 @@ async fn add_torrent(
     });
 
     Ok(TorrentProgress {
-        id: usize::MAX,
+        id: 0,
         name: "Fetching torrent metadata...".into(),
         info_hash: String::new(),
         downloaded_bytes: 0,
@@ -553,7 +553,8 @@ async fn list_torrents(state: State<'_, AppState>) -> Result<Vec<TorrentProgress
 }
 
 #[tauri::command]
-async fn pause_torrent(state: State<'_, AppState>, id: usize) -> Result<(), String> {
+async fn pause_torrent(state: State<'_, AppState>, id: f64) -> Result<(), String> {
+    let id = id as usize;
     state
         .torrents
         .pause_torrent(id)
@@ -562,7 +563,8 @@ async fn pause_torrent(state: State<'_, AppState>, id: usize) -> Result<(), Stri
 }
 
 #[tauri::command]
-async fn resume_torrent(state: State<'_, AppState>, id: usize) -> Result<(), String> {
+async fn resume_torrent(state: State<'_, AppState>, id: f64) -> Result<(), String> {
+    let id = id as usize;
     state
         .torrents
         .resume_torrent(id)
@@ -573,9 +575,10 @@ async fn resume_torrent(state: State<'_, AppState>, id: usize) -> Result<(), Str
 #[tauri::command]
 async fn delete_torrent(
     state: State<'_, AppState>,
-    id: usize,
+    id: f64,
     delete_files: bool,
 ) -> Result<(), String> {
+    let id = id as usize;
     let info_hash = state
         .torrents
         .list_torrents()
@@ -596,8 +599,9 @@ async fn delete_torrent(
 #[tauri::command]
 async fn list_torrent_files(
     state: State<'_, AppState>,
-    id: usize,
+    id: f64,
 ) -> Result<Vec<shared_types::TorrentFileInfo>, String> {
+    let id = id as usize;
     state
         .torrents
         .list_torrent_files(id)
@@ -608,9 +612,10 @@ async fn list_torrent_files(
 #[tauri::command]
 async fn set_torrent_selected_files(
     state: State<'_, AppState>,
-    id: usize,
+    id: f64,
     indices: Vec<usize>,
 ) -> Result<(), String> {
+    let id = id as usize;
     state
         .torrents
         .set_torrent_selected_files(id, indices)
@@ -1046,10 +1051,12 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
   const SHIELD_PING = "http://127.0.0.1:{port}/capture?token={token}&blocked=1";
   const SHIELDS = {shields};
   const HOME_URL = {home_json};
-  const AD_HOSTS = ["doubleclick.net","googlesyndication.com","googleadservices.com","google-analytics.com","adnxs.com","criteo.com","taboola.com","outbrain.com","popads.net","popcash.net","propellerads.com","amazon-adsystem.com","scorecardresearch.com","moatads.com"];
+  const AD_HOSTS = ["doubleclick.net","googlesyndication.com","googleadservices.com","google-analytics.com","adnxs.com","criteo.com","taboola.com","outbrain.com","popads.net","popcash.net","propellerads.com","amazon-adsystem.com","scorecardresearch.com","moatads.com","adform.net","adtechus.com","advertising.com","aolsvc.com","appnexus.com","atdmt.com","bidswitch.net","buysellads.com","casalemedia.com","connexity.com","contextweb.com","demandbase.com","doubleverify.com","emxdgt.com","exoclick.com","eyeota.com","flite.com","gumgum.com","imdb.com","imrworldwide.com","juicyads.com","liveramp.com","lotame.com","media.net","medianet.com","microad.com","mookie1.com","nexacore.com","nexstar.com","nr-data.net","omnitagjs.com","openx.com","outbrain.com","pingdom.com","pubmatic.com","quantserve.com","rubiconproject.com","rudderstack.com","segment.com","servedby-pulseapp.com","simpla.fyi","smartadserver.com","sovrn.com","statcounter.com","tapad.com","themojito.com","tracked.com","turn.com","underarmour.com","yieldbot.com","yieldmo.com","yieldmanager.com","z5x.net","zedo.com","zonos.com","adition.com","adk2x.com","adledge.com","admixer.co","adsafeprotected.com","adtelligent.com","advertserve.com","amazon-adsystem.com","analytics.google.com","applovin.com","appnext.com","appsflyer.com","analytics.yahoo.com","appdynamics.com","atlassian.net","audience1st.com","auditoriummedia.com","bidswitch.com","binari.com","bizographics.com","bluecava.com","bnrate.com","britecore.com","chartbeat.com","choicestream.com","clickagy.com","clickcease.com","clickfunnels.com","cloudflareinsights.com","criteo.com","crowdcontrolharmony.com","cruxdata.io","datadoghq.com","dataxu.com","decisionmark.com","drip.com","emsdvr.com","everestjs.com","extole.com","facebook.com","fbcdn.net","flashtalking.com","fortune.com","ga.js","geotrust.com","gigya.com","googleadservices.com","googletagservices.com","heapanalytics.com","hotjar.com","hs-analytics.net","ibillboard.com","ifachina.com","imworldwide.com","improvedigital.com","inner-active.com","inspectlet.com","integralads.com","ipredictive.com","jivan.io","kawanza.com","kissmetrics.com","liverail.com","lomadee.com","mashable.com","media6degrees.com","mediaplex.com","mobileadnetwork.com","mopub.com","nativepxl.com","nielsen.com","omniture.com","one.all.com","one.all.com","one.all.com","openadstream.com","optimove.net","pangle.com","partnerads.com","permutive.com","pinterest.com","pingdom.io","pixel.adsafeprotected.com","pixel.quantserve.com","plist.com","pmdstatic.com","popin.cc","pubexchange.com","pubmine.com","pubnub.com","pushcrew.com","quantummetric.com","qubit.com","reactful.com","reddit.com","retargetly.com","revcontent.com","richmetrics.com","rtbidder.com","rubiconproject.com","salesforce.com","samsungads.com","sharethis.com","simple-reach.com","siteheart.com","smaato.com","snapchat.com","spreadshirt.com","stackadapt.com","statcounter.com","steelhousemedia.com","stumbleupon.com","taboola.com","tapad.com","teads.tv","tealiumiq.com","tinypulse.com","tmg.com","track.adform.net","track.criteo.com","tracking.google.com","trackjs.com","trafficjunky.com","trafficfactory.com","tripadvisor.com","truste.com","twitch.tv","twitter.com","unbxd.com","upworthy.com","usertracking.com","veinteractive.com","verisign.com","versus.com","vft.com","vwcdn.com","webengage.com","webmasterprofi.com","webtrends.com","wemakeprice.com","wired.com","wpxyz.com","xaxis.com","xmlsocial.com","xonomy.com","yahoo.com","yimg.com","yotpo.com","youtube.com","zeotap.com","zscaler.com"];
+  const VIDEO_HOSTS = ["googlevideo.com","youtube.com","ytimg.com","vimeo.com","dailymotion.com","netflix.com","twitch.tv","facebook.com","instagram.com","tiktok.com","akamaihd.net","cloudfront.net","azureedge.net","fastly.net","jwpltx.com","vimeocdn.com","brightcove.com","brightcove.net"];
   function isAd(u) {{
     try {{
       const h = new URL(u, location.href).hostname.toLowerCase();
+      if (VIDEO_HOSTS.some((d) => h === d || h.endsWith("." + d))) return false;
       return AD_HOSTS.some((d) => h === d || h.endsWith("." + d));
     }} catch (_) {{ return false; }}
   }}
@@ -1125,6 +1132,8 @@ fn build_browser_init_js(port: u16, token: &str, shields: bool, home_url: Option
       const abs = u.toLowerCase().startsWith('magnet:?') ? u : new URL(u, location.href).toString();
       if (abs.startsWith("http://127.0.0.1:{port}/")) return;
       if (!/^(https?:\/\/|magnet:\?)/i.test(abs)) return;
+      // Never capture or interfere with video CDN segments (YouTube, Vimeo, etc.)
+      if (VIDEO_HOSTS.some((d) => abs.toLowerCase().includes(d))) return;
       if (abs.toLowerCase().startsWith('magnet:?') || /\.torrent(\?|$)/i.test(abs)) {{
         origFetchRef(DL_ENDPOINT + encodeURIComponent(abs) + hdrQuery()).catch(() => {{}});
         return;
