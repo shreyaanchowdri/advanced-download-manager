@@ -4093,6 +4093,12 @@ async fn browser_control(
                     Ok(())
                 }
             }
+            "desktop_on" => win
+                .eval("window.AdmBridge && window.AdmBridge.setDesktopMode(true)")
+                .map_err(|e| e.to_string()),
+            "desktop_off" => win
+                .eval("window.AdmBridge && window.AdmBridge.setDesktopMode(false)")
+                .map_err(|e| e.to_string()),
             _ => Ok(()),
         };
     }
@@ -4296,6 +4302,8 @@ pub fn run() {
                 tokio::sync::Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
             > = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
 
+            let initial_usage = Arc::new(tokio::sync::RwLock::new(load_data_usage(&data_dir)));
+
             if cfg!(target_os = "android") {
                 sync_android_bridge_file_with(
                     &data_dir,
@@ -4318,6 +4326,7 @@ pub fn run() {
                 let mediastore_exported_proc = data_dir.join("adm_mediastore_exported.processing");
                 let pending_intents_path = data_dir.join("adm_pending_intents.txt");
                 let pending_intents_proc = data_dir.join("adm_pending_intents.processing");
+                let usage_notify = Arc::clone(&initial_usage);
                 tauri::async_runtime::spawn(async move {
                     let mut known_completed = std::collections::HashSet::<String>::new();
                     let mut seeded_completed = false;
@@ -4325,11 +4334,17 @@ pub fn run() {
                     let mut seeded_torrents = false;
                     let mut completed_events: Vec<serde_json::Value> = Vec::new();
                     let mut was_wifi = true;
+                    let mut was_online = true;
+                    let mut last_recorded_bytes = HashMap::<String, u64>::new();
                     loop {
                         tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
 
                         let now_wifi = is_on_wifi(&data_dir_notify);
-                        if now_wifi && !was_wifi {
+                        let now_online =
+                            std::fs::read_to_string(data_dir_notify.join("adm_network_online.txt"))
+                                .map(|s| s.trim() != "offline")
+                                .unwrap_or(true);
+                        if (now_wifi && !was_wifi) || (now_online && !was_online) {
                             pump_download_queue(
                                 app_notify.clone(),
                                 Arc::clone(&engine_notify),
@@ -4341,6 +4356,8 @@ pub fn run() {
                             .await;
                         }
                         was_wifi = now_wifi;
+                        was_online = now_online;
+                        let mut loop_delta_bytes: u64 = 0;
 
                         // Drain MediaStore exported public paths back into SQLite
                         if tokio::fs::try_exists(&mediastore_exported_path)
@@ -4430,6 +4447,14 @@ pub fn run() {
                         let mut newly_completed_paths = Vec::<(String, String)>::new();
                         if let Ok(dls) = engine_notify.storage.list_downloads().await {
                             for d in dls {
+                                let prev =
+                                    last_recorded_bytes.insert(d.id.clone(), d.downloaded_bytes);
+                                if let Some(p) = prev {
+                                    if d.downloaded_bytes > p {
+                                        loop_delta_bytes =
+                                            loop_delta_bytes.saturating_add(d.downloaded_bytes - p);
+                                    }
+                                }
                                 if d.status == DownloadStatus::Completed {
                                     if !seeded_completed {
                                         known_completed.insert(d.id.clone());
@@ -4476,6 +4501,14 @@ pub fn run() {
                         }
                         if let Ok(ts) = torrents_notify.list_torrents().await {
                             for t in ts {
+                                let tor_key = format!("tor:{}", t.info_hash);
+                                let prev = last_recorded_bytes.insert(tor_key, t.downloaded_bytes);
+                                if let Some(p) = prev {
+                                    if t.downloaded_bytes > p {
+                                        loop_delta_bytes =
+                                            loop_delta_bytes.saturating_add(t.downloaded_bytes - p);
+                                    }
+                                }
                                 let s = t.status.to_ascii_lowercase();
                                 if s == "completed" {
                                     if !seeded_torrents {
@@ -4502,6 +4535,32 @@ pub fn run() {
                                 }
                             }
                             seeded_torrents = true;
+                        }
+                        if loop_delta_bytes > 0 {
+                            let mut guard = usage_notify.write().await;
+                            let (dk, mk) = current_day_month_keys();
+                            if guard.day_key != dk {
+                                guard.wifi_bytes_today = 0;
+                                guard.cellular_bytes_today = 0;
+                                guard.day_key = dk;
+                            }
+                            if guard.month_key != mk {
+                                guard.wifi_bytes_month = 0;
+                                guard.cellular_bytes_month = 0;
+                                guard.month_key = mk;
+                            }
+                            if now_wifi {
+                                guard.wifi_bytes_today =
+                                    guard.wifi_bytes_today.saturating_add(loop_delta_bytes);
+                                guard.wifi_bytes_month =
+                                    guard.wifi_bytes_month.saturating_add(loop_delta_bytes);
+                            } else {
+                                guard.cellular_bytes_today =
+                                    guard.cellular_bytes_today.saturating_add(loop_delta_bytes);
+                                guard.cellular_bytes_month =
+                                    guard.cellular_bytes_month.saturating_add(loop_delta_bytes);
+                            }
+                            save_data_usage(&data_dir_notify, &guard);
                         }
                         if completed_events.len() > 20 {
                             let drain_n = completed_events.len() - 20;
@@ -4555,7 +4614,6 @@ pub fn run() {
             }
 
             let initial_shields = adblock_cfg.shields_enabled;
-            let initial_usage = Arc::new(tokio::sync::RwLock::new(load_data_usage(&data_dir)));
             let handoff_token = format!(
                 "{:08x}",
                 std::time::SystemTime::now()

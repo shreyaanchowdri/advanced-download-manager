@@ -2493,8 +2493,10 @@ export default function App() {
                         onClick={() => {
                           const next = !desktopSite;
                           setDesktopSite(next);
+                          if (isTauri) {
+                            invoke('browser_control', { action: next ? 'desktop_on' : 'desktop_off' }).catch(() => {});
+                          }
                           showToast(next ? 'Desktop site UA enabled' : 'Mobile site UA enabled');
-                          if (browserUrl) navigateBrowser(browserUrl);
                         }}
                         className={`flex w-full items-center justify-between rounded-lg border px-3 py-2 ${
                           desktopSite ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300' : 'border-neutral-800 bg-neutral-950 text-neutral-300'
@@ -2668,6 +2670,34 @@ export default function App() {
                         Captured Files ({cleanedList.length})
                       </span>
                       <div className="flex items-center gap-2 text-[11px]">
+                        {selectedCapturedUrls.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const picked = visibleItems.filter((x) => selectedCapturedUrls.includes(x.url));
+                              if (picked.length === 1) {
+                                await openAddSheetFromCapture(picked[0]).catch((err) => setErrorMsg(String(err)));
+                              } else {
+                                for (const item of picked) {
+                                  await invoke('download_captured_item', {
+                                    url: item.url,
+                                    filename: item.filename || null,
+                                    kind: item.kind,
+                                    headers: item.headers || {},
+                                  }).catch(() => {});
+                                }
+                                setSelectedCapturedUrls([]);
+                                setShowCapturedDrawer(false);
+                                setView('transfers');
+                                await refreshDownloads();
+                                showToast(`Queued ${picked.length} items`);
+                              }
+                            }}
+                            className="rounded bg-emerald-600 px-2 py-0.5 font-semibold text-white hover:bg-emerald-500"
+                          >
+                            Download Selected ({selectedCapturedUrls.length})
+                          </button>
+                        )}
                         {visibleItems.length > 0 && (
                           <button
                             type="button"
@@ -2733,6 +2763,7 @@ export default function App() {
                             ['hls', 'dash'].includes(l.kind) && !/\.(mp4|mkv)$/i.test(l.filename || '')
                               ? `${(l.filename || 'stream').replace(/\.(m3u8|mpd)$/i, '')}.mp4`
                               : l.filename || l.url;
+                          const isChecked = selectedCapturedUrls.includes(l.url);
                           return (
                             <div
                               key={l.url}
@@ -2740,6 +2771,16 @@ export default function App() {
                                 isRec ? 'border-emerald-500/40' : 'border-neutral-800'
                               }`}
                             >
+                              <input
+                                type="checkbox"
+                                checked={isChecked}
+                                onChange={(e) =>
+                                  setSelectedCapturedUrls((prev) =>
+                                    e.target.checked ? [...prev, l.url] : prev.filter((u) => u !== l.url)
+                                  )
+                                }
+                                className="h-3.5 w-3.5 shrink-0 accent-emerald-500"
+                              />
                               <div className="min-w-0 flex-1">
                                 <div className="flex items-center gap-1.5">
                                   <span className="truncate font-medium text-neutral-100">{displayName}</span>

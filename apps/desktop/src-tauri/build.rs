@@ -1112,6 +1112,27 @@ class MainActivity : TauriActivity() {
     fun openFile(pathOrUri: String): Boolean {
       return openCompletedFile(pathOrUri)
     }
+
+    @JavascriptInterface
+    fun setDesktopMode(enabled: Boolean) {
+      mainHandler.post {
+        val wv = activeWebView ?: findWebView(window.decorView) ?: return@post
+        try {
+          val settings = wv.settings
+          if (enabled) {
+            settings.userAgentString = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            settings.useWideViewPort = true
+            settings.loadWithOverviewMode = true
+          } else {
+            settings.userAgentString = WebSettings.getDefaultUserAgent(this@MainActivity)
+          }
+          wv.reload()
+          Log.i(tag, "[browser] desktopMode=$enabled")
+        } catch (t: Throwable) {
+          Log.w(tag, "[browser] setDesktopMode error: ${t.message}")
+        }
+      }
+    }
   }
 
   private fun openCompletedFile(pathOrUri: String): Boolean {
