@@ -1242,7 +1242,7 @@ async fn push_captured_item(
     app: &AppHandle,
     item: CapturedMediaItem,
 ) {
-    let inserted = {
+    let (inserted, total) = {
         let mut guard = captured_items.lock().await;
         if let Some(existing) = guard.iter_mut().find(|x| x.url == item.url) {
             if !item.headers.is_empty() && existing.headers.is_empty() {
@@ -1254,16 +1254,20 @@ async fn push_captured_item(
             if existing.quality.is_none() && item.quality.is_some() {
                 existing.quality = item.quality.clone();
             }
-            false
+            (false, guard.len())
         } else {
             guard.insert(0, item.clone());
             if guard.len() > 100 {
                 guard.truncate(100);
             }
-            true
+            (true, guard.len())
         }
     };
     if inserted {
+        eprintln!(
+            "[capture] emitted {:?} {} (total={})",
+            item.kind, item.url, total
+        );
         let _ = app.emit("browser-media-captured", item);
     }
 }
@@ -1876,10 +1880,31 @@ fn build_browser_init_js(
     }}
   }}
   const NON_MEDIA_EXT_RE = /\.(js|mjs|css|png|jpe?g|gif|svg|webp|ico|woff2?|ttf|eot|otf|json|html?|xml|wasm)(\?|$)/i;
-  function addCapturedItem(abs, force) {{
-    if (!force && !isMediaUrl(abs)) return;
-    if (force && NON_MEDIA_EXT_RE.test(abs)) return;
+  function addCapturedItem(abs, force, meta) {{
+    if (!meta) {{
+      if (!force && !isMediaUrl(abs)) return;
+      if (force && NON_MEDIA_EXT_RE.test(abs)) return;
+    }}
     const info = normalizeAndDescribe(abs);
+    if (meta && typeof meta === 'object') {{
+      const k = String(meta.kind || '').toLowerCase();
+      let icon = '⬇ ';
+      if (k === 'hls' || k === 'dash' || k === 'video') icon = '🎬 ';
+      else if (k === 'audio') icon = '🔊 ';
+      else if (k === 'subtitle') icon = '📝 ';
+      else if (k === 'document') icon = '📄 ';
+      else if (k === 'archive') icon = '📦 ';
+      else if (info.isTorrent) icon = '🧲 ';
+      const fname = meta.filename || info.filename || '';
+      const q = meta.quality ? ' · ' + meta.quality : '';
+      const sz = meta.sizeBytes ? ' · ' + (meta.sizeBytes >= 1048576 ? (meta.sizeBytes / 1048576).toFixed(1) + ' MB' : Math.round(meta.sizeBytes / 1024) + ' KB') : '';
+      if (fname) {{
+        info.filename = fname;
+        info.label = icon + fname + q + sz;
+      }} else if (q || sz) {{
+        info.label = info.label + q + sz;
+      }}
+    }}
     if (seen.has(info.key)) return;
     seen.add(info.key);
     captured.unshift(info);
@@ -1922,8 +1947,8 @@ fn build_browser_init_js(
   if (window === window.top) {{
     window.addEventListener('message', (e) => {{
       try {{
-        if (!e || !e.source || e.origin === 'null') return;
-        if (e.data && e.data.__admCapture === true && typeof e.data.url === 'string') {{
+        if (!e || !e.source) return;
+        if (e.data && e.data.__admCapture === true && typeof e.data.url === 'string' && /^https?:\/\//i.test(e.data.url)) {{
           report(e.data.url, true, true);
         }}
       }} catch (_) {{}}
@@ -2173,7 +2198,7 @@ fn build_browser_init_js(
       .then((r) => r.ok ? r.json() : [])
       .then((items) => {{
         if (Array.isArray(items)) {{
-          items.forEach((it) => it && it.url && addCapturedItem(it.url, true));
+          items.forEach((it) => it && it.url && addCapturedItem(it.url, true, it));
           if (onCountChange) onCountChange();
         }}
       }})
@@ -2336,7 +2361,7 @@ fn build_browser_init_js(
       syncFromBridge();
       if (shadow.activeElement !== u) u.value = location.href;
       if (onCountChange) onCountChange();
-    }}, 3000);
+    }}, 1500);
     document.documentElement.appendChild(host);
   }}
   let mutTimer = null;

@@ -366,14 +366,18 @@ class DownloadForegroundService : Service() {
 
     let main_act_path = java_dir.join("MainActivity.kt");
     if main_act_path.exists() {
-        let act_code = r#"package com.adm.desktop
+        let act_code = r##"package com.adm.desktop
 
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.net.Uri
 import android.net.http.SslError
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -394,12 +398,16 @@ import java.io.ByteArrayInputStream
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.Collections
 import java.util.concurrent.Executors
 
 class MainActivity : TauriActivity() {
+  private val tag = "ADMCapture"
   private val captureExecutor = Executors.newSingleThreadExecutor()
+  private val sniffExecutor = Executors.newFixedThreadPool(4)
+  private val mainHandler = Handler(Looper.getMainLooper())
   private val seenMedia = Collections.synchronizedSet(HashSet<String>())
   @Volatile private var bridgePort: Int = 0
   @Volatile private var bridgeToken: String = ""
@@ -410,6 +418,8 @@ class MainActivity : TauriActivity() {
   @Volatile private var allowlist: Set<String> = emptySet()
   @Volatile private var currentPageHost: String = ""
   @Volatile private var lastBridgeLoadMs: Long = 0L
+  @Volatile private var manifestCapturedOnPage: Boolean = false
+  private var attachAttempts: Int = 0
   private var pickedFolder: String = ""
 
   override fun onCreate(savedInstanceState: Bundle?) {
@@ -435,7 +445,7 @@ class MainActivity : TauriActivity() {
         }
         ViewCompat.requestApplyInsets(contentView)
       }
-      installCaptureWebViewClient()
+      scheduleAttachCheck()
     }
     if (Build.VERSION.SDK_INT >= 33) {
       try {
@@ -455,6 +465,27 @@ class MainActivity : TauriActivity() {
         startService(svcIntent)
       }
     } catch (_: Exception) {
+    }
+  }
+
+  override fun onResume() {
+    super.onResume()
+    installCaptureWebViewClient()
+  }
+
+  override fun onWindowFocusChanged(hasFocus: Boolean) {
+    super.onWindowFocusChanged(hasFocus)
+    if (hasFocus) {
+      installCaptureWebViewClient()
+    }
+  }
+
+  private fun scheduleAttachCheck() {
+    installCaptureWebViewClient()
+    val wv = findWebView(window.decorView)
+    if ((wv == null || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && wv.webViewClient !is AdmCaptureWebViewClient)) && attachAttempts < 30) {
+      attachAttempts += 1
+      mainHandler.postDelayed({ scheduleAttachCheck() }, 300)
     }
   }
 
@@ -557,13 +588,19 @@ class MainActivity : TauriActivity() {
     }
   }
 
-  private fun looksLikeMediaUrl(url: String): Boolean {
+  private fun shortUrl(url: String): String {
+    return try {
+      val u = URL(url)
+      val p = if (u.path.length > 64) u.path.substring(0, 64) + "..." else u.path
+      "${u.host}$p"
+    } catch (_: Exception) {
+      if (url.length > 80) url.substring(0, 80) + "..." else url
+    }
+  }
+
+  private fun hasMediaExtension(url: String): Boolean {
     val low = url.lowercase()
-    if (!low.startsWith("http://") && !low.startsWith("https://")) return false
-    if (low.contains("127.0.0.1") || low.contains("tauri.localhost")) return false
-    if (Regex("\\.(js|mjs|css|png|jpe?g|gif|svg|webp|ico|woff2?|ttf|eot|otf|ts|m4s|wasm)(\\?|$)").containsMatchIn(low)) return false
-    if (Regex("(preview|thumb|thumbnail|teaser|ad_clip|vast|vmap)").containsMatchIn(low)) return false
-    return Regex("\\.(m3u8|mpd|mp4|webm|mkv|mov|avi|m4v|mp3|m4a|aac|flac|wav|ogg|opus|vtt|srt|ass|ssa|pdf|doc|docx|ppt|pptx|xls|xlsx|epub|zip|rar|7z|tar\\.gz|tgz|iso|exe|msi|apk|torrent)(\\?|$)").containsMatchIn(low) ||
+    return Regex("\\.(m3u8|mpd|ism/manifest|f4m|mp4|m4v|webm|mkv|mov|avi|flv|3gp|mp3|m4a|aac|flac|wav|ogg|opus|vtt|srt|ass|ssa|pdf|doc|docx|ppt|pptx|xls|xlsx|epub|zip|rar|7z|tar\\.gz|tgz|iso|exe|msi|apk|torrent)(\\?|$)").containsMatchIn(low) ||
       low.contains("/videoplayback") ||
       low.contains("/api/timedtext") ||
       low.contains("mime=video") ||
@@ -574,14 +611,77 @@ class MainActivity : TauriActivity() {
       low.contains(".mpd")
   }
 
+  private fun looksLikeMediaUrl(url: String): Boolean {
+    val low = url.lowercase()
+    if (!low.startsWith("http://") && !low.startsWith("https://")) return false
+    if (low.contains("127.0.0.1") || low.contains("tauri.localhost")) return false
+    if (Regex("\\.(css|woff2?|ttf|eot|otf|svg|ico|gif|wasm)(\\?|$)").containsMatchIn(low)) return false
+    if (Regex("\\.(ts|m4s|m4f)(\\?|$)").containsMatchIn(low)) {
+      if (manifestCapturedOnPage) return false
+      return false
+    }
+    if (Regex("(preview|thumb|thumbnail|teaser|ad_clip|vast|vmap)").containsMatchIn(low)) return false
+    if (hasMediaExtension(low)) return true
+    try {
+      val parsed = Uri.parse(url)
+      for (key in parsed.queryParameterNames) {
+        if (key.lowercase() in setOf("url", "file", "src", "stream", "link")) {
+          val rawVal = parsed.getQueryParameter(key) ?: continue
+          val decoded = try { URLDecoder.decode(rawVal, "UTF-8") } catch (_: Exception) { rawVal }
+          if (hasMediaExtension(decoded)) return true
+        }
+      }
+    } catch (_: Exception) {
+    }
+    return false
+  }
+
   private fun isExtensionlessProbeCandidate(url: String, accept: String?): Boolean {
     val low = url.lowercase()
     if (!low.startsWith("http://") && !low.startsWith("https://")) return false
     if (low.contains("127.0.0.1") || low.contains("tauri.localhost")) return false
-    if (Regex("\\.(js|mjs|css|png|jpe?g|gif|svg|webp|ico|woff2?|ttf|eot|otf|html?|xml|json|wasm)(\\?|$)").containsMatchIn(low)) return false
+    if (Regex("\\.(css|woff2?|ttf|eot|otf|svg|ico|gif|wasm|ts|m4s|m4f)(\\?|$)").containsMatchIn(low)) return false
+    if (Regex("(preview|thumb|thumbnail|teaser|ad_clip|vast|vmap)").containsMatchIn(low)) return false
     val acc = accept?.lowercase() ?: ""
     if (acc.contains("video/") || acc.contains("audio/") || acc.contains("mpegurl") || acc.contains("dash+xml")) return true
-    return low.contains("stream") || low.contains("playlist") || low.contains("manifest") || low.contains("video")
+    val hasStreamHint = low.contains("m3u8") ||
+      low.contains("mpd") ||
+      low.contains("playlist") ||
+      low.contains("master") ||
+      low.contains("manifest") ||
+      low.contains("chunklist") ||
+      low.contains("hls") ||
+      low.contains("dash") ||
+      low.contains("stream") ||
+      low.contains("proxy") ||
+      low.contains("worker") ||
+      low.contains("videoplayback") ||
+      low.contains("/index")
+    if (!hasStreamHint) return false
+    // Allow extensionless OR disguised extensions (.txt, .bin, .js, .json, .png, .jpg, .html) when streaming hints exist
+    val pathPart = low.substringBefore('?')
+    val lastSeg = pathPart.substringAfterLast('/')
+    if (!lastSeg.contains('.')) return true
+    return Regex("\\.(txt|bin|js|json|png|jpe?g|html?|php|aspx?)(\\?|$)").containsMatchIn(pathPart)
+  }
+
+  private fun extractBestHlsQuality(body: String): String? {
+    var bestH = 0
+    val m = Regex("RESOLUTION=\\d+x(\\d+)", RegexOption.IGNORE_CASE).findAll(body)
+    for (hit in m) {
+      val h = hit.groupValues.getOrNull(1)?.toIntOrNull() ?: 0
+      if (h > bestH) bestH = h
+    }
+    return if (bestH > 0) "${bestH}p" else null
+  }
+
+  private fun parseContentRangeTotal(cr: String?): Long? {
+    if (cr.isNullOrEmpty()) return null
+    val slash = cr.lastIndexOf('/')
+    if (slash < 0 || slash + 1 >= cr.length) return null
+    val tail = cr.substring(slash + 1).trim()
+    if (tail == "*") return null
+    return tail.toLongOrNull()
   }
 
   private fun sendToBridge(
@@ -590,7 +690,9 @@ class MainActivity : TauriActivity() {
     origin: String?,
     ua: String?,
     cookie: String?,
-    ct: String? = null
+    ct: String? = null,
+    sizeBytes: Long? = null,
+    quality: String? = null
   ) {
     val info = loadBridgeInfo() ?: return
     try {
@@ -605,18 +707,23 @@ class MainActivity : TauriActivity() {
       if (!ua.isNullOrEmpty()) sb.append("&ua=").append(URLEncoder.encode(ua, "UTF-8"))
       if (!cookie.isNullOrEmpty() && cookie.length <= 2048) sb.append("&cookie=").append(URLEncoder.encode(cookie, "UTF-8"))
       if (!ct.isNullOrEmpty()) sb.append("&ct=").append(URLEncoder.encode(ct, "UTF-8"))
+      if (sizeBytes != null && sizeBytes > 0) sb.append("&size=").append(sizeBytes)
+      if (!quality.isNullOrEmpty()) sb.append("&quality=").append(URLEncoder.encode(quality, "UTF-8"))
       val conn = URL(sb.toString()).openConnection() as HttpURLConnection
       conn.connectTimeout = 1500
       conn.readTimeout = 1500
       conn.requestMethod = "GET"
-      conn.responseCode
+      val code = conn.responseCode
       conn.disconnect()
-    } catch (_: Exception) {
+      Log.i(tag, "[capture] emitted to bridge (${shortUrl(url)}) status=$code ct=${ct ?: "-"}")
+    } catch (e: Exception) {
+      Log.w(tag, "[capture] bridge send failed: ${e.message}")
     }
   }
 
   private fun forwardMediaUrl(
     url: String,
+    isMainFrame: Boolean,
     referer: String?,
     origin: String?,
     ua: String?,
@@ -631,26 +738,81 @@ class MainActivity : TauriActivity() {
       if (seenMedia.size > 500) seenMedia.clear()
       seenMedia.add(url)
     }
-    captureExecutor.execute {
-      if (direct) {
-        sendToBridge(url, referer, origin, ua, cookie)
-        return@execute
+    Log.i(tag, "[capture] candidate matched (${if (direct) "ext" else "sniff"}) mainFrame=$isMainFrame ${shortUrl(url)}")
+    if (direct) {
+      val low = url.lowercase()
+      if (low.contains(".m3u8") || low.contains(".mpd")) {
+        manifestCapturedOnPage = true
       }
+      captureExecutor.execute {
+        sendToBridge(url, referer, origin, ua, cookie)
+      }
+      return
+    }
+    sniffExecutor.execute {
+      var conn: HttpURLConnection? = null
       try {
-        val head = URL(url).openConnection() as HttpURLConnection
-        head.requestMethod = "HEAD"
-        head.connectTimeout = 1500
-        head.readTimeout = 1500
-        if (!referer.isNullOrEmpty()) head.setRequestProperty("Referer", referer)
-        if (!origin.isNullOrEmpty()) head.setRequestProperty("Origin", origin)
-        if (!ua.isNullOrEmpty()) head.setRequestProperty("User-Agent", ua)
-        if (!cookie.isNullOrEmpty()) head.setRequestProperty("Cookie", cookie)
-        val ct = head.contentType?.lowercase() ?: ""
-        head.disconnect()
-        if (ct.startsWith("video/") || ct.startsWith("audio/") || ct.contains("mpegurl") || ct.contains("dash+xml") || ct.contains("application/pdf")) {
-          sendToBridge(url, referer, origin, ua, cookie, ct)
+        conn = (URL(url).openConnection() as HttpURLConnection).apply {
+          requestMethod = "GET"
+          instanceFollowRedirects = true
+          connectTimeout = 2500
+          readTimeout = 2500
+          setRequestProperty("Range", "bytes=0-2047")
+          if (!referer.isNullOrEmpty()) setRequestProperty("Referer", referer)
+          if (!origin.isNullOrEmpty()) setRequestProperty("Origin", origin)
+          if (!ua.isNullOrEmpty()) setRequestProperty("User-Agent", ua)
+          if (!cookie.isNullOrEmpty()) setRequestProperty("Cookie", cookie)
         }
-      } catch (_: Exception) {
+        val status = conn.responseCode
+        if (status !in 200..299) {
+          Log.i(tag, "[capture] sniff reject status=$status ${shortUrl(url)}")
+          return@execute
+        }
+        val ct = (conn.contentType ?: "").lowercase()
+        val totalSize = parseContentRangeTotal(conn.getHeaderField("Content-Range"))
+          ?: conn.getHeaderField("Content-Length")?.toLongOrNull()
+        val buf = ByteArray(2048)
+        var readTotal = 0
+        try {
+          conn.inputStream?.use { inp ->
+            while (readTotal < buf.size) {
+              val n = inp.read(buf, readTotal, buf.size - readTotal)
+              if (n <= 0) break
+              readTotal += n
+            }
+          }
+        } catch (_: Exception) {
+        }
+        val headText = if (readTotal > 0) String(buf, 0, readTotal, Charsets.UTF_8) else ""
+        val trimmedHead = headText.trimStart()
+        val isHls = ct.contains("mpegurl") || trimmedHead.startsWith("#EXTM3U")
+        val isDash = ct.contains("dash+xml") || trimmedHead.startsWith("<MPD") || trimmedHead.contains("<MPD")
+        val isVideo = ct.startsWith("video/")
+        val isAudio = ct.startsWith("audio/")
+        val isPdf = ct.contains("application/pdf")
+
+        if (isVideo && !isHls && !isDash && totalSize != null && totalSize in 1 until 100_000L) {
+          Log.i(tag, "[capture] sniff reject small video (${totalSize}B) ${shortUrl(url)}")
+          return@execute
+        }
+
+        if (isHls || isDash || isVideo || isAudio || isPdf) {
+          if (isHls || isDash) manifestCapturedOnPage = true
+          val effectiveCt = when {
+            isHls && !ct.contains("mpegurl") -> "application/vnd.apple.mpegurl"
+            isDash && !ct.contains("dash+xml") -> "application/dash+xml"
+            else -> ct
+          }
+          val quality = if (isHls) extractBestHlsQuality(headText) else null
+          Log.i(tag, "[capture] sniff hit ct=$effectiveCt size=${totalSize ?: -1} q=${quality ?: "-"} ${shortUrl(url)}")
+          sendToBridge(url, referer, origin, ua, cookie, effectiveCt, totalSize, quality)
+        } else {
+          Log.i(tag, "[capture] sniff reject non-media ct=$ct ${shortUrl(url)}")
+        }
+      } catch (e: Exception) {
+        Log.i(tag, "[capture] sniff error=${e.message} ${shortUrl(url)}")
+      } finally {
+        try { conn?.disconnect() } catch (_: Exception) {}
       }
     }
   }
@@ -673,15 +835,12 @@ class MainActivity : TauriActivity() {
     }
   }
 
-  private fun installCaptureWebViewClient() {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-    loadBridgeInfo(true)
-    val wv = findWebView(window.decorView) ?: return
-    val orig = wv.webViewClient
-    wv.webViewClient = object : WebViewClient() {
-      override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
-        if (request != null) {
-          val u = request.url?.toString() ?: ""
+  private inner class AdmCaptureWebViewClient(private val orig: WebViewClient) : WebViewClient() {
+    override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+      if (request != null) {
+        val u = request.url?.toString() ?: ""
+        val low = u.lowercase()
+        if (low.startsWith("http://") || low.startsWith("https://")) {
           if (!request.isForMainFrame && isAdUrl(u)) {
             reportShieldBlocked()
             return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
@@ -690,6 +849,7 @@ class MainActivity : TauriActivity() {
           val reqCookie = hdrs?.get("Cookie") ?: try { CookieManager.getInstance()?.getCookie(u) } catch (_: Exception) { null }
           forwardMediaUrl(
             u,
+            request.isForMainFrame,
             hdrs?.get("Referer"),
             hdrs?.get("Origin"),
             hdrs?.get("User-Agent"),
@@ -697,50 +857,62 @@ class MainActivity : TauriActivity() {
             hdrs?.get("Accept")
           )
         }
-        return orig.shouldInterceptRequest(view, request)
       }
-
-      override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-        return orig.shouldOverrideUrlLoading(view, request)
-      }
-
-      @Suppress("DEPRECATION")
-      override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
-        return orig.shouldOverrideUrlLoading(view, url)
-      }
-
-      override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-        loadBridgeInfo(true)
-        try {
-          if (url != null && (url.startsWith("http://") || url.startsWith("https://"))) {
-            currentPageHost = URL(url).host.lowercase()
-          }
-        } catch (_: Exception) {
-        }
-        applyIncognitoMode(view)
-        orig.onPageStarted(view, url, favicon)
-      }
-
-      override fun onPageFinished(view: WebView?, url: String?) {
-        orig.onPageFinished(view, url)
-      }
-
-      override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
-        orig.onReceivedError(view, request, error)
-      }
-
-      override fun onReceivedHttpError(view: WebView?, request: WebResourceRequest?, errorResponse: WebResourceResponse?) {
-        orig.onReceivedHttpError(view, request, errorResponse)
-      }
-
-      override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
-        orig.onReceivedSslError(view, handler, error)
-      }
-
-      override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
-        orig.doUpdateVisitedHistory(view, url, isReload)
-      }
+      return orig.shouldInterceptRequest(view, request)
     }
+
+    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+      return orig.shouldOverrideUrlLoading(view, request)
+    }
+
+    @Suppress("DEPRECATION")
+    override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
+      return orig.shouldOverrideUrlLoading(view, url)
+    }
+
+    override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+      loadBridgeInfo(true)
+      manifestCapturedOnPage = false
+      synchronized(seenMedia) { seenMedia.clear() }
+      try {
+        if (url != null && (url.startsWith("http://") || url.startsWith("https://"))) {
+          currentPageHost = URL(url).host.lowercase()
+        }
+      } catch (_: Exception) {
+      }
+      applyIncognitoMode(view)
+      orig.onPageStarted(view, url, favicon)
+    }
+
+    override fun onPageFinished(view: WebView?, url: String?) {
+      orig.onPageFinished(view, url)
+    }
+
+    override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
+      orig.onReceivedError(view, request, error)
+    }
+
+    override fun onReceivedHttpError(view: WebView?, request: WebResourceRequest?, errorResponse: WebResourceResponse?) {
+      orig.onReceivedHttpError(view, request, errorResponse)
+    }
+
+    override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
+      orig.onReceivedSslError(view, handler, error)
+    }
+
+    override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+      orig.doUpdateVisitedHistory(view, url, isReload)
+    }
+  }
+
+  private fun installCaptureWebViewClient() {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+    loadBridgeInfo(true)
+    val wv = findWebView(window.decorView) ?: return
+    val orig = wv.webViewClient
+    if (orig is AdmCaptureWebViewClient) return
+    wv.webViewClient = AdmCaptureWebViewClient(orig)
+    Log.i(tag, "[capture] shouldInterceptRequest attached to WebView (${wv.javaClass.simpleName})")
   }
 
   override fun onNewIntent(intent: Intent) {
@@ -780,7 +952,7 @@ class MainActivity : TauriActivity() {
     }
   }
 }
-"#;
+"##;
         let _ = std::fs::write(&main_act_path, act_code);
     }
 }

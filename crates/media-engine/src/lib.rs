@@ -132,10 +132,18 @@ pub fn classify_url(url: &str, content_type: Option<&str>) -> MediaKind {
     let lower = lower_full.split('?').next().unwrap_or(&lower_full);
     let ct = content_type.unwrap_or("").to_lowercase();
 
-    if lower.ends_with(".m3u8") || ct.contains("mpegurl") {
+    if lower.ends_with(".m3u8")
+        || lower.ends_with(".ism/manifest")
+        || ct.contains("mpegurl")
+        || lower_full.contains(".m3u8")
+    {
         return MediaKind::Hls;
     }
-    if lower.ends_with(".mpd") || ct.contains("dash+xml") {
+    if lower.ends_with(".mpd")
+        || lower.ends_with(".f4m")
+        || ct.contains("dash+xml")
+        || lower_full.contains(".mpd")
+    {
         return MediaKind::Dash;
     }
     if lower.ends_with(".vtt")
@@ -181,6 +189,8 @@ pub fn classify_url(url: &str, content_type: Option<&str>) -> MediaKind {
         || lower.ends_with(".mov")
         || lower.ends_with(".avi")
         || lower.ends_with(".m4v")
+        || lower.ends_with(".flv")
+        || lower.ends_with(".3gp")
         || ct.starts_with("video/")
     {
         return MediaKind::DirectVideo;
@@ -207,6 +217,19 @@ pub fn classify_url(url: &str, content_type: Option<&str>) -> MediaKind {
     }
     if lower_full.contains("mime=audio") || lower_full.contains("mime%3daudio") {
         return MediaKind::DirectAudio;
+    }
+    if let Ok(parsed) = Url::parse(url) {
+        for (k, v) in parsed.query_pairs() {
+            if matches!(k.as_ref(), "url" | "file" | "src" | "stream" | "link") {
+                let inner = v.trim();
+                if inner.starts_with("http://") || inner.starts_with("https://") {
+                    let inner_kind = classify_url(inner, None);
+                    if inner_kind != MediaKind::Unknown {
+                        return inner_kind;
+                    }
+                }
+            }
+        }
     }
     MediaKind::Unknown
 }
