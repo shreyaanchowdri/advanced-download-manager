@@ -91,12 +91,12 @@ impl TorrentEngine {
             .get_or_try_init(|| async {
                 let dir = self.output_dir.read().await.clone();
                 let _ = tokio::fs::create_dir_all(&dir).await;
-                let make_opts = |dht| {
-                    let listen = ListenerOptions {
+                let make_opts = |dht, use_listener: bool, fastresume: bool| {
+                    let listen = use_listener.then(|| ListenerOptions {
                         mode: ListenerMode::TcpAndUtp,
                         enable_upnp_port_forwarding: !cfg!(target_os = "android"),
                         ..Default::default()
-                    };
+                    });
                     let connect = ConnectionOptions {
                         enable_tcp: true,
                         peer_opts: Some(PeerConnectionOptions {
@@ -112,8 +112,8 @@ impl TorrentEngine {
                         .collect();
                     SessionOptions {
                         dht,
-                        fastresume: true,
-                        listen: Some(listen),
+                        fastresume,
+                        listen,
                         connect: Some(connect),
                         trackers,
                         peer_limit: Some(300),
@@ -124,23 +124,34 @@ impl TorrentEngine {
                 };
                 // On Android, use in-memory DHT (no persistent state file) to avoid
                 // "error initializing persistent DHT" from storage permission issues or
-                // corrupted DHT state files. Fall back to DHT disabled if that also fails.
-                let dht_config = if cfg!(target_os = "android") {
-                    Some(DhtSessionConfig {
-                        persistence: None,
-                        ..Default::default()
-                    })
-                } else {
-                    Some(DhtSessionConfig::default())
-                };
-                match Session::new_with_opts(dir.clone(), make_opts(dht_config)).await {
-                    Ok(s) => Ok(s),
-                    Err(e) if cfg!(target_os = "android") => {
-                        Session::new_with_opts(dir, make_opts(None))
-                            .await
-                            .map_err(|e2| TorrentError::Session(format!("{e}; fallback: {e2}")))
+                // corrupted DHT state files.
+                let make_dht = || {
+                    if cfg!(target_os = "android") {
+                        Some(DhtSessionConfig {
+                            persistence: None,
+                            ..Default::default()
+                        })
+                    } else {
+                        Some(DhtSessionConfig::default())
                     }
-                    Err(e) => Err(TorrentError::Session(e.to_string())),
+                };
+                match Session::new_with_opts(dir.clone(), make_opts(make_dht(), true, true)).await {
+                    Ok(s) => Ok(s),
+                    Err(e1) => match Session::new_with_opts(
+                        dir.clone(),
+                        make_opts(make_dht(), false, true),
+                    )
+                    .await
+                    {
+                        Ok(s) => Ok(s),
+                        Err(e2) => Session::new_with_opts(dir, make_opts(None, false, false))
+                            .await
+                            .map_err(|e3| {
+                                TorrentError::Session(format!(
+                                    "{e1}; no-listener: {e2}; minimal: {e3}"
+                                ))
+                            }),
+                    },
                 }
             })
             .await
@@ -159,16 +170,20 @@ impl TorrentEngine {
         let session = self.get_session().await?;
         let cleaned = normalize_torrent_source(source);
 
+        let fallback_dir = self.output_dir.read().await.clone();
         let target_dir = match custom_dir.map(str::trim).filter(|s| !s.is_empty()) {
             Some(d) => {
                 let p = PathBuf::from(d);
-                let _ = tokio::fs::create_dir_all(&p).await;
-                Some(p.to_string_lossy().to_string())
+                if tokio::fs::create_dir_all(&p).await.is_ok() {
+                    Some(p.to_string_lossy().to_string())
+                } else {
+                    let _ = tokio::fs::create_dir_all(&fallback_dir).await;
+                    Some(fallback_dir.to_string_lossy().to_string())
+                }
             }
             None => {
-                let p = self.output_dir.read().await.clone();
-                let _ = tokio::fs::create_dir_all(&p).await;
-                Some(p.to_string_lossy().to_string())
+                let _ = tokio::fs::create_dir_all(&fallback_dir).await;
+                Some(fallback_dir.to_string_lossy().to_string())
             }
         };
 
@@ -191,7 +206,7 @@ impl TorrentEngine {
         )
         .await
         .map_err(|_| {
-            TorrentError::Session("Timed out after 90s waiting for torrent metadata/peers".into())
+            TorrentError::Session("Timed out after 180s waiting for torrent metadata/peers".into())
         })?
         .map_err(|e| TorrentError::Session(e.to_string()))?;
 
