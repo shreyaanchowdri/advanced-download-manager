@@ -886,7 +886,7 @@ async fn get_torrent_details(
             name,
             info_hash: String::new(),
             source: None,
-            output_folder: state.default_dest.to_string_lossy().to_string(),
+            output_folder: state.default_dest.clone(),
             status: "initializing".into(),
             error: None,
             finished: false,
@@ -1205,7 +1205,7 @@ async fn download_captured_item(
 ) -> Result<String, String> {
     let low = url.to_lowercase();
     if low.starts_with("magnet:?") || low.ends_with(".torrent") || low.contains(".torrent?") {
-        add_torrent(app, state, url).await?;
+        add_torrent(app, state, url, None).await?;
         return Ok("torrent".into());
     }
     let resolved_kind = kind.unwrap_or_else(|| media_engine::classify_url(&url, None));
@@ -2425,7 +2425,7 @@ async fn open_live_browser(
     bounds: Option<BrowserBounds>,
 ) -> Result<(), String> {
     if url.trim().to_ascii_lowercase().starts_with("magnet:?") {
-        add_torrent(app, state, url.trim().to_string()).await?;
+        add_torrent(app, state, url.trim().to_string(), None).await?;
         return Ok(());
     }
     let target = resolve_search_or_url(&url, "https://www.google.com/search?q=");
