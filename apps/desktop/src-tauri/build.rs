@@ -396,12 +396,16 @@ import androidx.core.view.WindowInsetsControllerCompat
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.Collections
+import java.util.LinkedHashMap
 import java.util.concurrent.Executors
+import java.util.zip.GZIPInputStream
+import java.util.zip.InflaterInputStream
 
 class MainActivity : TauriActivity() {
   private val tag = "ADMCapture"
@@ -409,6 +413,12 @@ class MainActivity : TauriActivity() {
   private val sniffExecutor = Executors.newFixedThreadPool(4)
   private val mainHandler = Handler(Looper.getMainLooper())
   private val seenMedia = Collections.synchronizedSet(HashSet<String>())
+  private val sniffCache = object : LinkedHashMap<String, Long>(256, 0.75f, true) {
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean = size > 500
+  }
+  private val negativeSegmentPrefixes = object : LinkedHashMap<String, Long>(64, 0.75f, true) {
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean = size > 128
+  }
   @Volatile private var bridgePort: Int = 0
   @Volatile private var bridgeToken: String = ""
   @Volatile private var shieldsEnabled: Boolean = true
@@ -741,6 +751,89 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  private fun readStreamUpTo(inp: InputStream?, maxBytes: Int): ByteArray {
+    if (inp == null) return ByteArray(0)
+    val buf = ByteArray(maxBytes)
+    var readTotal = 0
+    try {
+      while (readTotal < buf.size) {
+        val n = inp.read(buf, readTotal, buf.size - readTotal)
+        if (n <= 0) break
+        readTotal += n
+      }
+    } catch (_: Exception) {
+    }
+    return if (readTotal == buf.size) buf else buf.copyOf(readTotal)
+  }
+
+  private fun readSniffBody(conn: HttpURLConnection, ce: String): ByteArray {
+    val raw = try { conn.inputStream?.use { readStreamUpTo(it, 4096) } ?: ByteArray(0) } catch (_: Exception) { ByteArray(0) }
+    if (raw.isEmpty()) return raw
+    val isGzipMagic = raw.size >= 2 && raw[0] == 0x1f.toByte() && raw[1] == 0x8b.toByte()
+    if (ce.contains("gzip") || isGzipMagic) {
+      return try {
+        GZIPInputStream(ByteArrayInputStream(raw)).use { readStreamUpTo(it, 4096) }
+      } catch (_: Exception) {
+        raw
+      }
+    }
+    if (ce.contains("deflate")) {
+      return try {
+        InflaterInputStream(ByteArrayInputStream(raw)).use { readStreamUpTo(it, 4096) }
+      } catch (_: Exception) {
+        raw
+      }
+    }
+    return raw
+  }
+
+  private fun formatHeadPreview(bytes: ByteArray): String {
+    val limit = minOf(bytes.size, 16)
+    if (limit == 0) return "-"
+    val sb = StringBuilder(limit * 2)
+    for (i in 0 until limit) {
+      val b = bytes[i].toInt() and 0xFF
+      if (b in 0x20..0x7E && b != 0x5C) {
+        sb.append(b.toChar())
+      } else {
+        sb.append(String.format("\\x%02x", b))
+      }
+    }
+    return sb.toString()
+  }
+
+  private fun openSniffConnection(
+    url: String,
+    useRange: Boolean,
+    referer: String?,
+    origin: String?,
+    ua: String?,
+    cookie: String?
+  ): HttpURLConnection {
+    return (URL(url).openConnection() as HttpURLConnection).apply {
+      requestMethod = "GET"
+      instanceFollowRedirects = true
+      connectTimeout = 2500
+      readTimeout = 2500
+      setRequestProperty("Accept-Encoding", "identity")
+      if (useRange) setRequestProperty("Range", "bytes=0-2047")
+      if (!referer.isNullOrEmpty()) setRequestProperty("Referer", referer)
+      if (!origin.isNullOrEmpty()) setRequestProperty("Origin", origin)
+      if (!ua.isNullOrEmpty()) setRequestProperty("User-Agent", ua)
+      if (!cookie.isNullOrEmpty()) setRequestProperty("Cookie", cookie)
+    }
+  }
+
+  private fun recordNegativeSegmentIfNeeded(lowUrl: String) {
+    val idx = lowUrl.indexOf("/segment")
+    if (idx >= 0) {
+      val prefix = lowUrl.substring(0, idx + 8)
+      synchronized(negativeSegmentPrefixes) {
+        negativeSegmentPrefixes[prefix] = System.currentTimeMillis()
+      }
+    }
+  }
+
   private fun forwardMediaUrl(
     url: String,
     isMainFrame: Boolean,
@@ -753,6 +846,23 @@ class MainActivity : TauriActivity() {
     val direct = looksLikeMediaUrl(url)
     val probe = !direct && isExtensionlessProbeCandidate(url, accept)
     if (!direct && !probe) return
+    val lowUrl = url.lowercase()
+    val now = System.currentTimeMillis()
+    if (!direct) {
+      val segIdx = lowUrl.indexOf("/segment")
+      if (segIdx >= 0) {
+        val prefix = lowUrl.substring(0, segIdx + 8)
+        synchronized(negativeSegmentPrefixes) {
+          val ts = negativeSegmentPrefixes[prefix]
+          if (ts != null && (now - ts) < 60_000L) return
+        }
+      }
+      synchronized(sniffCache) {
+        val ts = sniffCache[url]
+        if (ts != null && (now - ts) < 60_000L) return
+        sniffCache[url] = now
+      }
+    }
     synchronized(seenMedia) {
       if (seenMedia.contains(url)) return
       if (seenMedia.size > 500) seenMedia.clear()
@@ -760,8 +870,7 @@ class MainActivity : TauriActivity() {
     }
     Log.i(tag, "[capture] candidate matched (${if (direct) "ext" else "sniff"}) mainFrame=$isMainFrame ${shortUrl(url)}")
     if (direct) {
-      val low = url.lowercase()
-      if (low.contains(".m3u8") || low.contains(".mpd")) {
+      if (lowUrl.contains(".m3u8") || lowUrl.contains(".mpd")) {
         manifestCapturedOnPage = true
       }
       captureExecutor.execute {
@@ -775,22 +884,12 @@ class MainActivity : TauriActivity() {
     }
     sniffExecutor.execute {
       var conn: HttpURLConnection? = null
-      val lowUrl = url.lowercase()
       val hasExplicitMediaHint = lowUrl.contains(".m3u8") || lowUrl.contains(".mpd") || lowUrl.contains(".mp4")
       try {
-        conn = (URL(url).openConnection() as HttpURLConnection).apply {
-          requestMethod = "GET"
-          instanceFollowRedirects = true
-          connectTimeout = 2500
-          readTimeout = 2500
-          setRequestProperty("Range", "bytes=0-2047")
-          if (!referer.isNullOrEmpty()) setRequestProperty("Referer", referer)
-          if (!origin.isNullOrEmpty()) setRequestProperty("Origin", origin)
-          if (!ua.isNullOrEmpty()) setRequestProperty("User-Agent", ua)
-          if (!cookie.isNullOrEmpty()) setRequestProperty("Cookie", cookie)
-        }
-        val status = conn.responseCode
+        conn = openSniffConnection(url, true, referer, origin, ua, cookie)
+        var status = conn.responseCode
         if (status !in 200..299) {
+          recordNegativeSegmentIfNeeded(lowUrl)
           if (hasExplicitMediaHint) {
             Log.i(tag, "[capture] sniff status=$status, forwarding explicit media fallback ${shortUrl(url)}")
             sendToBridge(url, referer, origin, ua, cookie)
@@ -799,29 +898,36 @@ class MainActivity : TauriActivity() {
           }
           return@execute
         }
-        val ct = (conn.contentType ?: "").lowercase()
-        val totalSize = parseContentRangeTotal(conn.getHeaderField("Content-Range"))
+        var ct = (conn.contentType ?: "").lowercase()
+        var ce = (conn.contentEncoding ?: "").lowercase()
+        var totalSize = parseContentRangeTotal(conn.getHeaderField("Content-Range"))
           ?: conn.getHeaderField("Content-Length")?.toLongOrNull()
-        val buf = ByteArray(2048)
-        var readTotal = 0
-        try {
-          conn.inputStream?.use { inp ->
-            while (readTotal < buf.size) {
-              val n = inp.read(buf, readTotal, buf.size - readTotal)
-              if (n <= 0) break
-              readTotal += n
-            }
+        var bodyBytes = readSniffBody(conn, ce)
+        if (status == 206 && (ce.contains("gzip") || ce.contains("deflate")) && bodyBytes.isEmpty()) {
+          try { conn.disconnect() } catch (_: Exception) {}
+          conn = openSniffConnection(url, false, referer, origin, ua, cookie)
+          status = conn.responseCode
+          if (status in 200..299) {
+            ct = (conn.contentType ?: "").lowercase()
+            ce = (conn.contentEncoding ?: "").lowercase()
+            totalSize = conn.getHeaderField("Content-Length")?.toLongOrNull() ?: totalSize
+            bodyBytes = readSniffBody(conn, ce)
           }
-        } catch (_: Exception) {
         }
-        val headText = if (readTotal > 0) String(buf, 0, readTotal, Charsets.UTF_8) else ""
-        val trimmedHead = headText.trimStart()
+        val readTotal = bodyBytes.size
+        val headText = if (readTotal > 0) String(bodyBytes, 0, readTotal, Charsets.UTF_8) else ""
+        val trimmedHead = headText.trimStart('\uFEFF', ' ', '\t', '\r', '\n')
         val isHls = ct.contains("mpegurl") || trimmedHead.startsWith("#EXTM3U") || lowUrl.contains(".m3u8")
         val isDash = ct.contains("dash+xml") || trimmedHead.startsWith("<MPD") || trimmedHead.contains("<MPD") || lowUrl.contains(".mpd")
         val isVideo = ct.startsWith("video/")
         val isAudio = ct.startsWith("audio/")
         val isPdf = ct.contains("application/pdf")
-        Log.i(tag, "[capture] sniff result status=$status ct=${if (ct.isEmpty()) "-" else ct} bytes=$readTotal hls=$isHls dash=$isDash ${shortUrl(url)}")
+        val extraOctetDiag = if (ct.contains("octet-stream") && !isHls && !isDash) {
+          " head16=${formatHeadPreview(bodyBytes)}"
+        } else {
+          ""
+        }
+        Log.i(tag, "[capture] sniff result status=$status ct=${if (ct.isEmpty()) "-" else ct} ce=${if (ce.isEmpty()) "-" else ce} bytes=$readTotal hls=$isHls dash=$isDash$extraOctetDiag ${shortUrl(url)}")
 
         if (isVideo && !isHls && !isDash && !lowUrl.contains(".m3u8") && !lowUrl.contains(".mpd") && totalSize != null && totalSize in 1 until 100_000L) {
           Log.i(tag, "[capture] sniff drop small direct video (${totalSize}B < 100KB) ${shortUrl(url)}")
@@ -839,9 +945,11 @@ class MainActivity : TauriActivity() {
           Log.i(tag, "[capture] sniff hit ct=$effectiveCt size=${totalSize ?: -1} q=${quality ?: "-"} ${shortUrl(url)}")
           sendToBridge(url, referer, origin, ua, cookie, effectiveCt, totalSize, quality)
         } else {
+          recordNegativeSegmentIfNeeded(lowUrl)
           Log.i(tag, "[capture] sniff drop non-media ct=${if (ct.isEmpty()) "-" else ct} bytes=$readTotal ${shortUrl(url)}")
         }
       } catch (t: Throwable) {
+        recordNegativeSegmentIfNeeded(lowUrl)
         if (hasExplicitMediaHint) {
           Log.i(tag, "[capture] sniff error=${t.javaClass.simpleName}: ${t.message}, forwarding explicit media fallback ${shortUrl(url)}")
           sendToBridge(url, referer, origin, ua, cookie)
