@@ -819,10 +819,58 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  private fun clearBridgeCaptured() {
+    val info = loadBridgeInfo() ?: return
+    var conn: HttpURLConnection? = null
+    try {
+      val clearUrl = "http://127.0.0.1:${info.first}/clear?token=${URLEncoder.encode(info.second, "UTF-8")}"
+      conn = (URL(clearUrl).openConnection() as HttpURLConnection).apply {
+        connectTimeout = 1500
+        readTimeout = 1500
+        requestMethod = "GET"
+      }
+      conn.responseCode
+    } catch (_: Throwable) {
+    } finally {
+      try { conn?.disconnect() } catch (_: Exception) {}
+    }
+  }
+
   inner class AdmJsBridge {
     @JavascriptInterface
     fun getCapturedListJson(): String {
       return fetchCapturedListJson()
+    }
+
+    @JavascriptInterface
+    fun clearCaptured() {
+      synchronized(seenMedia) { seenMedia.clear() }
+      synchronized(sniffCache) { sniffCache.clear() }
+      synchronized(negativeSegmentPrefixes) { negativeSegmentPrefixes.clear() }
+      captureExecutor.execute { clearBridgeCaptured() }
+    }
+
+    @JavascriptInterface
+    fun reportShieldBlocked() {
+      this@MainActivity.reportShieldBlocked()
+    }
+
+    @JavascriptInterface
+    fun reportCaptured(
+      url: String,
+      referer: String?,
+      origin: String?,
+      ua: String?,
+      cookie: String?,
+      ct: String?
+    ) {
+      captureExecutor.execute {
+        try {
+          sendToBridge(url, referer, origin, ua, cookie, ct?.takeIf { it.isNotEmpty() })
+        } catch (t: Throwable) {
+          Log.w(tag, "[capture] forward error (js): ${t.javaClass.simpleName}: ${t.message}")
+        }
+      }
     }
 
     @JavascriptInterface
@@ -832,11 +880,13 @@ class MainActivity : TauriActivity() {
       referer: String?,
       origin: String?,
       ua: String?,
-      cookie: String?
+      cookie: String?,
+      reqId: String?
     ): Boolean {
       val info = loadBridgeInfo() ?: return false
       captureExecutor.execute {
         var conn: HttpURLConnection? = null
+        var ok = false
         try {
           val sb = StringBuilder("http://127.0.0.1:")
             .append(info.first)
@@ -855,11 +905,25 @@ class MainActivity : TauriActivity() {
             requestMethod = "GET"
           }
           val code = conn.responseCode
+          ok = code in 200..299
           Log.i(tag, "[capture] native dl trigger status=$code (${shortUrl(url)})")
         } catch (t: Throwable) {
           Log.w(tag, "[capture] native dl trigger error: ${t.javaClass.simpleName}: ${t.message}")
         } finally {
           try { conn?.disconnect() } catch (_: Exception) {}
+          if (!reqId.isNullOrEmpty()) {
+            val wv = activeWebView
+            val qId = JSONObject.quote(reqId)
+            mainHandler.post {
+              try {
+                wv?.evaluateJavascript(
+                  "try{if(window.__admOnDlResult){window.__admOnDlResult($qId,$ok);}}catch(_){}",
+                  null
+                )
+              } catch (_: Throwable) {
+              }
+            }
+          }
         }
       }
       return true
@@ -1139,6 +1203,11 @@ class MainActivity : TauriActivity() {
       loadBridgeInfo(true)
       manifestCapturedOnPage = false
       synchronized(seenMedia) { seenMedia.clear() }
+      synchronized(sniffCache) { sniffCache.clear() }
+      synchronized(negativeSegmentPrefixes) { negativeSegmentPrefixes.clear() }
+      if (url != null && (url.startsWith("http://") || url.startsWith("https://"))) {
+        captureExecutor.execute { clearBridgeCaptured() }
+      }
       try {
         if (url != null && (url.startsWith("http://") || url.startsWith("https://"))) {
           currentPageHost = URL(url).host.lowercase()

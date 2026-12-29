@@ -1041,11 +1041,30 @@ async fn sync_android_bridge_from_state(state: &AppState) {
     );
 }
 
+fn normalize_stream_filename(name: &str) -> String {
+    let low = name.to_lowercase();
+    if let Some(stem) = if low.ends_with(".m3u8") {
+        Some(&name[..name.len() - 5])
+    } else if low.ends_with(".mpd") {
+        Some(&name[..name.len() - 4])
+    } else {
+        None
+    } {
+        let s = stem.trim_end_matches('.');
+        return if s.is_empty() {
+            "video.mp4".to_string()
+        } else {
+            format!("{s}.mp4")
+        };
+    }
+    name.to_string()
+}
+
 fn infer_capture_filename(url: &str, custom_name: Option<&str>, ct: Option<&str>) -> String {
     if let Some(name) = custom_name {
         let t = name.trim();
         if !t.is_empty() {
-            return t.to_string();
+            return normalize_stream_filename(t);
         }
     }
     if url.to_lowercase().starts_with("magnet:?") {
@@ -1063,7 +1082,7 @@ fn infer_capture_filename(url: &str, custom_name: Option<&str>, ct: Option<&str>
         if let Some(seg) = u.path_segments().and_then(|s| s.last()) {
             let clean = seg.trim();
             if !clean.is_empty() && clean.contains('.') {
-                return clean.to_string();
+                return normalize_stream_filename(clean);
             }
         }
         let host = u.host_str().unwrap_or("file");
@@ -1527,16 +1546,18 @@ async fn start_capture_bridge(
                                     {
                                         let is_dash =
                                             kind == MediaKind::Dash || low.contains(".mpd");
-                                        let base_name = name_dl.unwrap_or_else(|| {
-                                            format!(
-                                                "video_{}.mp4",
-                                                uuid::Uuid::new_v4()
-                                                    .to_string()
-                                                    .chars()
-                                                    .take(8)
-                                                    .collect::<String>()
-                                            )
-                                        });
+                                        let base_name = name_dl
+                                            .map(|n| normalize_stream_filename(&n))
+                                            .unwrap_or_else(|| {
+                                                format!(
+                                                    "video_{}.mp4",
+                                                    uuid::Uuid::new_v4()
+                                                        .to_string()
+                                                        .chars()
+                                                        .take(8)
+                                                        .collect::<String>()
+                                                )
+                                            });
                                         let Ok(dest) = unique_destination_path(
                                             Path::new(&settings.default_destination),
                                             &base_name,
@@ -1825,8 +1846,26 @@ fn build_browser_init_js(
   }}
   const IS_CHALLENGE_PAGE = /cloudflare\.com$/i.test(location.hostname) || location.pathname.startsWith('/cdn-cgi/');
   const origFetchRef = window.fetch.bind(window);
+  function sendClear() {{
+    try {{
+      if (window.AdmBridge && typeof window.AdmBridge.clearCaptured === 'function') {{
+        window.AdmBridge.clearCaptured();
+        return Promise.resolve();
+      }}
+    }} catch (_) {{}}
+    return origFetchRef(CLEAR_ENDPOINT).catch(() => {{}});
+  }}
+  function sendShieldPing() {{
+    try {{
+      if (window.AdmBridge && typeof window.AdmBridge.reportShieldBlocked === 'function') {{
+        window.AdmBridge.reportShieldBlocked();
+        return;
+      }}
+    }} catch (_) {{}}
+    origFetchRef(SHIELD_PING).catch(() => {{}});
+  }}
   const clearPromise = window === window.top
-    ? origFetchRef(CLEAR_ENDPOINT).catch(() => {{}})
+    ? sendClear()
     : Promise.resolve();
   const seen = new Set();
   const seenFrames = new Set();
@@ -1941,6 +1980,15 @@ fn build_browser_init_js(
         if (window !== window.top) {{
           try {{ window.top.postMessage({{ __admCapture: true, url: info.url }}, '*'); }} catch (_) {{}}
         }}
+        try {{
+          if (window.AdmBridge && typeof window.AdmBridge.reportCaptured === 'function') {{
+            let ck = '';
+            try {{ if (document.cookie && document.cookie.length <= 2048) ck = document.cookie; }} catch (_) {{}}
+            const orig = (location.origin && location.origin !== 'null') ? location.origin : '';
+            window.AdmBridge.reportCaptured(info.url, location.href, orig, navigator.userAgent || '', ck, extraCt || '');
+            return;
+          }}
+        }} catch (_) {{}}
         let q = ENDPOINT + encodeURIComponent(info.url) + hdrQuery();
         if (extraCt) q += '&ct=' + encodeURIComponent(extraCt);
         origFetchRef(q).catch(() => {{}});
@@ -1984,7 +2032,7 @@ fn build_browser_init_js(
     window.open = function(u) {{
       try {{
         if (ACTIVE_SHIELDS && (!u || isAd(String(u)))) {{
-          origFetchRef(SHIELD_PING).catch(() => {{}});
+          sendShieldPing();
           return null;
         }}
       }} catch (_) {{}}
@@ -1997,7 +2045,7 @@ fn build_browser_init_js(
         return origFetch.apply(this, arguments);
       }}
       if (ACTIVE_SHIELDS && u && isAd(u)) {{
-        origFetchRef(SHIELD_PING).catch(() => {{}});
+        sendShieldPing();
         return Promise.reject(new Error("Blocked by ADM Shields"));
       }}
       report(u, false, false);
@@ -2018,7 +2066,7 @@ fn build_browser_init_js(
     const origSend = XMLHttpRequest.prototype.send;
     XMLHttpRequest.prototype.open = function(method, u) {{
       if (ACTIVE_SHIELDS && u && isAd(u)) {{
-        origFetchRef(SHIELD_PING).catch(() => {{}});
+        sendShieldPing();
         const args = Array.prototype.slice.call(arguments);
         args[1] = 'about:blank';
         return origOpen.apply(this, args);
@@ -2056,7 +2104,7 @@ fn build_browser_init_js(
           get: origImgSrc.get,
           set(u) {{
             if (ACTIVE_SHIELDS && typeof u === 'string' && isAd(u)) {{
-              origFetchRef(SHIELD_PING).catch(() => {{}});
+              sendShieldPing();
               origImgSrc.set.call(this, 'about:blank');
               return;
             }}
@@ -2072,7 +2120,7 @@ fn build_browser_init_js(
           get: origIframeSrc.get,
           set(u) {{
             if (ACTIVE_SHIELDS && typeof u === 'string' && isAd(u)) {{
-              origFetchRef(SHIELD_PING).catch(() => {{}});
+              sendShieldPing();
               origIframeSrc.set.call(this, 'about:blank');
               return;
             }}
@@ -2233,7 +2281,7 @@ fn build_browser_init_js(
     lastHref = location.href;
     seen.clear();
     captured.length = 0;
-    if (window === window.top) origFetchRef(CLEAR_ENDPOINT).catch(() => {{}});
+    if (window === window.top) sendClear();
     if (onCountChange) onCountChange();
     setTimeout(() => scanDom(true), 600);
   }}
@@ -2312,6 +2360,15 @@ fn build_browser_init_js(
     shadow.getElementById('b').onclick = () => history.back();
     shadow.getElementById('f').onclick = () => history.forward();
     shadow.getElementById('r').onclick = () => location.reload();
+    const pendingDlCallbacks = new Map();
+    let dlSeq = 0;
+    window.__admOnDlResult = (reqId, ok) => {{
+      const cb = pendingDlCallbacks.get(reqId);
+      if (cb) {{
+        pendingDlCallbacks.delete(reqId);
+        cb(!!ok);
+      }}
+    }};
     function triggerDownload(item, btn) {{
       btn.textContent = item.isTorrent ? 'Adding...' : 'Queuing...';
       try {{
@@ -2319,11 +2376,16 @@ fn build_browser_init_js(
           let ck = '';
           try {{ if (document.cookie && document.cookie.length <= 2048) ck = document.cookie; }} catch (_) {{}}
           const orig = (location.origin && location.origin !== 'null') ? location.origin : '';
-          const ok = window.AdmBridge.triggerDownload(item.url, item.filename || '', location.href, orig, navigator.userAgent || '', ck);
-          if (ok) {{
-            btn.textContent = item.isTorrent ? 'Added ✓' : 'Queued ✓';
-            return;
+          const reqId = 'dl_' + (++dlSeq);
+          pendingDlCallbacks.set(reqId, (ok) => {{
+            btn.textContent = ok ? (item.isTorrent ? 'Added ✓' : 'Queued ✓') : 'Retry';
+          }});
+          const dispatched = window.AdmBridge.triggerDownload(item.url, item.filename || '', location.href, orig, navigator.userAgent || '', ck, reqId);
+          if (!dispatched) {{
+            pendingDlCallbacks.delete(reqId);
+            btn.textContent = 'Retry';
           }}
+          return;
         }}
       }} catch (_) {{}}
       let target = DL_ENDPOINT + encodeURIComponent(item.url) + hdrQuery();
@@ -2391,7 +2453,7 @@ fn build_browser_init_js(
           try {{
             if (window.AdmBridge && typeof window.AdmBridge.triggerDownload === 'function') {{
               const orig = (location.origin && location.origin !== 'null') ? location.origin : '';
-              if (window.AdmBridge.triggerDownload(v, '', location.href, orig, navigator.userAgent || '', '')) return;
+              if (window.AdmBridge.triggerDownload(v, '', location.href, orig, navigator.userAgent || '', '', '')) return;
             }}
           }} catch (_) {{}}
           origFetchRef(DL_ENDPOINT + encodeURIComponent(v) + hdrQuery()).catch(() => {{}});
