@@ -394,6 +394,19 @@ impl StorageRepository {
         Ok(())
     }
 
+    pub async fn update_saved_torrent_status(
+        &self,
+        info_hash: &str,
+        status: &str,
+    ) -> Result<(), StorageError> {
+        sqlx::query("UPDATE torrents SET status = ? WHERE info_hash = ?")
+            .bind(status)
+            .bind(info_hash)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub async fn reset_interrupted_downloads(&self) -> Result<(), StorageError> {
         sqlx::query(
             "UPDATE downloads SET status = 'paused', updated_at = ? WHERE status IN ('downloading', 'connecting')",

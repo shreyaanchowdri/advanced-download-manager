@@ -17,6 +17,8 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::mpsc;
 use torrent_engine::TorrentEngine;
 
+const PENDING_TORRENT_ID_START: usize = (u32::MAX as usize) - 10_000;
+
 struct AppState {
     engine: Arc<DownloadEngine>,
     torrents: Arc<TorrentEngine>,
@@ -25,7 +27,8 @@ struct AppState {
     capture_token: String,
     adm_home_url: std::sync::Mutex<Option<String>>,
     mobile_shields: std::sync::atomic::AtomicBool,
-    pending_torrents: Arc<tokio::sync::Mutex<Vec<(String, String)>>>,
+    pending_torrents: Arc<tokio::sync::Mutex<Vec<(usize, String)>>>,
+    pending_next_id: std::sync::atomic::AtomicUsize,
 }
 
 fn spawn_download_task(app: AppHandle, engine: Arc<DownloadEngine>, id: String) {
@@ -474,11 +477,12 @@ async fn add_torrent(
     let torrents = Arc::clone(&state.torrents);
     let storage = state.engine.storage.clone();
     let pending_ref = Arc::clone(&state.pending_torrents);
-    let pending_key = uuid::Uuid::new_v4().to_string();
-    let pending_key_bg = pending_key.clone();
+    let pending_id = state
+        .pending_next_id
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     {
         let mut p = state.pending_torrents.lock().await;
-        p.push((pending_key, "Fetching torrent metadata...".into()));
+        p.push((pending_id, "Fetching torrent metadata...".into()));
     }
     let src_bg = source.clone();
     let dest_bg = dest.clone();
@@ -488,8 +492,8 @@ async fn add_torrent(
         let res = torrents.add_torrent_to_dir(&src_bg, Some(&dest_bg)).await;
         let still_pending = {
             let mut p = pending_ref.lock().await;
-            let existed = p.iter().any(|(k, _)| k == &pending_key_bg);
-            p.retain(|(k, _)| k != &pending_key_bg);
+            let existed = p.iter().any(|(k, _)| *k == pending_id);
+            p.retain(|(k, _)| *k != pending_id);
             existed
         };
         match res {
@@ -517,7 +521,7 @@ async fn add_torrent(
     });
 
     Ok(TorrentProgress {
-        id: u32::MAX as usize,
+        id: pending_id,
         name: "Fetching torrent metadata...".into(),
         info_hash: String::new(),
         downloaded_bytes: 0,
@@ -532,7 +536,7 @@ async fn add_torrent(
 }
 
 fn is_pending_torrent_id(id: usize) -> bool {
-    id >= (u32::MAX as usize).saturating_sub(10_000)
+    id >= PENDING_TORRENT_ID_START
 }
 
 #[tauri::command]
@@ -543,11 +547,11 @@ async fn list_torrents(state: State<'_, AppState>) -> Result<Vec<TorrentProgress
         .await
         .map_err(|e| e.to_string())?;
     let pending = state.pending_torrents.lock().await;
-    for (idx, (_, name)) in pending.iter().enumerate() {
+    for (id, name) in pending.iter().rev() {
         list.insert(
             0,
             TorrentProgress {
-                id: u32::MAX as usize - idx - 1,
+                id: *id,
                 name: name.clone(),
                 info_hash: String::new(),
                 downloaded_bytes: 0,
@@ -570,11 +574,25 @@ async fn pause_torrent(state: State<'_, AppState>, id: f64) -> Result<(), String
     if is_pending_torrent_id(id) {
         return Ok(());
     }
+    let info_hash = state
+        .torrents
+        .list_torrents()
+        .await
+        .ok()
+        .and_then(|list| list.into_iter().find(|t| t.id == id).map(|t| t.info_hash));
     state
         .torrents
         .pause_torrent(id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if let Some(ih) = info_hash {
+        let _ = state
+            .engine
+            .storage
+            .update_saved_torrent_status(&ih, "paused")
+            .await;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -583,11 +601,25 @@ async fn resume_torrent(state: State<'_, AppState>, id: f64) -> Result<(), Strin
     if is_pending_torrent_id(id) {
         return Ok(());
     }
+    let info_hash = state
+        .torrents
+        .list_torrents()
+        .await
+        .ok()
+        .and_then(|list| list.into_iter().find(|t| t.id == id).map(|t| t.info_hash));
     state
         .torrents
         .resume_torrent(id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if let Some(ih) = info_hash {
+        let _ = state
+            .engine
+            .storage
+            .update_saved_torrent_status(&ih, "downloading")
+            .await;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -598,13 +630,8 @@ async fn delete_torrent(
 ) -> Result<(), String> {
     let id = id as usize;
     if is_pending_torrent_id(id) {
-        let idx = (u32::MAX as usize).saturating_sub(1).saturating_sub(id);
         let mut pending = state.pending_torrents.lock().await;
-        if idx < pending.len() {
-            pending.remove(idx);
-        } else {
-            pending.clear();
-        }
+        pending.retain(|(k, _)| *k != id);
         return Ok(());
     }
     let info_hash = state
@@ -824,11 +851,12 @@ async fn start_capture_bridge(app: AppHandle, expected_token: String) -> u16 {
                                         let display = name_dl.clone().unwrap_or_else(|| {
                                             "Fetching torrent metadata...".into()
                                         });
+                                        let pending_id = state
+                                            .pending_next_id
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                         {
                                             let mut pending = state.pending_torrents.lock().await;
-                                            if !pending.iter().any(|(u, _)| u == &url_dl) {
-                                                pending.push((url_dl.clone(), display));
-                                            }
+                                            pending.push((pending_id, display));
                                         }
                                         let res = state
                                             .torrents
@@ -837,12 +865,22 @@ async fn start_capture_bridge(app: AppHandle, expected_token: String) -> u16 {
                                                 Some(&settings.default_destination),
                                             )
                                             .await;
-                                        {
+                                        let still_pending = {
                                             let mut pending = state.pending_torrents.lock().await;
-                                            pending.retain(|(u, _)| u != &url_dl);
-                                        }
+                                            let existed =
+                                                pending.iter().any(|(k, _)| *k == pending_id);
+                                            pending.retain(|(k, _)| *k != pending_id);
+                                            existed
+                                        };
                                         match res {
                                             Ok(progress) => {
+                                                if !still_pending {
+                                                    let _ = state
+                                                        .torrents
+                                                        .delete_torrent(progress.id, true)
+                                                        .await;
+                                                    return;
+                                                }
                                                 let _ = state
                                                     .engine
                                                     .storage
@@ -858,7 +896,10 @@ async fn start_capture_bridge(app: AppHandle, expected_token: String) -> u16 {
                                                     app_dl.emit("browser-magnet-captured", url_dl);
                                             }
                                             Err(e) => {
-                                                let _ = app_dl.emit("torrent-error", e.to_string());
+                                                if still_pending {
+                                                    let _ =
+                                                        app_dl.emit("torrent-error", e.to_string());
+                                                }
                                             }
                                         }
                                         return;
@@ -2116,6 +2157,7 @@ pub fn run() {
                 adm_home_url: std::sync::Mutex::new(None),
                 mobile_shields: std::sync::atomic::AtomicBool::new(true),
                 pending_torrents: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+                pending_next_id: std::sync::atomic::AtomicUsize::new(PENDING_TORRENT_ID_START),
             });
             Ok(())
         })

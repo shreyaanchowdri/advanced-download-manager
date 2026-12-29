@@ -30,13 +30,6 @@ const FALLBACK_TRACKERS: &[&str] = &[
     "udp://public.popcorn-tracker.org:6969/announce",
     "udp://explodie.org:6969/announce",
     "udp://tracker1.bt.moack.co.kr:80/announce",
-    "https://tracker.moeking.me:443/announce",
-    "http://tracker.vanitycore.co:6969/announce",
-    "http://tracker.moxing.party:6969/announce",
-    "http://tracker.lintk.me:2710/announce",
-    "http://tracker.torrent.eu.org:451/announce",
-    "http://open.tracker.cl:1337/announce",
-    "udp://tracker.torrent.eu.org:451/announce",
 ];
 
 #[derive(Debug, Error)]
@@ -84,20 +77,54 @@ pub fn validate_torrent_source(source: &str) -> Result<(), TorrentError> {
     ))
 }
 
+fn decode_base32_btih_to_hex(input: &str) -> Option<String> {
+    let trimmed = input.trim().trim_end_matches('=');
+    if trimmed.len() != 32 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(20);
+    let mut buffer: u32 = 0;
+    let mut bits: u8 = 0;
+    for ch in trimmed.bytes() {
+        let val = match ch {
+            b'A'..=b'Z' => ch - b'A',
+            b'a'..=b'z' => ch - b'a',
+            b'2'..=b'7' => ch - b'2' + 26,
+            _ => return None,
+        } as u32;
+        buffer = (buffer << 5) | val;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push(((buffer >> bits) & 0xff) as u8);
+        }
+    }
+    if bytes.len() != 20 {
+        return None;
+    }
+    let mut hex = String::with_capacity(40);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(hex, "{b:02X}");
+    }
+    Some(hex)
+}
+
 async fn try_fetch_magnet_cache(magnet: &str) -> Option<Vec<u8>> {
     let parsed = url::Url::parse(magnet).ok()?;
     let xt = parsed
         .query_pairs()
         .find(|(k, _)| k.eq_ignore_ascii_case("xt"))
         .map(|(_, v)| v.into_owned())?;
-    let hash = xt
+    let raw_hash = xt
         .strip_prefix("urn:btih:")
         .or_else(|| xt.strip_prefix("URN:BTIH:"))?
-        .trim()
-        .to_ascii_uppercase();
-    if hash.len() != 40 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
+        .trim();
+    let hash = if raw_hash.len() == 40 && raw_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        raw_hash.to_ascii_uppercase()
+    } else {
+        decode_base32_btih_to_hex(raw_hash)?
+    };
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(4))
         .user_agent("Mozilla/5.0")
@@ -146,69 +173,80 @@ impl TorrentEngine {
             .get_or_try_init(|| async {
                 let dir = self.output_dir.read().await.clone();
                 let _ = tokio::fs::create_dir_all(&dir).await;
-                let listen = if cfg!(target_os = "android") {
-                    None // No listener - we can't receive incoming connections on mobile
-                } else {
-                    Some(ListenerOptions {
+                let make_opts = |dht, use_listener: bool, fastresume: bool| {
+                    let listen = use_listener.then(|| ListenerOptions {
                         mode: ListenerMode::TcpAndUtp,
                         enable_upnp_port_forwarding: !cfg!(target_os = "android"),
                         ..Default::default()
-                    })
-                };
-                let connect = ConnectionOptions {
-                    enable_tcp: true,
-                    peer_opts: Some(PeerConnectionOptions {
-                        connect_timeout: if cfg!(target_os = "android") {
-                            Some(Duration::from_secs(10))
-                        } else {
-                            Some(Duration::from_secs(12))
-                        },
-                        read_write_timeout: if cfg!(target_os = "android") {
-                            Some(Duration::from_secs(15))
-                        } else {
-                            Some(Duration::from_secs(20))
-                        },
+                    });
+                    let connect = ConnectionOptions {
+                        enable_tcp: true,
+                        peer_opts: Some(PeerConnectionOptions {
+                            connect_timeout: Some(Duration::from_secs(10)),
+                            read_write_timeout: Some(Duration::from_secs(18)),
+                            ..Default::default()
+                        }),
                         ..Default::default()
-                    }),
-                    ..Default::default()
+                    };
+                    let trackers: HashSet<url::Url> = FALLBACK_TRACKERS
+                        .iter()
+                        .filter_map(|u| url::Url::parse(u).ok())
+                        .collect();
+                    SessionOptions {
+                        dht,
+                        fastresume,
+                        listen,
+                        connect: Some(connect),
+                        trackers,
+                        peer_limit: Some(300),
+                        concurrent_init_limit: Some(20),
+                        disable_local_service_discovery: cfg!(target_os = "android"),
+                        ..Default::default()
+                    }
                 };
-                let trackers: HashSet<url::Url> = FALLBACK_TRACKERS
-                    .iter()
-                    .filter_map(|u| {
-                        // On mobile, only use HTTP trackers - UDP is blocked by carriers
-                        if cfg!(target_os = "android") {
-                            u.scheme() == "http" || u.scheme() == "https"
-                        } else {
-                            true
-                        }
-                    })
-                    .collect();
-                match Session::new_with_opts(dir.clone(), SessionOptions {
-                    dht: None, // No DHT on mobile - UDP is blocked by carriers
-                    fastresume: false, // No fastresume on mobile - unreliable
-                    listen,
-                    connect: Some(connect),
-                    trackers,
-                    peer_limit: if cfg!(target_os = "android") {
-                        Some(100)
+                // On Android, use in-memory DHT (no persistent state file) to avoid
+                // "error initializing persistent DHT" from storage permission issues or
+                // corrupted DHT state files.
+                let make_dht = || {
+                    if cfg!(target_os = "android") {
+                        Some(DhtSessionConfig {
+                            persistence: None,
+                            ..Default::default()
+                        })
                     } else {
-                        Some(300)
-                    },
-                    concurrent_init_limit: if cfg!(target_os = "android") {
-                        Some(16) // Was 4 - too low for mobile networks
-                    } else {
-                        Some(16)
-                    },
-                    disable_local_service_discovery: true,
-                    ..Default::default()
-                }).await {
+                        Some(DhtSessionConfig::default())
+                    }
+                };
+                match Session::new_with_opts(dir.clone(), make_opts(make_dht(), true, true)).await {
                     Ok(s) => {
-                        eprintln!("[torrent-engine] Session created successfully");
+                        eprintln!("[torrent-engine] session initialized (dht=on, listener=on, fastresume=on)");
                         Ok(s)
                     }
-                    Err(e) => {
-                        eprintln!("[torrent-engine] Session creation failed: {e}");
-                        Err(TorrentError::Session(format!("{e}")))
+                    Err(e1) => {
+                        eprintln!("[torrent-engine] primary session init failed ({e1}); trying no-listener fallback");
+                        match Session::new_with_opts(
+                            dir.clone(),
+                            make_opts(make_dht(), false, true),
+                        )
+                        .await
+                        {
+                            Ok(s) => {
+                                eprintln!("[torrent-engine] session initialized (dht=on, listener=off, fastresume=on)");
+                                Ok(s)
+                            }
+                            Err(e2) => {
+                                eprintln!("[torrent-engine] no-listener session init failed ({e2}); trying minimal dht=off fallback");
+                                match Session::new_with_opts(dir, make_opts(None, false, false)).await {
+                                    Ok(s) => {
+                                        eprintln!("[torrent-engine] session initialized (dht=off, listener=off, fastresume=off)");
+                                        Ok(s)
+                                    }
+                                    Err(e3) => Err(TorrentError::Session(format!(
+                                        "{e1}; no-listener: {e2}; minimal: {e3}"
+                                    ))),
+                                }
+                            }
+                        }
                     }
                 }
             })
@@ -227,7 +265,6 @@ impl TorrentEngine {
         validate_torrent_source(source)?;
         let session = self.get_session().await?;
         let cleaned = normalize_torrent_source(source);
-        let is_magnet = is_magnet_uri(&cleaned);
 
         let fallback_dir = self.output_dir.read().await.clone();
         let target_dir = match custom_dir.map(str::trim).filter(|s| !s.is_empty()) {
@@ -246,102 +283,84 @@ impl TorrentEngine {
             }
         };
 
-        let add = if is_magnet {
-            // On mobile, try fetching .torrent file from cache first (HTTP works when DHT doesn't)
-            if let Some(bytes) = try_fetch_magnet_cache(&cleaned).await {
-                AddTorrent::TorrentFileBytes(bytes.into())
-            } else {
-                AddTorrent::from_url(cleaned.clone())
-            }
-        } else if is_http_torrent_url(&cleaned) {
-            AddTorrent::from_url(cleaned.clone())
-        } else {
-            AddTorrent::from_local_filename(&cleaned)
-                .map_err(|e| TorrentError::InvalidSource(e.to_string()))?
-        };
-
-        let opts = AddTorrentOptions {
+        let make_add_opts = || AddTorrentOptions {
             output_folder: target_dir.clone(),
             overwrite: true,
             ..Default::default()
         };
 
-        let resp = tokio::time::timeout(
-            Duration::from_secs(180),
-            session.add_torrent(add, Some(opts)),
-        )
-        .await
-        .map_err(|_| {
-            TorrentError::Session("Timed out after 180s waiting for torrent metadata/peers".into())
-        })?
-        .map_err(|e| TorrentError::Session(e.to_string()))?;
-
-        let mut handle = resp
-            .into_handle()
-            .ok_or_else(|| TorrentError::Session("torrent handle unavailable".into()))?;
-
-        // Poll handle.stats() for up to 90s waiting for metadata to arrive.
-        // On mobile, DHT/trackers may be slow or blocked by carriers,
-        // so give the session time to discover peers before giving up.
-        let mut total = 0u64;
-        let mut dl = 0u64;
-        let mut stats = handle.stats();
-        let mut attempts = 0;
-        while attempts < 180 {
-            stats = handle.stats();
-            total = stats.total_bytes;
-            dl = stats.progress_bytes;
-            if total > 0 {
-                break; // metadata arrived
-            }
-            attempts += 1;
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-
-        // If metadata still hasn't arrived and this is a magnet, try fetching
-        // the .torrent file directly from cache services, then re-add.
-        if total == 0 && is_magnet {
+        let handle = if is_magnet_uri(&cleaned) {
             if let Some(bytes) = try_fetch_magnet_cache(&cleaned).await {
-                let _ = session
-                    .delete(librqbit::api::TorrentIdOrHash::Id(handle.id()), false)
-                    .await;
-                let add2 = AddTorrent::TorrentFileBytes(bytes.into());
-                let resp2 = tokio::time::timeout(
-                    Duration::from_secs(180),
+                match tokio::time::timeout(
+                    Duration::from_secs(30),
                     session.add_torrent(
-                        add2,
-                        Some(AddTorrentOptions {
-                            output_folder: target_dir.clone(),
-                            overwrite: true,
-                            ..Default::default()
-                        }),
+                        AddTorrent::TorrentFileBytes(bytes.into()),
+                        Some(make_add_opts()),
                     ),
                 )
                 .await
+                {
+                    Ok(Ok(resp)) => resp.into_handle().ok_or_else(|| {
+                        TorrentError::Session("torrent handle unavailable".into())
+                    })?,
+                    _ => {
+                        let resp2 = tokio::time::timeout(
+                            Duration::from_secs(180),
+                            session
+                                .add_torrent(AddTorrent::from_url(cleaned), Some(make_add_opts())),
+                        )
+                        .await
+                        .map_err(|_| {
+                            TorrentError::Session(
+                                "Timed out after 180s waiting for torrent metadata/peers".into(),
+                            )
+                        })?
+                        .map_err(|e| TorrentError::Session(e.to_string()))?;
+                        resp2.into_handle().ok_or_else(|| {
+                            TorrentError::Session("torrent handle unavailable".into())
+                        })?
+                    }
+                }
+            } else {
+                let resp = tokio::time::timeout(
+                    Duration::from_secs(180),
+                    session.add_torrent(AddTorrent::from_url(cleaned), Some(make_add_opts())),
+                )
+                .await
                 .map_err(|_| {
-                    TorrentError::Session("Timed out after 180s adding torrent file".into())
+                    TorrentError::Session(
+                        "Timed out after 180s waiting for torrent metadata/peers".into(),
+                    )
                 })?
                 .map_err(|e| TorrentError::Session(e.to_string()))?;
-                let handle2 = resp2
-                    .into_handle()
-                    .ok_or_else(|| TorrentError::Session("torrent handle unavailable".into()))?;
-                // Poll again for up to 60s
-                let mut attempts2 = 0;
-                while attempts2 < 120 {
-                    stats = handle2.stats();
-                    total = stats.total_bytes;
-                    dl = stats.progress_bytes;
-                    if total > 0 {
-                        break;
-                    }
-                    attempts2 += 1;
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                }
-                // Use handle2, not handle! handle.id() is stale after delete.
-                handle = handle2;
+                resp.into_handle()
+                    .ok_or_else(|| TorrentError::Session("torrent handle unavailable".into()))?
             }
-        }
+        } else {
+            let add = if is_http_torrent_url(&cleaned) {
+                AddTorrent::from_url(cleaned)
+            } else {
+                AddTorrent::from_local_filename(&cleaned)
+                    .map_err(|e| TorrentError::InvalidSource(e.to_string()))?
+            };
+            let resp = tokio::time::timeout(
+                Duration::from_secs(180),
+                session.add_torrent(add, Some(make_add_opts())),
+            )
+            .await
+            .map_err(|_| {
+                TorrentError::Session(
+                    "Timed out after 180s waiting for torrent metadata/peers".into(),
+                )
+            })?
+            .map_err(|e| TorrentError::Session(e.to_string()))?;
+            resp.into_handle()
+                .ok_or_else(|| TorrentError::Session("torrent handle unavailable".into()))?
+        };
 
+        let stats = handle.stats();
+        let total = stats.total_bytes;
+        let dl = stats.progress_bytes;
         let pct = if total > 0 {
             ((dl as f64 / total as f64) * 100.0).min(100.0)
         } else {
@@ -381,11 +400,7 @@ impl TorrentEngine {
             } else {
                 format!("{:?}", stats.state).to_lowercase()
             },
-            error: if total == 0 {
-                Some("Torrent metadata not received - no peers found. Check your internet connection or try a different magnet link.".into())
-            } else {
-                stats.error
-            },
+            error: stats.error,
         })
     }
 
@@ -572,4 +587,4 @@ mod tests {
         assert!(validate_torrent_source("/tmp/ubuntu.torrent").is_ok());
         assert!(validate_torrent_source("https://example.com/file.zip").is_err());
     }
-}
+}
