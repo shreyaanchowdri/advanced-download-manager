@@ -3,9 +3,9 @@ use download_engine::DownloadEngine;
 use media_engine::download_and_mux_with_ffmpeg_with_headers;
 use media_engine::{
     analyze_media_url_with_headers, download_dash_to_file_resumable_with_concurrency,
-    download_dash_to_file_with_headers, download_hls_to_file_resumable_with_concurrency,
-    download_hls_to_file_with_headers, extract_browse_result, scan_page_links, BrowsePageResult,
-    MediaAnalysis, MediaKind, ProtectionStatus, ScannedLink,
+    download_hls_to_file_resumable_with_concurrency, download_hls_to_file_with_headers,
+    extract_browse_result, scan_page_links, BrowsePageResult, MediaAnalysis, MediaKind,
+    ProtectionStatus, ScannedLink,
 };
 use security::{safe_destination_path, validate_download_url};
 use shared_types::{
@@ -384,6 +384,9 @@ fn spawn_hls_dash_task(
                 _ => 10usize,
             })
             .unwrap_or(10usize);
+        let job_state = Arc::new(std::sync::Mutex::new(job));
+        let job_prog = Arc::clone(&job_state);
+        let job_stat = Arc::clone(&job_state);
         let res = if is_dash {
             download_dash_to_file_resumable_with_concurrency(
                 &client,
@@ -396,12 +399,15 @@ fn spawn_hls_dash_task(
                     if last_emit.elapsed().as_millis() >= 400 || done == total {
                         last_emit = std::time::Instant::now();
                         let secs = start_time.elapsed().as_secs_f64().max(0.2);
-                        job.downloaded_bytes = bytes;
-                        job.speed_bytes_per_second = (bytes as f64 / secs) as u64;
-                        job.percentage = Some((done as f64 / total.max(1) as f64) * 100.0);
-                        job.parts_done = Some(done);
-                        job.parts_total = Some(total);
-                        let mut out_job = job.clone();
+                        let mut out_job = {
+                            let mut j = job_prog.lock().unwrap();
+                            j.downloaded_bytes = bytes;
+                            j.speed_bytes_per_second = (bytes as f64 / secs) as u64;
+                            j.percentage = Some((done as f64 / total.max(1) as f64) * 100.0);
+                            j.parts_done = Some(done);
+                            j.parts_total = Some(total);
+                            j.clone()
+                        };
                         if let Ok(mut g) = meta_prog.try_write() {
                             if let Some(m) = g.get_mut(&job_id_prog) {
                                 m.parts_done = Some(done);
@@ -423,8 +429,12 @@ fn spawn_hls_dash_task(
                     }
                 },
                 |status_msg| {
-                    job.error = Some(status_msg.to_string());
-                    let _ = app_prog.emit("download-progress", job.clone());
+                    let out_job = {
+                        let mut j = job_stat.lock().unwrap();
+                        j.error = Some(status_msg.to_string());
+                        j.clone()
+                    };
+                    let _ = app_prog.emit("download-progress", out_job);
                 },
             )
             .await
@@ -440,12 +450,15 @@ fn spawn_hls_dash_task(
                     if last_emit.elapsed().as_millis() >= 400 || done == total {
                         last_emit = std::time::Instant::now();
                         let secs = start_time.elapsed().as_secs_f64().max(0.2);
-                        job.downloaded_bytes = bytes;
-                        job.speed_bytes_per_second = (bytes as f64 / secs) as u64;
-                        job.percentage = Some((done as f64 / total.max(1) as f64) * 100.0);
-                        job.parts_done = Some(done);
-                        job.parts_total = Some(total);
-                        let mut out_job = job.clone();
+                        let mut out_job = {
+                            let mut j = job_prog.lock().unwrap();
+                            j.downloaded_bytes = bytes;
+                            j.speed_bytes_per_second = (bytes as f64 / secs) as u64;
+                            j.percentage = Some((done as f64 / total.max(1) as f64) * 100.0);
+                            j.parts_done = Some(done);
+                            j.parts_total = Some(total);
+                            j.clone()
+                        };
                         if let Ok(mut g) = meta_prog.try_write() {
                             if let Some(m) = g.get_mut(&job_id_prog) {
                                 m.parts_done = Some(done);
@@ -467,12 +480,17 @@ fn spawn_hls_dash_task(
                     }
                 },
                 |status_msg| {
-                    job.error = Some(status_msg.to_string());
-                    let _ = app_prog.emit("download-progress", job.clone());
+                    let out_job = {
+                        let mut j = job_stat.lock().unwrap();
+                        j.error = Some(status_msg.to_string());
+                        j.clone()
+                    };
+                    let _ = app_prog.emit("download-progress", out_job);
                 },
             )
             .await
         };
+        let mut job = job_state.lock().unwrap().clone();
 
         {
             let mut flags = media_pause_flags.lock().await;
@@ -541,15 +559,18 @@ fn spawn_hls_dash_task(
         }
         let final_meta = {
             let mut g = download_meta.write().await;
-            if let Some(m) = g.get_mut(&job.id) {
+            let snap = if let Some(m) = g.get_mut(&job.id) {
                 if job.status == DownloadStatus::Completed {
                     m.parts_done = m.parts_total;
                 }
-                save_download_meta(&data_dir, &g);
                 Some(m.clone())
             } else {
                 None
+            };
+            if snap.is_some() {
+                save_download_meta(&data_dir, &g);
             }
+            snap
         };
         let _ = app.emit(
             "download-progress",
@@ -1721,10 +1742,10 @@ async fn set_handoff_enabled(
                                     url: payload.url,
                                     filename: payload.filename,
                                     destination: Some(dest),
-                                    category: None,
                                     connections: None,
+                                    priority: None,
                                     headers: payload.headers,
-                                    wifi_only: Some(false),
+                                    wifi_only: false,
                                     source_page: None,
                                 },
                             )
@@ -1764,6 +1785,7 @@ async fn send_to_pc_handoff(
     } else {
         format!("http://{clean}:47832/handoff")
     };
+    let body_json = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(6))
         .build()
@@ -1771,7 +1793,8 @@ async fn send_to_pc_handoff(
     let resp = client
         .post(&endpoint)
         .header("X-ADM-Token", token.trim())
-        .json(&payload)
+        .header("Content-Type", "application/json")
+        .body(body_json)
         .send()
         .await
         .map_err(|e| format!("PC handoff failed: {e}"))?;
@@ -3245,7 +3268,7 @@ async fn start_capture_bridge(
                                         let _ = state.engine.storage.upsert_download(&job).await;
                                         let _ = app_dl.emit("download-progress", job);
                                         pump_download_queue(
-                                            app_dl,
+                                            app_dl.clone(),
                                             Arc::clone(&state.engine),
                                             state.data_dir.clone(),
                                             state.default_dest.clone(),
@@ -3279,7 +3302,7 @@ async fn start_capture_bridge(
                                         Ok(job) => {
                                             let _ = app_dl.emit("download-progress", job);
                                             pump_download_queue(
-                                                app_dl,
+                                                app_dl.clone(),
                                                 Arc::clone(&state.engine),
                                                 state.data_dir.clone(),
                                                 state.default_dest.clone(),
