@@ -68,7 +68,7 @@ if (api.downloads && api.downloads.onDeterminingFilename) {
       });
   });
 } else if (api.downloads && api.downloads.onCreated) {
-  // Firefox: downloads.onCreated fires after download starts, cannot cancel
+  // Firefox: cancel and erase browser download once ADM accepts it
   api.downloads.onCreated.addListener((item) => {
     if (!item.url || !/^https?:\/\//i.test(item.url)) return;
     if (item.state === 'complete') return;
@@ -77,6 +77,11 @@ if (api.downloads && api.downloads.onDeterminingFilename) {
       url: item.url,
       filename: item.filename || null,
       referrer: item.referrer || null,
-    }).catch((err) => console.error('ADM native handoff error:', err));
+    })
+      .then(() => {
+        api.downloads.cancel(item.id).catch(() => {});
+        api.downloads.erase({ id: item.id }).catch(() => {});
+      })
+      .catch((err) => console.error('ADM native handoff error:', err));
   });
 }

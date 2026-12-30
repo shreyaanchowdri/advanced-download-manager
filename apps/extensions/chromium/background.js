@@ -49,9 +49,12 @@ api.contextMenus.onClicked.addListener((info, tab) => {
 
 // Intercept browser downloads and hand off to Rust DownloadEngine
 if (api.downloads && api.downloads.onDeterminingFilename) {
-  // Chromium: can cancel the download before it starts
-  api.downloads.onDeterminingFilename.addListener((item) => {
-    if (!item.url || !/^https?:\/\//i.test(item.url)) return;
+  // Chromium: pause filename determination until native host responds
+  api.downloads.onDeterminingFilename.addListener((item, suggest) => {
+    if (!item.url || !/^https?:\/\//i.test(item.url)) {
+      suggest();
+      return false;
+    }
     sendToNativeHost({
       action: 'create_download',
       url: item.url,
@@ -59,13 +62,14 @@ if (api.downloads && api.downloads.onDeterminingFilename) {
       referrer: item.referrer || null,
     })
       .then(() => {
-        // Only cancel after native host confirms success
         api.downloads.cancel(item.id).catch(() => {});
+        suggest();
       })
       .catch((err) => {
         console.error('ADM native handoff error:', err);
-        // Do NOT cancel - let the browser download proceed
+        suggest();
       });
+    return true;
   });
 } else if (api.downloads && api.downloads.onCreated) {
   // Firefox: downloads.onCreated fires after download starts, cannot cancel

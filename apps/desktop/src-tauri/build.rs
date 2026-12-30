@@ -335,6 +335,7 @@ class DownloadForegroundService : Service() {
         isForeground = false
     }
 
+    @Synchronized
     private fun updateWifiState() {
         try {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -626,7 +627,9 @@ class DownloadForegroundService : Service() {
     }
 }
 "#;
-    let _ = std::fs::write(&svc_path, svc_code);
+    if std::fs::read_to_string(&svc_path).ok().as_deref() != Some(svc_code) {
+        let _ = std::fs::write(&svc_path, svc_code);
+    }
 
     let main_act_path = java_dir.join("MainActivity.kt");
     if main_act_path.exists() {
@@ -905,9 +908,17 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  private val mediaExtRegex = Regex("\\.(m3u8|mpd|ism/manifest|f4m|mp4|m4v|webm|mkv|mov|avi|flv|3gp|mp3|m4a|aac|flac|wav|ogg|opus|vtt|srt|ass|ssa|pdf|doc|docx|ppt|pptx|xls|xlsx|epub|zip|rar|7z|tar\\.gz|tgz|iso|exe|msi|apk|torrent)(\\?|$)")
+  private val ignoreAssetRegex = Regex("\\.(css|woff2?|ttf|eot|otf|svg|ico|gif|wasm)(\\?|$)")
+  private val tsSegmentRegex = Regex("\\.(ts|m4s|m4f)(\\?|$)")
+  private val ignoreProbeRegex = Regex("\\.(css|woff2?|ttf|eot|otf|svg|ico|gif|wasm|ts|m4s|m4f)(\\?|$)")
+  private val previewAdRegex = Regex("(preview|thumb|thumbnail|teaser|ad_clip|vast|vmap)")
+  private val disguisedExtRegex = Regex("\\.(txt|bin|js|json|png|jpe?g|html?|php|aspx?)(\\?|$)")
+  private val hlsResRegex = Regex("RESOLUTION=\\d+x(\\d+)", RegexOption.IGNORE_CASE)
+
   private fun hasMediaExtension(url: String): Boolean {
     val low = url.lowercase()
-    return Regex("\\.(m3u8|mpd|ism/manifest|f4m|mp4|m4v|webm|mkv|mov|avi|flv|3gp|mp3|m4a|aac|flac|wav|ogg|opus|vtt|srt|ass|ssa|pdf|doc|docx|ppt|pptx|xls|xlsx|epub|zip|rar|7z|tar\\.gz|tgz|iso|exe|msi|apk|torrent)(\\?|$)").containsMatchIn(low) ||
+    return mediaExtRegex.containsMatchIn(low) ||
       low.contains("/videoplayback") ||
       low.contains("/api/timedtext") ||
       low.contains("mime=video") ||
@@ -922,12 +933,12 @@ class MainActivity : TauriActivity() {
     val low = url.lowercase()
     if (!low.startsWith("http://") && !low.startsWith("https://")) return false
     if (low.contains("127.0.0.1") || low.contains("tauri.localhost")) return false
-    if (Regex("\\.(css|woff2?|ttf|eot|otf|svg|ico|gif|wasm)(\\?|$)").containsMatchIn(low)) return false
-    if (Regex("\\.(ts|m4s|m4f)(\\?|$)").containsMatchIn(low)) {
+    if (ignoreAssetRegex.containsMatchIn(low)) return false
+    if (tsSegmentRegex.containsMatchIn(low)) {
       if (manifestCapturedOnPage) return false
-      return false
+      return !low.contains("seg") && !low.contains("chunk") && !low.contains("frag")
     }
-    if (Regex("(preview|thumb|thumbnail|teaser|ad_clip|vast|vmap)").containsMatchIn(low)) return false
+    if (previewAdRegex.containsMatchIn(low)) return false
     if (hasMediaExtension(low)) return true
     try {
       val parsed = Uri.parse(url)
@@ -948,8 +959,8 @@ class MainActivity : TauriActivity() {
     if (!low.startsWith("http://") && !low.startsWith("https://")) return false
     if (low.contains("127.0.0.1") || low.contains("tauri.localhost")) return false
     if (isAdUrl(url)) return false
-    if (Regex("\\.(css|woff2?|ttf|eot|otf|svg|ico|gif|wasm|ts|m4s|m4f)(\\?|$)").containsMatchIn(low)) return false
-    if (Regex("(preview|thumb|thumbnail|teaser|ad_clip|vast|vmap)").containsMatchIn(low)) return false
+    if (ignoreProbeRegex.containsMatchIn(low)) return false
+    if (previewAdRegex.containsMatchIn(low)) return false
     val acc = accept?.lowercase() ?: ""
     if (acc.contains("video/") || acc.contains("audio/") || acc.contains("mpegurl") || acc.contains("dash+xml")) return true
     val hasStreamHint = low.contains("m3u8") ||
@@ -977,12 +988,12 @@ class MainActivity : TauriActivity() {
     val pathPart = low.substringBefore('?')
     val lastSeg = pathPart.substringAfterLast('/')
     if (!lastSeg.contains('.')) return true
-    return Regex("\\.(txt|bin|js|json|png|jpe?g|html?|php|aspx?)(\\?|$)").containsMatchIn(pathPart)
+    return disguisedExtRegex.containsMatchIn(pathPart)
   }
 
   private fun extractBestHlsQuality(body: String): String? {
     var bestH = 0
-    val m = Regex("RESOLUTION=\\d+x(\\d+)", RegexOption.IGNORE_CASE).findAll(body)
+    val m = hlsResRegex.findAll(body)
     for (hit in m) {
       val h = hit.groupValues.getOrNull(1)?.toIntOrNull() ?: 0
       if (h > bestH) bestH = h
@@ -1599,7 +1610,7 @@ class MainActivity : TauriActivity() {
     }
 
     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-      loadBridgeInfo(true)
+      captureExecutor.execute { loadBridgeInfo(true) }
       manifestCapturedOnPage = false
       synchronized(seenMedia) { seenMedia.clear() }
       synchronized(sniffCache) { sniffCache.clear() }
@@ -1659,7 +1670,7 @@ class MainActivity : TauriActivity() {
 
   private fun installCaptureWebViewClient() {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-    loadBridgeInfo(true)
+    captureExecutor.execute { loadBridgeInfo(true) }
     val wv = findWebView(window.decorView) ?: return
     activeWebView = wv
     val orig = wv.webViewClient
@@ -1710,7 +1721,9 @@ class MainActivity : TauriActivity() {
   }
 }
 "##;
-        let _ = std::fs::write(&main_act_path, act_code);
+        if std::fs::read_to_string(&main_act_path).ok().as_deref() != Some(act_code) {
+            let _ = std::fs::write(&main_act_path, act_code);
+        }
     }
 }
 

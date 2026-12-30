@@ -1118,23 +1118,49 @@ async fn merge_part_files(dest: &str, segments: &[SegmentRecord]) -> Result<(), 
         return Ok(());
     }
 
+    let staging = format!("{dest}.adm_merge");
     let raw_out = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(true)
-        .open(dest)
+        .open(&staging)
         .await?;
-    let mut out = BufWriter::with_capacity(2 * 1024 * 1024, raw_out);
 
     let mut ordered = segments.to_vec();
     ordered.sort_by_key(|s| s.start_byte);
 
+    let total_expected: u64 = ordered
+        .iter()
+        .filter_map(|s| s.end_byte.map(|e| e.saturating_sub(s.start_byte) + 1))
+        .sum();
+    if total_expected > 0 {
+        let _ = raw_out.set_len(total_expected).await;
+    }
+    let mut out = BufWriter::with_capacity(2 * 1024 * 1024, raw_out);
+
     for seg in &ordered {
         let p = part_path(dest, seg.segment_index);
-        let mut inp = BufReader::with_capacity(2 * 1024 * 1024, fs::File::open(&p).await?);
-        tokio::io::copy(&mut inp, &mut out).await?;
+        let mut inp = match fs::File::open(&p).await {
+            Ok(f) => BufReader::with_capacity(2 * 1024 * 1024, f),
+            Err(e) => {
+                let _ = fs::remove_file(&staging).await;
+                return Err(e);
+            }
+        };
+        if let Err(e) = tokio::io::copy(&mut inp, &mut out).await {
+            let _ = fs::remove_file(&staging).await;
+            return Err(e);
+        }
     }
     out.flush().await?;
+    drop(out);
+    if fs::try_exists(dest).await.unwrap_or(false) {
+        let _ = fs::remove_file(dest).await;
+    }
+    if fs::rename(&staging, dest).await.is_err() {
+        fs::copy(&staging, dest).await?;
+        let _ = fs::remove_file(&staging).await;
+    }
     Ok(())
 }
 

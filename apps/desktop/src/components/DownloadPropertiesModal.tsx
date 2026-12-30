@@ -51,17 +51,25 @@ export function DownloadPropertiesModal({
   if (!item) return null;
 
   const computeChecksums = async () => {
+    const targetId = item.id;
+    const targetPath = item.destination;
     setHashing(true);
     setHashErr(null);
     try {
       const res = await invoke<FileChecksums>('compute_file_checksums', {
-        path: item.destination,
+        path: targetPath,
       });
-      setChecksums(res);
+      if (item.id === targetId && item.destination === targetPath) {
+        setChecksums(res);
+      }
     } catch (e) {
-      setHashErr(String(e));
+      if (item.id === targetId) {
+        setHashErr(String(e));
+      }
     } finally {
-      setHashing(false);
+      if (item.id === targetId) {
+        setHashing(false);
+      }
     }
   };
 

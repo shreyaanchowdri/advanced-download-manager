@@ -1222,6 +1222,38 @@ struct StorageStats {
     temp_files_count: usize,
 }
 
+fn is_adm_temp_filename(name: &str) -> bool {
+    if name.ends_with(".part") || name.ends_with(".adm_state") || name.ends_with(".adm_merge") {
+        return true;
+    }
+    if let Some((_, suffix)) = name.rsplit_once(".part") {
+        return !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit());
+    }
+    false
+}
+
+fn path_belongs_to_any_dest(
+    p: &Path,
+    name: &str,
+    dests: &std::collections::HashSet<String>,
+) -> bool {
+    let p_str = p.to_string_lossy();
+    dests.iter().any(|dest| {
+        if p_str.starts_with(dest.as_str()) {
+            return true;
+        }
+        let fname = Path::new(dest)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        !fname.is_empty()
+            && (name == format!(".{fname}.part")
+                || name == format!(".{fname}.adm_state")
+                || name == format!("{fname}.adm_merge")
+                || name.starts_with(&format!("{fname}.part")))
+    })
+}
+
 fn scan_dir_sizes(
     root: &Path,
     active_paths: &std::collections::HashSet<String>,
@@ -1243,9 +1275,7 @@ fn scan_dir_sizes(
             let len = meta.len();
             total += len;
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            let is_temp =
-                name.ends_with(".part") || name.ends_with(".adm_state") || name.contains(".part");
-            if is_temp && !active_paths.contains(&p.to_string_lossy().to_string()) {
+            if is_adm_temp_filename(name) && !path_belongs_to_any_dest(&p, name, active_paths) {
                 temp_bytes += len;
                 temp_count += 1;
             }
@@ -1258,7 +1288,7 @@ fn disk_space_for_path(path: &Path) -> (u64, u64) {
     #[cfg(unix)]
     {
         if let Ok(out) = std::process::Command::new("df")
-            .args(["-k", path.to_string_lossy().as_ref()])
+            .args(["-Pk", path.to_string_lossy().as_ref()])
             .output()
         {
             let txt = String::from_utf8_lossy(&out.stdout);
@@ -1267,6 +1297,25 @@ fn disk_space_for_path(path: &Path) -> (u64, u64) {
                 if cols.len() >= 4 {
                     let tot = cols[1].parse::<u64>().unwrap_or(0) * 1024;
                     let avail = cols[3].parse::<u64>().unwrap_or(0) * 1024;
+                    return (avail, tot);
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let escaped = path.to_string_lossy().replace('\'', "''");
+        let script = format!(
+            "$d=[System.IO.DriveInfo]::new('{escaped}'); \"$($d.AvailableFreeSpace) $($d.TotalSize)\""
+        );
+        if let Ok(out) = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .output()
+        {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            let mut cols = txt.split_whitespace();
+            if let (Some(a), Some(t)) = (cols.next(), cols.next()) {
+                if let (Ok(avail), Ok(tot)) = (a.parse::<u64>(), t.parse::<u64>()) {
                     return (avail, tot);
                 }
             }
@@ -1293,7 +1342,10 @@ async fn get_storage_stats(state: State<'_, AppState>) -> Result<StorageStats, S
         .filter(|d| {
             matches!(
                 d.status,
-                DownloadStatus::Downloading | DownloadStatus::Connecting | DownloadStatus::Paused
+                DownloadStatus::Queued
+                    | DownloadStatus::Downloading
+                    | DownloadStatus::Connecting
+                    | DownloadStatus::Paused
             )
         })
         .map(|d| d.destination)
@@ -1325,7 +1377,10 @@ struct CleanTempResult {
     freed_bytes: u64,
 }
 
-fn clean_temp_in_dir(root: &Path, active_prefixes: &[String]) -> (usize, u64) {
+fn clean_temp_in_dir(
+    root: &Path,
+    active_prefixes: &std::collections::HashSet<String>,
+) -> (usize, u64) {
     let mut removed = 0usize;
     let mut freed = 0u64;
     let Ok(rd) = std::fs::read_dir(root) else {
@@ -1339,25 +1394,7 @@ fn clean_temp_in_dir(root: &Path, active_prefixes: &[String]) -> (usize, u64) {
             freed += f;
         } else {
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            let is_temp = name.ends_with(".part")
-                || name.ends_with(".adm_state")
-                || (name.contains(".part") && !name.ends_with(".mp4"));
-            if !is_temp {
-                continue;
-            }
-            let p_str = p.to_string_lossy();
-            let belongs_to_active = active_prefixes.iter().any(|ap| {
-                let fname = Path::new(ap)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("");
-                !fname.is_empty() && name.contains(fname)
-            });
-            if belongs_to_active
-                || active_prefixes
-                    .iter()
-                    .any(|ap| p_str.starts_with(ap.as_str()))
-            {
+            if !is_adm_temp_filename(name) || path_belongs_to_any_dest(&p, name, active_prefixes) {
                 continue;
             }
             if let Ok(meta) = entry.metadata() {
@@ -1380,7 +1417,7 @@ async fn clean_temp_files(state: State<'_, AppState>) -> Result<CleanTempResult,
         .get_settings(&state.default_dest)
         .await
         .map_err(|e| e.to_string())?;
-    let active_prefixes: Vec<String> = state
+    let active_prefixes: std::collections::HashSet<String> = state
         .engine
         .storage
         .list_downloads()
@@ -1409,9 +1446,21 @@ fn current_day_month_keys() -> (String, String) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let day = secs / 86_400;
-    let month = secs / (86_400 * 30);
-    (format!("d-{day}"), format!("m-{month}"))
+    // Howard Hinnant civil-from-days (UTC) for exact calendar YYYY-MM-DD and YYYY-MM
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (
+        format!("{year:04}-{m:02}-{d:02}"),
+        format!("{year:04}-{m:02}"),
+    )
 }
 
 fn load_data_usage(data_dir: &Path) -> DataUsageStats {
@@ -1461,19 +1510,28 @@ fn detect_local_ips() -> Vec<String> {
 
 #[tauri::command]
 async fn get_data_usage(state: State<'_, AppState>) -> Result<DataUsageStats, String> {
-    let mut guard = state.data_usage.write().await;
-    let (dk, mk) = current_day_month_keys();
-    if guard.day_key != dk {
-        guard.wifi_bytes_today = 0;
-        guard.cellular_bytes_today = 0;
-        guard.day_key = dk;
+    let mut rolled = false;
+    let snap = {
+        let mut guard = state.data_usage.write().await;
+        let (dk, mk) = current_day_month_keys();
+        if guard.day_key != dk {
+            guard.wifi_bytes_today = 0;
+            guard.cellular_bytes_today = 0;
+            guard.day_key = dk;
+            rolled = true;
+        }
+        if guard.month_key != mk {
+            guard.wifi_bytes_month = 0;
+            guard.cellular_bytes_month = 0;
+            guard.month_key = mk;
+            rolled = true;
+        }
+        guard.clone()
+    };
+    if rolled {
+        save_data_usage(&state.data_dir, &snap);
     }
-    if guard.month_key != mk {
-        guard.wifi_bytes_month = 0;
-        guard.cellular_bytes_month = 0;
-        guard.month_key = mk;
-    }
-    Ok(guard.clone())
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -1786,10 +1844,11 @@ async fn add_bookmark(
     url: String,
     title: String,
 ) -> Result<(), String> {
+    let parsed = validate_download_url(&url).map_err(|e| e.to_string())?;
     state
         .engine
         .storage
-        .add_bookmark(&url, &title)
+        .add_bookmark(parsed.as_str(), &title)
         .await
         .map_err(|e| e.to_string())
 }
@@ -1816,10 +1875,17 @@ async fn list_history(state: State<'_, AppState>) -> Result<Vec<(String, String)
 
 #[tauri::command]
 async fn add_history(state: State<'_, AppState>, url: String, title: String) -> Result<(), String> {
+    if state
+        .mobile_incognito
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return Ok(());
+    }
+    let parsed = validate_download_url(&url).map_err(|e| e.to_string())?;
     state
         .engine
         .storage
-        .add_history(&url, &title)
+        .add_history(parsed.as_str(), &title)
         .await
         .map_err(|e| e.to_string())
 }
@@ -1998,6 +2064,20 @@ async fn download_media(
         can_resume: Some(true),
     };
 
+    {
+        let mut g = state.download_meta.write().await;
+        g.insert(
+            job.id.clone(),
+            DownloadMeta {
+                media_type: job.media_type.clone(),
+                date_added: job.date_added.clone(),
+                can_resume: job.can_resume,
+                headers: headers.clone().unwrap_or_default(),
+                ..Default::default()
+            },
+        );
+        save_download_meta(&state.data_dir, &g);
+    }
     state
         .engine
         .storage
@@ -2860,7 +2940,12 @@ async fn start_capture_bridge(
                 let mut raw_buf = Vec::with_capacity(4096);
                 let mut tmp = [0u8; 4096];
                 loop {
-                    let Ok(n) = socket.read(&mut tmp).await else {
+                    let Ok(Ok(n)) = tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        socket.read(&mut tmp),
+                    )
+                    .await
+                    else {
                         return;
                     };
                     if n == 0 {
@@ -4094,9 +4179,10 @@ async fn open_live_browser(
 
     #[cfg(not(mobile))]
     {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        static LAST_SHIELDS: AtomicBool = AtomicBool::new(true);
-        static LAST_INCOGNITO: AtomicBool = AtomicBool::new(false);
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static LAST_MODE_HASH: AtomicU64 = AtomicU64::new(0);
 
         let b = bounds.unwrap_or(BrowserBounds {
             x: 16.0,
@@ -4107,10 +4193,17 @@ async fn open_live_browser(
         let w = b.width.max(120.0);
         let h = b.height.max(120.0);
 
+        let mut cfg = state.adblock_config.read().await.clone();
+        cfg.shields_enabled = shields;
+        let mut hasher = DefaultHasher::new();
+        shields.hash(&mut hasher);
+        incognito.hash(&mut hasher);
+        cfg.custom_domains.hash(&mut hasher);
+        cfg.allowlisted_sites.hash(&mut hasher);
+        let mode_hash = hasher.finish();
+
         if let Some(wv) = app.get_webview("adm-browser") {
-            let same_mode = LAST_SHIELDS.load(Ordering::Relaxed) == shields
-                && LAST_INCOGNITO.load(Ordering::Relaxed) == incognito;
-            if same_mode {
+            if LAST_MODE_HASH.load(Ordering::Relaxed) == mode_hash {
                 let _ = wv.set_position(tauri::LogicalPosition::new(b.x, b.y));
                 let _ = wv.set_size(tauri::LogicalSize::new(w, h));
                 let _ = wv.show();
@@ -4118,9 +4211,14 @@ async fn open_live_browser(
                 return Ok(());
             }
             let _ = wv.close();
+            for _ in 0..15 {
+                if app.get_webview("adm-browser").is_none() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            }
         }
-        LAST_SHIELDS.store(shields, Ordering::Relaxed);
-        LAST_INCOGNITO.store(incognito, Ordering::Relaxed);
+        LAST_MODE_HASH.store(mode_hash, Ordering::Relaxed);
 
         let Some(main_win) = app.get_window("main") else {
             return Err("Main window is unavailable".into());
@@ -4128,8 +4226,6 @@ async fn open_live_browser(
 
         let port = state.capture_port;
         let token = state.capture_token.clone();
-        let mut cfg = state.adblock_config.read().await.clone();
-        cfg.shields_enabled = shields;
         let init_js = build_browser_init_js(port, &token, &cfg, None);
 
         let app_nav = app.clone();
@@ -4285,7 +4381,10 @@ async fn browser_control(
                 .eval("document.body.style.zoom = Math.max(0.5, parseFloat(document.body.style.zoom || '1') - 0.1).toFixed(2)")
                 .map_err(|e| e.to_string()),
             "zoom_reset" => wv.eval("document.body.style.zoom = '1'").map_err(|e| e.to_string()),
-            "close" => wv.hide().map_err(|e| e.to_string()),
+            "close" => {
+                let _ = wv.eval("document.querySelectorAll('video,audio').forEach(function(m){try{m.pause()}catch(_){}})");
+                wv.hide().map_err(|e| e.to_string())
+            }
             "desktop_on" | "desktop_off" => Ok(()),
             _ => Ok(()),
         }
@@ -4303,11 +4402,14 @@ async fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String>
 }
 
 #[tauri::command]
-async fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<(), String> {
+async fn save_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    settings: AppSettings,
+) -> Result<(), String> {
     let dest_path = Path::new(&settings.default_destination);
-    // Try to create the directory if it doesn't exist
     if !dest_path.exists() {
-        std::fs::create_dir_all(dest_path).map_err(|e| {
+        tokio::fs::create_dir_all(dest_path).await.map_err(|e| {
             format!(
                 "Cannot create destination folder '{}': {}. Make sure the path is valid and you have write permission.",
                 settings.default_destination, e
@@ -4341,6 +4443,15 @@ async fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> Res
         .torrents
         .set_output_dir(PathBuf::from(&settings.default_destination))
         .await;
+    pump_download_queue(
+        app,
+        Arc::clone(&state.engine),
+        state.data_dir.clone(),
+        state.default_dest.clone(),
+        Arc::clone(&state.download_meta),
+        Arc::clone(&state.media_pause_flags),
+    )
+    .await;
     Ok(())
 }
 
@@ -4757,6 +4868,9 @@ pub fn run() {
                         let mut first_name = String::new();
                         let mut newly_completed_paths = Vec::<(String, String)>::new();
                         if let Ok(dls) = engine_notify.storage.list_downloads().await {
+                            let present_dl_ids: std::collections::HashSet<String> =
+                                dls.iter().map(|d| d.id.clone()).collect();
+                            known_completed.retain(|id| present_dl_ids.contains(id));
                             for d in dls {
                                 if d.status == DownloadStatus::Completed {
                                     if !seeded_completed {
@@ -4803,6 +4917,9 @@ pub fn run() {
                             }
                         }
                         if let Ok(ts) = torrents_notify.list_torrents().await {
+                            let present_hashes: std::collections::HashSet<String> =
+                                ts.iter().map(|t| t.info_hash.clone()).collect();
+                            known_completed_torrents.retain(|h| present_hashes.contains(h));
                             for t in ts {
                                 let s = t.status.to_ascii_lowercase();
                                 if s == "completed" {

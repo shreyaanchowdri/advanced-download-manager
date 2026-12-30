@@ -1264,6 +1264,7 @@ struct SegmentResumeState {
     next_seg_index: usize,
     bytes_written: u64,
     total_segs: usize,
+    media_sequence: u64,
 }
 
 impl SegmentResumeState {
@@ -1272,17 +1273,19 @@ impl SegmentResumeState {
         let next_seg_index = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
         let bytes_written = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
         let total_segs = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let media_sequence = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
         Self {
             next_seg_index,
             bytes_written,
             total_segs,
+            media_sequence,
         }
     }
 
     fn encode(&self) -> String {
         format!(
-            "{}:{}:{}",
-            self.next_seg_index, self.bytes_written, self.total_segs
+            "{}:{}:{}:{}",
+            self.next_seg_index, self.bytes_written, self.total_segs, self.media_sequence
         )
     }
 }
@@ -1507,6 +1510,7 @@ where
         tokio::fs::create_dir_all(parent).await?;
     }
 
+    let is_live_playlist = !text.contains("#EXT-X-ENDLIST");
     let (part_path, state_path) = part_and_state_paths(output_path);
     let mut resume_state = if let Ok(raw) = tokio::fs::read_to_string(&state_path).await {
         SegmentResumeState::decode(&raw)
@@ -1517,11 +1521,15 @@ where
         .await
         .map(|m| m.len())
         .unwrap_or(0);
+    if media_sequence > resume_state.media_sequence && resume_state.total_segs > 0 {
+        let shift = (media_sequence - resume_state.media_sequence) as usize;
+        resume_state.next_seg_index = resume_state.next_seg_index.saturating_sub(shift);
+    }
     if resume_state.next_seg_index > segments.len() || part_len < resume_state.bytes_written {
         resume_state = SegmentResumeState::default();
     }
 
-    let total_segs = segments.len();
+    let mut total_segs = segments.len();
     let mut done_segs = resume_state.next_seg_index;
     let mut total_bytes = resume_state.bytes_written;
     if done_segs > 0 {
@@ -1551,6 +1559,9 @@ where
     let mut set = tokio::task::JoinSet::new();
     let max_reorder_window = chunk_size.saturating_mul(3).max(chunk_size);
     let mut last_state_save_seg = done_segs;
+    let mut last_seen_seq = segments.last().map(|s| s.seq).unwrap_or(0);
+    let mut live_ended = !is_live_playlist;
+    let mut empty_polls = 0u8;
 
     loop {
         if pause_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
@@ -1560,6 +1571,7 @@ where
                 next_seg_index: done_segs,
                 bytes_written: total_bytes,
                 total_segs,
+                media_sequence,
             };
             let _ = tokio::fs::write(&state_path, st.encode()).await;
             return Err(MediaError::Paused);
@@ -1598,6 +1610,94 @@ where
         }
 
         let Some(res) = set.join_next().await else {
+            if !live_ended && empty_polls < 3 {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                if pause_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                    continue;
+                }
+                if let Ok(live_text) = fetch_text_with_headers(client, &playlist_url, headers).await
+                {
+                    if live_text.contains("#EXT-X-ENDLIST") {
+                        live_ended = true;
+                    }
+                    let mut live_seq: u64 = 0;
+                    let mut live_idx: u64 = 0;
+                    let mut live_key: Option<HlsKeySpec> = None;
+                    let mut live_init: Option<HlsInitMap> = None;
+                    let mut live_br: Option<ByteRange> = None;
+                    let mut live_prev_end: u64 = 0;
+                    let mut added = 0usize;
+                    for raw in live_text.lines() {
+                        let line = raw.trim();
+                        if line.is_empty() {
+                            continue;
+                        }
+                        if let Some(seq_str) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
+                            if let Ok(seq) = seq_str.trim().parse::<u64>() {
+                                live_seq = seq;
+                            }
+                            continue;
+                        }
+                        if let Some(key_attrs) = line.strip_prefix("#EXT-X-KEY:") {
+                            let method = parse_attr(key_attrs, "METHOD")
+                                .unwrap_or_default()
+                                .to_uppercase();
+                            if method == "NONE" {
+                                live_key = None;
+                            } else if method == "AES-128" {
+                                if let Some(uri) = parse_attr(key_attrs, "URI") {
+                                    let explicit_iv =
+                                        parse_attr(key_attrs, "IV").and_then(|v| parse_hex_iv(&v));
+                                    live_key = Some(HlsKeySpec {
+                                        key_uri: resolve_url(&uri, &playlist_url),
+                                        explicit_iv,
+                                    });
+                                }
+                            }
+                            continue;
+                        }
+                        if let Some(map_attrs) = line.strip_prefix("#EXT-X-MAP:") {
+                            if let Some(pm) = parse_hls_map_tag(map_attrs, &playlist_url) {
+                                live_init = Some(pm);
+                            }
+                            continue;
+                        }
+                        if let Some(br) = line.strip_prefix("#EXT-X-BYTERANGE:") {
+                            if let Some(r) = parse_hls_byterange(br, &mut live_prev_end) {
+                                live_br = Some(r);
+                            }
+                            continue;
+                        }
+                        if line.starts_with('#') {
+                            continue;
+                        }
+                        let seq = live_seq + live_idx;
+                        live_idx += 1;
+                        if seq > last_seen_seq {
+                            last_seen_seq = seq;
+                            segments.push(HlsSeg {
+                                url: resolve_url(line, &playlist_url),
+                                seq,
+                                key: live_key.clone(),
+                                init: live_init.clone(),
+                                byte_range: live_br.take(),
+                            });
+                            added += 1;
+                        } else {
+                            live_br.take();
+                        }
+                    }
+                    if added > 0 {
+                        total_segs = segments.len();
+                        empty_polls = 0;
+                        continue;
+                    }
+                }
+                empty_polls += 1;
+                if empty_polls < 3 && !live_ended {
+                    continue;
+                }
+            }
             break;
         };
         let (idx, data) = res.map_err(|e| MediaError::Ffmpeg(e.to_string()))?;
@@ -1613,6 +1713,7 @@ where
                     next_seg_index: done_segs,
                     bytes_written: total_bytes,
                     total_segs,
+                    media_sequence,
                 };
                 let _ = tokio::fs::write(&state_path, st.encode()).await;
                 return Err(e);
@@ -1646,6 +1747,7 @@ where
                 next_seg_index: done_segs,
                 bytes_written: total_bytes,
                 total_segs,
+                media_sequence,
             };
             let _ = tokio::fs::write(&state_path, st.encode()).await;
             last_state_save_seg = done_segs;
@@ -1935,11 +2037,23 @@ fn extract_dash_track_segment_urls(
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(1);
 
+        let timescale = extract_xml_attr(attrs, "timescale")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(1)
+            .max(1);
+        let pto = extract_xml_attr(attrs, "presentationTimeOffset")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let total_secs_opt = extract_xml_attr(mpd_xml, "mediaPresentationDuration")
+            .and_then(|raw| parse_iso8601_duration_secs(&raw));
+
         if let Some(tl) = tmpl_body.split("<SegmentTimeline>").nth(1) {
             let tl_end = tl.find("</SegmentTimeline>").unwrap_or(tl.len());
             let mut segs = Vec::new();
-            let mut cur_time: u64 = 0;
+            let mut cur_time: u64 = pto;
             let mut cur_num: u64 = start_num;
+            let period_end_ticks =
+                total_secs_opt.map(|s| ((s * timescale as f64).round() as u64).saturating_add(pto));
             for s_tag in tl[..tl_end].split("<S ").skip(1) {
                 if let Some(t) = extract_xml_attr(s_tag, "t").and_then(|v| v.parse::<u64>().ok()) {
                     cur_time = t;
@@ -1947,13 +2061,31 @@ fn extract_dash_track_segment_urls(
                 let d = extract_xml_attr(s_tag, "d")
                     .and_then(|v| v.parse::<u64>().ok())
                     .unwrap_or(0);
-                let repeat = extract_xml_attr(s_tag, "r")
+                let repeat_raw = extract_xml_attr(s_tag, "r")
                     .and_then(|v| v.parse::<i64>().ok())
-                    .unwrap_or(0)
-                    .max(0) as u64;
+                    .unwrap_or(0);
+                let repeat: u64 = if repeat_raw < 0 {
+                    if let (Some(end_ticks), true) = (period_end_ticks, d > 0) {
+                        end_ticks
+                            .saturating_sub(cur_time)
+                            .saturating_sub(1)
+                            .checked_div(d)
+                            .unwrap_or(0)
+                            .min(10_000)
+                    } else {
+                        0
+                    }
+                } else {
+                    repeat_raw as u64
+                };
                 for _ in 0..=repeat {
-                    let expanded =
-                        expand_dash_template(&media_tmpl, &best_rep_id, cur_num, cur_time, best_bw);
+                    let expanded = expand_dash_template(
+                        &media_tmpl,
+                        &best_rep_id,
+                        cur_num,
+                        cur_time.saturating_sub(pto),
+                        best_bw,
+                    );
                     segs.push(resolve_url(&expanded, &best_base_url));
                     cur_num += 1;
                     cur_time = cur_time.saturating_add(d);
@@ -1964,28 +2096,20 @@ fn extract_dash_track_segment_urls(
             }
         }
 
-        let timescale = extract_xml_attr(attrs, "timescale")
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(1)
-            .max(1);
         let seg_dur = extract_xml_attr(attrs, "duration")
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(0);
         if seg_dur > 0 {
-            let total_secs = extract_xml_attr(mpd_xml, "mediaPresentationDuration")
-                .and_then(|raw| parse_iso8601_duration_secs(&raw))
-                .ok_or_else(|| {
-                    MediaError::Ffmpeg(
-                        "DASH SegmentTemplate missing mediaPresentationDuration".into(),
-                    )
-                })?;
+            let total_secs = total_secs_opt.ok_or_else(|| {
+                MediaError::Ffmpeg("DASH SegmentTemplate missing mediaPresentationDuration".into())
+            })?;
             let count = ((total_secs * timescale as f64) / seg_dur as f64)
                 .ceil()
                 .max(1.0) as u64;
             let segs = (0..count)
                 .map(|i| {
                     let num = start_num + i;
-                    let time = i.saturating_mul(seg_dur);
+                    let time = i.saturating_mul(seg_dur).saturating_sub(pto);
                     let expanded =
                         expand_dash_template(&media_tmpl, &best_rep_id, num, time, best_bw);
                     resolve_url(&expanded, &best_base_url)
@@ -2158,6 +2282,7 @@ where
                 next_seg_index: done_segs,
                 bytes_written: total_bytes,
                 total_segs,
+                media_sequence: 0,
             };
             let _ = tokio::fs::write(&state_path, st.encode()).await;
             return Err(MediaError::Paused);
@@ -2194,6 +2319,7 @@ where
                     next_seg_index: done_segs,
                     bytes_written: total_bytes,
                     total_segs,
+                    media_sequence: 0,
                 };
                 let _ = tokio::fs::write(&state_path, st.encode()).await;
                 return Err(e);
@@ -2213,6 +2339,7 @@ where
                 next_seg_index: done_segs,
                 bytes_written: total_bytes,
                 total_segs,
+                media_sequence: 0,
             };
             let _ = tokio::fs::write(&state_path, st.encode()).await;
             last_state_save_seg = done_segs;
@@ -2221,6 +2348,81 @@ where
 
     file.flush().await?;
     drop(file);
+
+    if let Ok((aud_init, aud_segs)) = extract_dash_audio_segment_urls(&text, mpd_url) {
+        if !aud_segs.is_empty() {
+            let aud_part_path = part_path.with_extension("audio.part");
+            if let Ok(aud_raw) = tokio::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&aud_part_path)
+                .await
+            {
+                let mut aud_file = tokio::io::BufWriter::with_capacity(512 * 1024, aud_raw);
+                let mut aud_ok = true;
+                if let Some(init_u) = aud_init {
+                    match fetch_bytes_resilient(client, &init_u, None, hdrs_owned.as_ref()).await {
+                        Ok(b) => {
+                            if aud_file.write_all(&b).await.is_err() {
+                                aud_ok = false;
+                            }
+                        }
+                        Err(_) => aud_ok = false,
+                    }
+                }
+                if aud_ok {
+                    for seg_u in aud_segs {
+                        match fetch_bytes_resilient(client, &seg_u, None, hdrs_owned.as_ref()).await
+                        {
+                            Ok(b) => {
+                                if aud_file.write_all(&b).await.is_err() {
+                                    aud_ok = false;
+                                    break;
+                                }
+                            }
+                            Err(_) => {
+                                aud_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if aud_ok && aud_file.flush().await.is_ok() {
+                    drop(aud_file);
+                    let ffmpeg_bin = if cfg!(windows) {
+                        "ffmpeg.exe"
+                    } else {
+                        "ffmpeg"
+                    };
+                    if let Ok(out) = tokio::process::Command::new(ffmpeg_bin)
+                        .args(["-y", "-loglevel", "error", "-i"])
+                        .arg(&part_path)
+                        .args(["-i"])
+                        .arg(&aud_part_path)
+                        .args(["-c", "copy", "-movflags", "+faststart"])
+                        .arg(output_path)
+                        .output()
+                        .await
+                    {
+                        if out.status.success()
+                            && tokio::fs::metadata(output_path)
+                                .await
+                                .map(|m| m.len() > 0)
+                                .unwrap_or(false)
+                        {
+                            let _ = tokio::fs::remove_file(&part_path).await;
+                            let _ = tokio::fs::remove_file(&aud_part_path).await;
+                            let _ = tokio::fs::remove_file(&state_path).await;
+                            return Ok(total_bytes);
+                        }
+                    }
+                }
+                let _ = tokio::fs::remove_file(&aud_part_path).await;
+            }
+        }
+    }
+
     tokio::fs::rename(&part_path, output_path).await?;
     let _ = tokio::fs::remove_file(&state_path).await;
     Ok(total_bytes)

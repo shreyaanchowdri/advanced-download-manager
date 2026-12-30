@@ -237,6 +237,11 @@ export default function App() {
 
   const openTorrentDetails = useCallback(
     async (id: number) => {
+      if (id >= 4294957296) {
+        showToast('Torrent metadata is still initializing...');
+        return;
+      }
+      setTorrentDetails(null);
       setTorrentDetailsId(id);
       setTorrentDetailsLoading(true);
       try {
@@ -419,6 +424,8 @@ export default function App() {
   const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
   const lastTorrentSigRef = useRef('');
 
+  const sliderSaveTimerRef = useRef<number | null>(null);
+
   useEffect(() => {
     if (!isTauri) return;
     const syncBounds = () => {
@@ -428,6 +435,7 @@ export default function App() {
         !showCapturedDrawer &&
         !showBrowserMenu &&
         !showFiltersModal &&
+        !showBrowserTabsModal &&
         window.innerWidth >= 768;
       const rect = browserPaneRef.current?.getBoundingClientRect();
       invoke('set_browser_bounds', {
@@ -446,7 +454,7 @@ export default function App() {
       ro?.disconnect();
       window.removeEventListener('resize', syncBounds);
     };
-  }, [isTauri, view, browserPaneActive, showCapturedDrawer, showBrowserMenu, showFiltersModal, tabs.length]);
+  }, [isTauri, view, browserPaneActive, showCapturedDrawer, showBrowserMenu, showFiltersModal, showBrowserTabsModal, tabs.length]);
 
   const refreshDownloads = useCallback(async () => {
     if (!isTauri) return;
@@ -1151,7 +1159,7 @@ export default function App() {
   }
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-neutral-950 pt-[env(safe-area-inset-top)] pb-[max(env(safe-area-inset-bottom),0.65rem)] text-neutral-100 select-none md:pt-0 md:pb-0">
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-neutral-950 pt-[env(safe-area-inset-top)] text-neutral-100 select-none md:pt-0">
       {/* Top Toolbar (Desktop) / Clean Header (Mobile) */}
       <header className="flex shrink-0 items-center justify-between gap-2 border-b border-neutral-800 bg-neutral-900/95 px-3 py-2.5 md:py-2">
         <div className="flex min-w-0 items-center gap-2.5">
@@ -1581,14 +1589,21 @@ export default function App() {
                               void handleResumeTransfer(item);
                             }
                           } else if (dx < -72) {
-                            void handleRemoveTransfer(item, false);
-                            showToast(`Removed ${item.name}`);
+                            if (window.confirm(`Remove ${item.name}?`)) {
+                              void handleRemoveTransfer(item, false).then(() => {
+                                showToast(`Removed ${item.name}`);
+                              });
+                            }
                           }
                         }}
                         onClick={() => {
                           setSelectedKey(item.key);
                           if (item.kind === 'torrent') {
-                            void openTorrentDetails(item.raw.id);
+                            if (item.raw.status === 'initializing' || item.raw.id >= 4294957296) {
+                              showToast('Torrent metadata is still initializing...');
+                            } else {
+                              void openTorrentDetails(item.raw.id);
+                            }
                           } else {
                             setPropertiesItem(item.raw);
                           }
@@ -2296,7 +2311,10 @@ export default function App() {
                     type="button"
                     onClick={() => {
                       if (findQuery.trim()) {
-                        (window as unknown as { find?: (q: string) => boolean }).find?.(findQuery.trim());
+                        const found = (window as unknown as { find?: (q: string) => boolean }).find?.(findQuery.trim());
+                        if (!found) {
+                          showToast('Embedded WebView content is isolated — open in external browser for full-page Find');
+                        }
                       }
                     }}
                     className="rounded bg-emerald-600 px-2 py-0.5 text-[11px] font-semibold text-white"
@@ -2659,14 +2677,7 @@ export default function App() {
                         <button
                           type="button"
                           onClick={() => {
-                            try {
-                              const raw = document.cookie || '';
-                              const payload = JSON.stringify({ url: browserUrl, cookies: raw }, null, 2);
-                              navigator.clipboard?.writeText(payload).catch(() => {});
-                              showToast(raw ? 'Cookies copied as JSON' : 'No accessible JS cookies on this page');
-                            } catch {
-                              showToast('Cookie export unavailable');
-                            }
+                            showToast('Cookies are isolated inside the native WebView session');
                             setShowBrowserMenu(false);
                           }}
                           className="rounded-lg border border-neutral-800 bg-neutral-950 px-2 py-1.5 text-[11px] text-neutral-300 hover:bg-neutral-800"
@@ -2675,23 +2686,8 @@ export default function App() {
                         </button>
                         <button
                           type="button"
-                          onClick={async () => {
-                            try {
-                              const txt = (await navigator.clipboard?.readText()) || '';
-                              if (!txt.trim()) {
-                                showToast('Copy JSON or Netscape cookies first');
-                                return;
-                              }
-                              const parsed = txt.trim().startsWith('{')
-                                ? (JSON.parse(txt) as { cookies?: string }).cookies || ''
-                                : txt;
-                              parsed.split(';').forEach((kv) => {
-                                if (kv.includes('=')) document.cookie = kv.trim();
-                              });
-                              showToast('Cookies imported');
-                            } catch {
-                              showToast('Invalid cookie format in clipboard');
-                            }
+                          onClick={() => {
+                            showToast('Use Request Headers in Add Download or external browser for custom cookies');
                             setShowBrowserMenu(false);
                           }}
                           className="rounded-lg border border-neutral-800 bg-neutral-950 px-2 py-1.5 text-[11px] text-neutral-300 hover:bg-neutral-800"
@@ -3230,11 +3226,11 @@ export default function App() {
               </div>
               <div className="grid grid-cols-2 gap-4">
                 <div>
-                  <label className="text-xs text-neutral-400">Max Concurrent Downloads (1–8)</label>
+                  <label className="text-xs text-neutral-400">Max Concurrent Downloads (1–10)</label>
                   <input
                     type="number"
                     min={1}
-                    max={8}
+                    max={10}
                     value={settings.maxConcurrentDownloads}
                     onChange={(e) =>
                       setSettings({ ...settings, maxConcurrentDownloads: Number(e.target.value) })
@@ -3531,9 +3527,13 @@ export default function App() {
                     onClick={async () => {
                       if (!isTauri) return;
                       const next = !(handoffStatus?.enabled ?? false);
-                      const res = await invoke<typeof handoffStatus>('set_handoff_enabled', { enabled: next });
-                      setHandoffStatus(res);
-                      showToast(next ? 'PC Handoff receiver enabled' : 'PC Handoff receiver stopped');
+                      try {
+                        const res = await invoke<typeof handoffStatus>('set_handoff_enabled', { enabled: next });
+                        setHandoffStatus(res);
+                        showToast(next ? 'PC Handoff receiver enabled' : 'PC Handoff receiver stopped');
+                      } catch (err) {
+                        setErrorMsg(String(err));
+                      }
                     }}
                     className={`rounded-lg border px-3 py-1.5 text-xs font-semibold ${
                       handoffStatus?.enabled
@@ -3961,7 +3961,12 @@ export default function App() {
                   onChange={(e) => {
                     const updated = { ...settings, maxConcurrentDownloads: Number(e.target.value) };
                     setSettings(updated);
-                    if (isTauri) invoke('save_settings', { settings: updated }).catch(() => {});
+                    if (isTauri) {
+                      if (sliderSaveTimerRef.current) window.clearTimeout(sliderSaveTimerRef.current);
+                      sliderSaveTimerRef.current = window.setTimeout(() => {
+                        invoke('save_settings', { settings: updated }).catch((err) => setErrorMsg(String(err)));
+                      }, 300);
+                    }
                   }}
                   className="mt-1 w-full accent-emerald-500"
                 />
@@ -3982,7 +3987,12 @@ export default function App() {
                   onChange={(e) => {
                     const updated = { ...settings, defaultConnections: Number(e.target.value) };
                     setSettings(updated);
-                    if (isTauri) invoke('save_settings', { settings: updated }).catch(() => {});
+                    if (isTauri) {
+                      if (sliderSaveTimerRef.current) window.clearTimeout(sliderSaveTimerRef.current);
+                      sliderSaveTimerRef.current = window.setTimeout(() => {
+                        invoke('save_settings', { settings: updated }).catch((err) => setErrorMsg(String(err)));
+                      }, 300);
+                    }
                   }}
                   className="mt-1 w-full accent-cyan-500"
                 />
@@ -3999,29 +4009,34 @@ export default function App() {
         storageStats={storageStats}
         onClose={() => setAddSheetData(null)}
         onSubmit={async (payload) => {
-          await invoke('queue_download_from_sheet', {
-            params: {
-              url: payload.url,
-              filename: payload.filename,
-              destination: payload.destination,
-              start_immediately: payload.startImmediately,
-              wifi_only: payload.wifiOnly,
-              source_page: payload.sourcePage ?? null,
-              headers: payload.headers ?? null,
-              media_type: payload.mediaType ?? null,
-              duration_secs: payload.durationSecs ?? null,
-              resolution: payload.resolution ?? null,
-              parts_total: payload.partsTotal ?? null,
-              can_resume: payload.canResume ?? null,
-              subtitles: payload.subtitles,
-            },
-          });
-          setAddSheetData(null);
-          setShowCapturedDrawer(false);
-          setUrlInput('');
-          setView('transfers');
-          await refreshDownloads();
-          showToast(payload.startImmediately ? 'Download started' : 'Added to Transfers');
+          try {
+            await invoke('queue_download_from_sheet', {
+              params: {
+                url: payload.url,
+                filename: payload.filename,
+                destination: payload.destination,
+                start_immediately: payload.startImmediately,
+                wifi_only: payload.wifiOnly,
+                source_page: payload.sourcePage ?? null,
+                headers: payload.headers ?? null,
+                media_type: payload.mediaType ?? null,
+                duration_secs: payload.durationSecs ?? null,
+                resolution: payload.resolution ?? null,
+                parts_total: payload.partsTotal ?? null,
+                can_resume: payload.canResume ?? null,
+                subtitles: payload.subtitles,
+              },
+            });
+            setAddSheetData(null);
+            setShowCapturedDrawer(false);
+            setUrlInput('');
+            setView('transfers');
+            await refreshDownloads();
+            showToast(payload.startImmediately ? 'Download started' : 'Added to Transfers');
+          } catch (err) {
+            setErrorMsg(String(err));
+            throw err;
+          }
         }}
         onCopy={(t) => {
           navigator.clipboard?.writeText(t).catch(() => {});
@@ -4064,9 +4079,13 @@ export default function App() {
         }}
         onOpenFile={handleOpenCompletedFile}
         onToggleWifiOnly={async (id, wifiOnly) => {
-          await invoke('set_download_wifi_only', { id, wifiOnly });
-          await refreshDownloads();
-          setPropertiesItem((prev) => (prev && prev.id === id ? { ...prev, wifiOnly } : prev));
+          try {
+            await invoke('set_download_wifi_only', { id, wifiOnly });
+            await refreshDownloads();
+            setPropertiesItem((prev) => (prev && prev.id === id ? { ...prev, wifiOnly } : prev));
+          } catch (err) {
+            setErrorMsg(String(err));
+          }
         }}
         formatBytes={formatBytes}
         isLight={resolvedTheme === 'light'}
