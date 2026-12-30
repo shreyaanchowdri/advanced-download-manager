@@ -1541,9 +1541,16 @@ where
     file.seek(std::io::SeekFrom::Start(total_bytes)).await?;
 
     let mut last_written_init: Option<HlsInitMap> = None;
+    let mut next_spawn_idx = done_segs;
+    let mut completed_buf: std::collections::BTreeMap<usize, Vec<u8>> =
+        std::collections::BTreeMap::new();
+    let mut set = tokio::task::JoinSet::new();
+    let max_reorder_window = chunk_size.saturating_mul(3).max(chunk_size);
+    let mut last_state_save_seg = done_segs;
 
-    for chunk in segments[done_segs..].chunks(chunk_size) {
+    loop {
         if pause_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            set.abort_all();
             file.flush().await?;
             let st = SegmentResumeState {
                 next_seg_index: done_segs,
@@ -1554,8 +1561,13 @@ where
             return Err(MediaError::Paused);
         }
 
-        let mut set = tokio::task::JoinSet::new();
-        for (idx, seg) in chunk.iter().enumerate() {
+        while set.len() < chunk_size
+            && next_spawn_idx < total_segs
+            && next_spawn_idx.saturating_sub(done_segs) < max_reorder_window
+        {
+            let idx = next_spawn_idx;
+            next_spawn_idx += 1;
+            let seg = &segments[idx];
             let c = client.clone();
             let u = seg.url.clone();
             let seq = seg.seq;
@@ -1580,26 +1592,31 @@ where
                 (idx, decrypted)
             });
         }
-        let mut ordered: Vec<Option<Vec<u8>>> = vec![None; chunk.len()];
-        while let Some(res) = set.join_next().await {
-            let (idx, data) = res.map_err(|e| MediaError::Ffmpeg(e.to_string()))?;
-            match data {
-                Ok(b) => ordered[idx] = Some(b),
-                Err(e) => {
-                    on_status(&format!("Reconnecting... (Part {done_segs}/{total_segs})"));
-                    let _ = file.flush().await;
-                    let st = SegmentResumeState {
-                        next_seg_index: done_segs,
-                        bytes_written: total_bytes,
-                        total_segs,
-                    };
-                    let _ = tokio::fs::write(&state_path, st.encode()).await;
-                    return Err(e);
-                }
+
+        let Some(res) = set.join_next().await else {
+            break;
+        };
+        let (idx, data) = res.map_err(|e| MediaError::Ffmpeg(e.to_string()))?;
+        match data {
+            Ok(b) => {
+                completed_buf.insert(idx, b);
+            }
+            Err(e) => {
+                set.abort_all();
+                on_status(&format!("Reconnecting... (Part {done_segs}/{total_segs})"));
+                let _ = file.flush().await;
+                let st = SegmentResumeState {
+                    next_seg_index: done_segs,
+                    bytes_written: total_bytes,
+                    total_segs,
+                };
+                let _ = tokio::fs::write(&state_path, st.encode()).await;
+                return Err(e);
             }
         }
-        for (idx, bytes_opt) in ordered.into_iter().enumerate() {
-            if let Some(init_spec) = &chunk[idx].init {
+
+        while let Some(bytes) = completed_buf.remove(&done_segs) {
+            if let Some(init_spec) = &segments[done_segs].init {
                 if last_written_init.as_ref() != Some(init_spec) {
                     let init_bytes = fetch_bytes_resilient(
                         client,
@@ -1613,20 +1630,22 @@ where
                     last_written_init = Some(init_spec.clone());
                 }
             }
-            if let Some(bytes) = bytes_opt {
-                total_bytes += bytes.len() as u64;
-                file.write_all(&bytes).await?;
-                done_segs += 1;
-                on_progress(total_bytes, done_segs, total_segs);
-            }
+            total_bytes += bytes.len() as u64;
+            file.write_all(&bytes).await?;
+            done_segs += 1;
+            on_progress(total_bytes, done_segs, total_segs);
         }
-        file.flush().await?;
-        let st = SegmentResumeState {
-            next_seg_index: done_segs,
-            bytes_written: total_bytes,
-            total_segs,
-        };
-        let _ = tokio::fs::write(&state_path, st.encode()).await;
+
+        if done_segs.saturating_sub(last_state_save_seg) >= chunk_size || done_segs == total_segs {
+            file.flush().await?;
+            let st = SegmentResumeState {
+                next_seg_index: done_segs,
+                bytes_written: total_bytes,
+                total_segs,
+            };
+            let _ = tokio::fs::write(&state_path, st.encode()).await;
+            last_state_save_seg = done_segs;
+        }
     }
 
     file.flush().await?;
@@ -2120,8 +2139,16 @@ where
         }
     }
 
-    for chunk in segments[done_segs..].chunks(chunk_size) {
+    let mut next_spawn_idx = done_segs;
+    let mut completed_buf: std::collections::BTreeMap<usize, Vec<u8>> =
+        std::collections::BTreeMap::new();
+    let mut set = tokio::task::JoinSet::new();
+    let max_reorder_window = chunk_size.saturating_mul(3).max(chunk_size);
+    let mut last_state_save_seg = done_segs;
+
+    loop {
         if pause_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            set.abort_all();
             file.flush().await?;
             let st = SegmentResumeState {
                 next_seg_index: done_segs,
@@ -2132,47 +2159,60 @@ where
             return Err(MediaError::Paused);
         }
 
-        let mut set = tokio::task::JoinSet::new();
-        for (idx, seg_url) in chunk.iter().enumerate() {
+        while set.len() < chunk_size
+            && next_spawn_idx < total_segs
+            && next_spawn_idx.saturating_sub(done_segs) < max_reorder_window
+        {
+            let idx = next_spawn_idx;
+            next_spawn_idx += 1;
             let c = client.clone();
-            let u = seg_url.clone();
+            let u = segments[idx].clone();
             let h = hdrs_owned.clone();
             set.spawn(async move {
                 let b = fetch_bytes_resilient(&c, &u, None, h.as_ref()).await;
                 (idx, b)
             });
         }
-        let mut ordered: Vec<Option<Vec<u8>>> = vec![None; chunk.len()];
-        while let Some(res) = set.join_next().await {
-            let (idx, data) = res.map_err(|e| MediaError::Ffmpeg(e.to_string()))?;
-            match data {
-                Ok(b) => ordered[idx] = Some(b),
-                Err(e) => {
-                    on_status(&format!("Reconnecting... (Part {done_segs}/{total_segs})"));
-                    let _ = file.flush().await;
-                    let st = SegmentResumeState {
-                        next_seg_index: done_segs,
-                        bytes_written: total_bytes,
-                        total_segs,
-                    };
-                    let _ = tokio::fs::write(&state_path, st.encode()).await;
-                    return Err(e);
-                }
+
+        let Some(res) = set.join_next().await else {
+            break;
+        };
+        let (idx, data) = res.map_err(|e| MediaError::Ffmpeg(e.to_string()))?;
+        match data {
+            Ok(b) => {
+                completed_buf.insert(idx, b);
+            }
+            Err(e) => {
+                set.abort_all();
+                on_status(&format!("Reconnecting... (Part {done_segs}/{total_segs})"));
+                let _ = file.flush().await;
+                let st = SegmentResumeState {
+                    next_seg_index: done_segs,
+                    bytes_written: total_bytes,
+                    total_segs,
+                };
+                let _ = tokio::fs::write(&state_path, st.encode()).await;
+                return Err(e);
             }
         }
-        for bytes in ordered.into_iter().flatten() {
+
+        while let Some(bytes) = completed_buf.remove(&done_segs) {
             total_bytes += bytes.len() as u64;
             file.write_all(&bytes).await?;
             done_segs += 1;
             on_progress(total_bytes, done_segs, total_segs);
         }
-        file.flush().await?;
-        let st = SegmentResumeState {
-            next_seg_index: done_segs,
-            bytes_written: total_bytes,
-            total_segs,
-        };
-        let _ = tokio::fs::write(&state_path, st.encode()).await;
+
+        if done_segs.saturating_sub(last_state_save_seg) >= chunk_size || done_segs == total_segs {
+            file.flush().await?;
+            let st = SegmentResumeState {
+                next_seg_index: done_segs,
+                bytes_written: total_bytes,
+                total_segs,
+            };
+            let _ = tokio::fs::write(&state_path, st.encode()).await;
+            last_state_save_seg = done_segs;
+        }
     }
 
     file.flush().await?;
@@ -2299,5 +2339,77 @@ mod tests {
         assert!(urls.contains(&"https://example.com/docs/manual.pdf"));
         assert!(urls.contains(&"https://cdn.example.com/movie.mp4"));
         assert!(urls.contains(&"https://cdn.example.com/live/master.m3u8?token=1"));
+    }
+
+    #[tokio::test]
+    async fn sliding_window_hls_preserves_order_and_resume_state() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let body: Vec<u8> = match path {
+                        "/index.m3u8" => b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:2.0,\n/seg0.ts\n#EXTINF:2.0,\n/seg1.ts\n#EXTINF:2.0,\n/seg2.ts\n#EXT-X-ENDLIST\n".to_vec(),
+                        "/seg0.ts" => {
+                            // Delay seg0 slightly so seg1 and seg2 finish first out-of-order
+                            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                            b"SEG0-".to_vec()
+                        }
+                        "/seg1.ts" => b"SEG1-".to_vec(),
+                        "/seg2.ts" => b"SEG2".to_vec(),
+                        _ => b"".to_vec(),
+                    };
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                });
+            }
+        });
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp_dir =
+            std::env::temp_dir().join(format!("adm-hls-sw-{}-{}", std::process::id(), nanos));
+        tokio::fs::create_dir_all(&tmp_dir).await.unwrap();
+        let out = tmp_dir.join("video.ts");
+        let client = NetworkClient::new().unwrap();
+        let url = format!("http://127.0.0.1:{port}/index.m3u8");
+        let bytes = download_hls_to_file_resumable_with_concurrency(
+            &client,
+            &url,
+            &out,
+            None,
+            None,
+            3,
+            |_, _, _| {},
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(bytes, 14);
+        assert_eq!(tokio::fs::read(&out).await.unwrap(), b"SEG0-SEG1-SEG2");
+        srv.abort();
+        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
     }
 }

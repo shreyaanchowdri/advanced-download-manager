@@ -207,6 +207,49 @@ impl StorageRepository {
         Ok(())
     }
 
+    pub async fn upsert_segment(
+        &self,
+        download_id: &str,
+        seg: &SegmentRecord,
+    ) -> Result<(), StorageError> {
+        let mut tx = self.pool.begin().await?;
+        let updated = sqlx::query(
+            r#"
+            UPDATE download_segments
+            SET start_byte = ?, end_byte = ?, downloaded_bytes = ?, done = ?
+            WHERE download_id = ? AND segment_index = ?
+            "#,
+        )
+        .bind(seg.start_byte as i64)
+        .bind(seg.end_byte.map(|v| v as i64))
+        .bind(seg.downloaded_bytes as i64)
+        .bind(if seg.done { 1 } else { 0 })
+        .bind(download_id)
+        .bind(seg.segment_index)
+        .execute(&mut *tx)
+        .await?;
+
+        if updated.rows_affected() == 0 {
+            sqlx::query(
+                r#"
+                INSERT INTO download_segments (
+                    download_id, segment_index, start_byte, end_byte, downloaded_bytes, done
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                "#,
+            )
+            .bind(download_id)
+            .bind(seg.segment_index)
+            .bind(seg.start_byte as i64)
+            .bind(seg.end_byte.map(|v| v as i64))
+            .bind(seg.downloaded_bytes as i64)
+            .bind(if seg.done { 1 } else { 0 })
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn list_segments(
         &self,
         download_id: &str,

@@ -56,6 +56,29 @@ pub fn split_byte_ranges(total_size: u64, connections: u8) -> Vec<(u64, u64)> {
     ranges
 }
 
+/// Splits an active `[start_byte, end_byte]` range in half if at least `min_steal_bytes * 2`
+/// remain past `downloaded_bytes`. Returns `(victim_new_end, stolen_start, stolen_end)`.
+pub fn try_steal_range(
+    start_byte: u64,
+    downloaded_bytes: u64,
+    end_byte: u64,
+    min_steal_bytes: u64,
+) -> Option<(u64, u64, u64)> {
+    let cur_pos = start_byte.saturating_add(downloaded_bytes);
+    if cur_pos > end_byte {
+        return None;
+    }
+    let remaining = end_byte - cur_pos + 1;
+    if min_steal_bytes == 0 || remaining < min_steal_bytes.saturating_mul(2) {
+        return None;
+    }
+    let mid = cur_pos + remaining / 2;
+    if mid <= cur_pos || mid > end_byte {
+        return None;
+    }
+    Some((mid - 1, mid, end_byte))
+}
+
 pub struct DownloadEngine {
     pub storage: StorageRepository,
     network: Arc<RwLock<NetworkClient>>,
@@ -524,11 +547,23 @@ impl DownloadEngine {
         self.storage.upsert_download(job).await?;
         emit_progress_opt(progress_tx, job);
 
+        #[derive(Clone)]
+        struct ActiveRange {
+            start: u64,
+            downloaded: Arc<AtomicU64>,
+            end: Arc<AtomicU64>,
+        }
+
         let total_counter = Arc::new(AtomicU64::new(initial_total_downloaded));
         let pending: std::collections::VecDeque<SegmentRecord> =
             segments.iter().filter(|s| !s.done).cloned().collect();
         let worker_count = (job.connections as usize).max(1).min(pending.len().max(1));
         let queue = Arc::new(tokio::sync::Mutex::new(pending));
+        let active_ranges: Arc<tokio::sync::Mutex<HashMap<i64, ActiveRange>>> =
+            Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let next_seg_idx = Arc::new(std::sync::atomic::AtomicI64::new(
+            segments.iter().map(|s| s.segment_index).max().unwrap_or(0) + 1,
+        ));
         let mut handles = Vec::with_capacity(worker_count);
 
         for _ in 0..worker_count {
@@ -541,6 +576,8 @@ impl DownloadEngine {
             let hdrs = custom_headers.clone();
             let counter = Arc::clone(&total_counter);
             let q = Arc::clone(&queue);
+            let active_map = Arc::clone(&active_ranges);
+            let idx_gen = Arc::clone(&next_seg_idx);
             let mut rx = ctrl_rx.clone();
 
             handles.push(tokio::spawn(async move {
@@ -552,10 +589,70 @@ impl DownloadEngine {
                         let mut guard = q.lock().await;
                         guard.pop_front()
                     };
-                    let Some(seg) = next_seg else {
-                        break;
+                    let seg = match next_seg {
+                        Some(s) => s,
+                        None => {
+                            let stolen = {
+                                let guard = active_map.lock().await;
+                                let mut best: Option<(i64, u64, u64, u64, Arc<AtomicU64>)> = None;
+                                let mut best_rem = 0u64;
+                                for (k, ar) in guard.iter() {
+                                    let end = ar.end.load(Ordering::SeqCst);
+                                    let dl = ar.downloaded.load(Ordering::SeqCst);
+                                    let cur = ar.start.saturating_add(dl);
+                                    if cur <= end {
+                                        let rem = end - cur + 1;
+                                        if rem > best_rem {
+                                            if let Some((v_end, s_start, s_end)) =
+                                                try_steal_range(ar.start, dl, end, 256 * 1024)
+                                            {
+                                                best_rem = rem;
+                                                best = Some((
+                                                    *k,
+                                                    v_end,
+                                                    s_start,
+                                                    s_end,
+                                                    Arc::clone(&ar.end),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some((_, v_end, s_start, s_end, end_atom)) = best {
+                                    end_atom.store(v_end, Ordering::SeqCst);
+                                    let new_idx = idx_gen.fetch_add(1, Ordering::Relaxed);
+                                    Some(SegmentRecord {
+                                        segment_index: new_idx,
+                                        start_byte: s_start,
+                                        end_byte: Some(s_end),
+                                        downloaded_bytes: 0,
+                                        done: false,
+                                    })
+                                } else {
+                                    None
+                                }
+                            };
+                            let Some(stolen_seg) = stolen else {
+                                break;
+                            };
+                            storage.upsert_segment(&download_id, &stolen_seg).await?;
+                            stolen_seg
+                        }
                     };
-                    download_segment(
+                    let seg_idx = seg.segment_index;
+                    let shared_dl = Arc::new(AtomicU64::new(seg.downloaded_bytes));
+                    let shared_end = seg.end_byte.map(|e| Arc::new(AtomicU64::new(e)));
+                    if let Some(ref end_atom) = shared_end {
+                        active_map.lock().await.insert(
+                            seg_idx,
+                            ActiveRange {
+                                start: seg.start_byte,
+                                downloaded: Arc::clone(&shared_dl),
+                                end: Arc::clone(end_atom),
+                            },
+                        );
+                    }
+                    let res = download_segment(
                         network.clone(),
                         storage.clone(),
                         speed_limiter.clone(),
@@ -565,9 +662,13 @@ impl DownloadEngine {
                         hdrs.clone(),
                         seg,
                         Arc::clone(&counter),
+                        shared_end,
+                        Some(shared_dl),
                         &mut rx,
                     )
-                    .await?;
+                    .await;
+                    active_map.lock().await.remove(&seg_idx);
+                    res?;
                 }
                 Ok::<(), DownloadError>(())
             }));
@@ -669,6 +770,8 @@ async fn download_segment(
     custom_headers: Option<HashMap<String, String>>,
     mut seg: SegmentRecord,
     total_counter: Arc<AtomicU64>,
+    shared_end: Option<Arc<AtomicU64>>,
+    shared_downloaded: Option<Arc<AtomicU64>>,
     ctrl_rx: &mut watch::Receiver<ControlSignal>,
 ) -> Result<(), DownloadError> {
     const MAX_RETRIES: u32 = 3;
@@ -688,6 +791,8 @@ async fn download_segment(
             custom_headers.as_ref(),
             &mut seg,
             &total_counter,
+            shared_end.as_ref(),
+            shared_downloaded.as_ref(),
             ctrl_rx,
         )
         .await
@@ -720,6 +825,8 @@ async fn download_segment_once(
     custom_headers: Option<&HashMap<String, String>>,
     seg: &mut SegmentRecord,
     total_counter: &Arc<AtomicU64>,
+    shared_end: Option<&Arc<AtomicU64>>,
+    shared_downloaded: Option<&Arc<AtomicU64>>,
     ctrl_rx: &mut watch::Receiver<ControlSignal>,
 ) -> Result<(), DownloadError> {
     let ppath = part_path(dest, seg.segment_index);
@@ -817,6 +924,9 @@ async fn download_segment_once(
                     Some(Ok(bytes)) => {
                         let mut slice = &bytes[..];
                         let mut hit_end = false;
+                        if let Some(end_atom) = shared_end {
+                            seg.end_byte = Some(end_atom.load(Ordering::SeqCst));
+                        }
                         if let Some(end) = seg.end_byte {
                             let expected_len = end - seg.start_byte + 1;
                             let remaining = expected_len.saturating_sub(seg.downloaded_bytes);
@@ -832,6 +942,9 @@ async fn download_segment_once(
                             _ = ctrl_rx.changed() => {
                                 if *ctrl_rx.borrow() != ControlSignal::Running {
                                     file.flush().await?;
+                                    if let Some(end_atom) = shared_end {
+                                        seg.end_byte = Some(end_atom.load(Ordering::SeqCst));
+                                    }
                                     storage
                                         .update_segment_progress(download_id, seg.segment_index, seg.downloaded_bytes, false)
                                         .await?;
@@ -843,6 +956,9 @@ async fn download_segment_once(
                         file.write_all(slice).await?;
                         let len = slice.len() as u64;
                         seg.downloaded_bytes += len;
+                        if let Some(dl_atom) = shared_downloaded {
+                            dl_atom.store(seg.downloaded_bytes, Ordering::Relaxed);
+                        }
                         since_flush += len;
                         total_counter.fetch_add(len, Ordering::Relaxed);
 
@@ -870,6 +986,12 @@ async fn download_segment_once(
     }
 
     file.flush().await?;
+    if let Some(end_atom) = shared_end {
+        let dyn_end = end_atom.load(Ordering::SeqCst);
+        if seg.end_byte != Some(dyn_end) {
+            seg.end_byte = Some(dyn_end);
+        }
+    }
     if let Some(end) = seg.end_byte {
         let expected_len = end - seg.start_byte + 1;
         if seg.downloaded_bytes < expected_len {
@@ -887,9 +1009,8 @@ async fn download_segment_once(
             )));
         }
     }
-    storage
-        .update_segment_progress(download_id, seg.segment_index, seg.downloaded_bytes, true)
-        .await?;
+    seg.done = true;
+    storage.upsert_segment(download_id, seg).await?;
     Ok(())
 }
 
@@ -924,7 +1045,10 @@ async fn merge_part_files(dest: &str, segments: &[SegmentRecord]) -> Result<(), 
         .await?;
     let mut out = BufWriter::with_capacity(2 * 1024 * 1024, raw_out);
 
-    for seg in segments {
+    let mut ordered = segments.to_vec();
+    ordered.sort_by_key(|s| s.start_byte);
+
+    for seg in &ordered {
         let p = part_path(dest, seg.segment_index);
         let mut inp = BufReader::with_capacity(2 * 1024 * 1024, fs::File::open(&p).await?);
         tokio::io::copy(&mut inp, &mut out).await?;
@@ -1269,6 +1393,59 @@ mod tests {
             .await;
 
         assert!(res.is_err());
+        let _ = fs::remove_dir_all(&tmp_dir).await;
+    }
+
+    #[test]
+    fn try_steal_range_splits_cleanly_without_overlap_or_gap() {
+        let (v_end, s_start, s_end) = try_steal_range(0, 100, 999, 200).unwrap();
+        assert_eq!(v_end + 1, s_start);
+        assert_eq!(s_end, 999);
+        assert_eq!(v_end, 549);
+        assert_eq!(s_start, 550);
+        // Too small to steal returns None
+        assert!(try_steal_range(0, 700, 999, 200).is_none());
+        assert!(try_steal_range(0, 1000, 999, 200).is_none());
+    }
+
+    #[tokio::test]
+    async fn merge_part_files_orders_stolen_segments_by_start_byte() {
+        let tmp_dir = std::env::temp_dir().join(format!("adm-steal-merge-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp_dir).await.unwrap();
+        let dest = tmp_dir.join("out.bin");
+        let dest_str = dest.to_string_lossy().to_string();
+
+        // Simulate seg 0 split into seg 0 [0..4] and stolen seg 2 [5..9], before seg 1 [10..14]
+        fs::write(part_path(&dest_str, 0), b"AAAAA").await.unwrap();
+        fs::write(part_path(&dest_str, 2), b"BBBBB").await.unwrap();
+        fs::write(part_path(&dest_str, 1), b"CCCCC").await.unwrap();
+
+        let segs = vec![
+            SegmentRecord {
+                segment_index: 0,
+                start_byte: 0,
+                end_byte: Some(4),
+                downloaded_bytes: 5,
+                done: true,
+            },
+            SegmentRecord {
+                segment_index: 1,
+                start_byte: 10,
+                end_byte: Some(14),
+                downloaded_bytes: 5,
+                done: true,
+            },
+            SegmentRecord {
+                segment_index: 2,
+                start_byte: 5,
+                end_byte: Some(9),
+                downloaded_bytes: 5,
+                done: true,
+            },
+        ];
+
+        merge_part_files(&dest_str, &segs).await.unwrap();
+        assert_eq!(fs::read(&dest).await.unwrap(), b"AAAAABBBBBCCCCC");
         let _ = fs::remove_dir_all(&tmp_dir).await;
     }
 }
