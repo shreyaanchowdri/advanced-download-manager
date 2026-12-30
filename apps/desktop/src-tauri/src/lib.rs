@@ -2109,6 +2109,10 @@ async fn download_media(
         .map_err(|e| e.to_string())?;
     let _ = app.emit("download-progress", job.clone());
 
+    let data_dir_bg = state.data_dir.clone();
+    let default_dest_state_bg = state.default_dest.clone();
+    let download_meta_bg = Arc::clone(&state.download_meta);
+    let media_pause_flags_bg = Arc::clone(&state.media_pause_flags);
     let storage = state.engine.storage.clone();
     let engine_ref = Arc::clone(&state.engine);
     let app_bg = app.clone();
@@ -2137,7 +2141,15 @@ async fn download_media(
                     .create_job(aud_req, &default_dest_bg, default_conns)
                     .await
                 {
-                    spawn_download_task(app_bg.clone(), Arc::clone(&engine_ref), aud_job.id);
+                    spawn_download_task_with_queue(
+                        app_bg.clone(),
+                        Arc::clone(&engine_ref),
+                        data_dir_bg.clone(),
+                        default_dest_state_bg.clone(),
+                        Arc::clone(&download_meta_bg),
+                        Arc::clone(&media_pause_flags_bg),
+                        aud_job.id,
+                    );
                 }
             }
             let client = engine_ref.network_client().await;
@@ -2156,12 +2168,19 @@ async fn download_media(
                 let _ = engine_ref.run_download(&job.id, Some(ptx)).await;
                 return;
             }
+            let pause_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            {
+                let mut flags = media_pause_flags_bg.lock().await;
+                flags.insert(job.id.clone(), Arc::clone(&pause_flag));
+            }
             let res = if lower_v.contains(".mpd") {
-                download_dash_to_file_with_headers(
+                download_dash_to_file_resumable_with_concurrency(
                     &client,
                     &video_url,
                     &dest,
                     hdrs_bg.as_ref(),
+                    Some(pause_flag.as_ref()),
+                    8,
                     |bytes, done, total| {
                         if last_emit.elapsed().as_millis() >= 400 || done == total {
                             last_emit = std::time::Instant::now();
@@ -2172,14 +2191,17 @@ async fn download_media(
                             let _ = app_bg.emit("download-progress", job.clone());
                         }
                     },
+                    |_| {},
                 )
                 .await
             } else {
-                download_hls_to_file_with_headers(
+                download_hls_to_file_resumable_with_concurrency(
                     &client,
                     &video_url,
                     &dest,
                     hdrs_bg.as_ref(),
+                    Some(pause_flag.as_ref()),
+                    8,
                     |bytes, done, total| {
                         if last_emit.elapsed().as_millis() >= 400 || done == total {
                             last_emit = std::time::Instant::now();
@@ -2190,11 +2212,31 @@ async fn download_media(
                             let _ = app_bg.emit("download-progress", job.clone());
                         }
                     },
+                    |_| {},
                 )
                 .await
             };
+            {
+                let mut flags = media_pause_flags_bg.lock().await;
+                if flags
+                    .get(&job.id)
+                    .is_some_and(|existing| Arc::ptr_eq(existing, &pause_flag))
+                {
+                    flags.remove(&job.id);
+                }
+            }
+            let was_cancelled = media_cancel_set().lock().await.remove(&job.id);
             match res {
                 Ok(total_bytes) => {
+                    if !dest.exists() {
+                        let ts_alt = dest.with_extension("ts");
+                        if ts_alt.exists() {
+                            job.destination = ts_alt.to_string_lossy().to_string();
+                            if let Some(fname) = ts_alt.file_name().and_then(|s| s.to_str()) {
+                                job.filename = fname.to_string();
+                            }
+                        }
+                    }
                     job.total_bytes = Some(total_bytes);
                     job.downloaded_bytes = total_bytes;
                     job.percentage = Some(100.0);
@@ -2202,17 +2244,41 @@ async fn download_media(
                     job.eta_seconds = None;
                     job.status = DownloadStatus::Completed;
                 }
+                Err(media_engine::MediaError::Paused) => {
+                    job.speed_bytes_per_second = 0;
+                    job.eta_seconds = None;
+                    job.status = if was_cancelled {
+                        DownloadStatus::Cancelled
+                    } else {
+                        DownloadStatus::Paused
+                    };
+                }
                 Err(e) => {
                     job.speed_bytes_per_second = 0;
                     job.eta_seconds = None;
-                    job.status = DownloadStatus::Failed;
-                    job.error = Some(e.to_string());
+                    job.status = if was_cancelled {
+                        DownloadStatus::Cancelled
+                    } else {
+                        DownloadStatus::Failed
+                    };
+                    job.error = if was_cancelled {
+                        None
+                    } else {
+                        Some(e.to_string())
+                    };
                 }
             }
         }
         #[cfg(not(target_os = "android"))]
         {
-            let _ = (default_dest_bg, default_conns);
+            let _ = (
+                default_dest_bg,
+                default_conns,
+                data_dir_bg,
+                default_dest_state_bg,
+                download_meta_bg,
+                media_pause_flags_bg,
+            );
             if matches!(protection_status, ProtectionStatus::EncryptedMedia) {
                 let client = engine_ref.network_client().await;
                 let mut last_emit = std::time::Instant::now();
@@ -4737,9 +4803,10 @@ pub fn run() {
                                             d.eta_seconds = None;
                                             d.error = Some("Waiting for Wi-Fi".to_string());
                                             let _ = engine_notify.storage.upsert_download(&d).await;
+                                            let meta = meta_snap.get(&d.id);
                                             let _ = app_notify.emit(
                                                 "download-progress",
-                                                enrich_download(d, meta_snap.get(&d.id)),
+                                                enrich_download(d, meta),
                                             );
                                         }
                                     }
@@ -4767,10 +4834,9 @@ pub fn run() {
                                         d.eta_seconds = None;
                                         d.error = Some("Reconnecting (offline)...".to_string());
                                         let _ = engine_notify.storage.upsert_download(&d).await;
-                                        let _ = app_notify.emit(
-                                            "download-progress",
-                                            enrich_download(d, meta_snap.get(&d.id)),
-                                        );
+                                        let meta = meta_snap.get(&d.id);
+                                        let _ = app_notify
+                                            .emit("download-progress", enrich_download(d, meta));
                                     }
                                 }
                             }
