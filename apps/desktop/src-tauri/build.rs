@@ -7,6 +7,7 @@ fn patch_android_manifest() {
         let nsc_xml = concat!(
             "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n",
             "<network-security-config>\n",
+            "    <base-config cleartextTrafficPermitted=\"true\" />\n",
             "    <domain-config cleartextTrafficPermitted=\"true\">\n",
             "        <domain includeSubdomains=\"false\">127.0.0.1</domain>\n",
             "        <domain includeSubdomains=\"false\">localhost</domain>\n",
@@ -106,11 +107,26 @@ fn patch_android_manifest() {
         }
     }
 
+    let find_main_activity_end = |xml: &str| -> Option<usize> {
+        let marker = xml
+            .find(".MainActivity")
+            .or_else(|| xml.find("MainActivity"))?;
+        xml[marker..].find("</activity>").map(|rel| marker + rel)
+    };
+
     if !content.contains("android:scheme=\"magnet\"") {
         let intent = "            <intent-filter>\n                <action android:name=\"android.intent.action.VIEW\" />\n                <category android:name=\"android.intent.category.DEFAULT\" />\n                <category android:name=\"android.intent.category.BROWSABLE\" />\n                <data android:scheme=\"magnet\" />\n            </intent-filter>\n";
-        if let Some(pos) = content.find("</activity>") {
+        if let Some(pos) = find_main_activity_end(&content).or_else(|| content.find("</activity>"))
+        {
             content.insert_str(pos, intent);
         }
+    }
+
+    if content.contains("android:pathPattern=\".*\\\\.torrent\"") {
+        content = content.replace(
+            "android:pathPattern=\".*\\\\.torrent\"",
+            "android:pathPattern=\".*\\.torrent\"",
+        );
     }
 
     if !content.contains("application/x-bittorrent") {
@@ -134,10 +150,11 @@ fn patch_android_manifest() {
             "                <data android:scheme=\"http\" />\n",
             "                <data android:scheme=\"https\" />\n",
             "                <data android:host=\"*\" />\n",
-            "                <data android:pathPattern=\".*\\\\.torrent\" />\n",
+            "                <data android:pathPattern=\".*\\.torrent\" />\n",
             "            </intent-filter>\n"
         );
-        if let Some(pos) = content.find("</activity>") {
+        if let Some(pos) = find_main_activity_end(&content).or_else(|| content.find("</activity>"))
+        {
             content.insert_str(pos, torrent_intent);
         }
     }
@@ -189,24 +206,37 @@ class DownloadForegroundService : Service() {
     private val completedChannelId = "adm_completed"
     private val notifId = 1001
     private var idleTicks = 0
-    private val notifiedCompleted = Collections.synchronizedSet(HashSet<String>())
+    private val notifiedCompleted = LinkedHashSet<String>()
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     private val ticker = object : Runnable {
         override fun run() {
             updateNotificationFromStatus()
-            handler.postDelayed(this, 1000)
+            if (!isStopped) {
+                handler.postDelayed(this, 1000)
+            }
         }
     }
+
+    @Volatile
+    private var isStopped = false
 
     override fun onCreate() {
         super.onCreate()
         createChannels()
         val notif = buildNotification(channelId, "ADM Background Engine", "Checking transfers...", false, android.R.drawable.stat_sys_download)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(notifId, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(notifId, notif)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(notifId, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            } else {
+                startForeground(notifId, notif)
+            }
+        } catch (e: Exception) {
+            Log.w("ADMService", "startForeground rejected on restart: ${e.message}")
+            isForeground = false
+            isStopped = true
+            stopSelf()
+            return
         }
         registerNetworkWatcher()
         handler.post(ticker)
@@ -214,10 +244,12 @@ class DownloadForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         idleTicks = 0
-        return START_STICKY
+        isStopped = false
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {
+        isStopped = true
         handler.removeCallbacks(ticker)
         unregisterNetworkWatcher()
         releaseWakeLock()
@@ -324,7 +356,16 @@ class DownloadForegroundService : Service() {
         processMediaStoreQueueAsync()
         try {
             val f = File(filesDir, "adm_notify_status.json")
-            if (!f.exists()) return
+            if (!f.exists()) {
+                idleTicks += 1
+                if (idleTicks >= 5) {
+                    stopFg()
+                    isStopped = true
+                    handler.removeCallbacks(ticker)
+                    stopSelf()
+                }
+                return
+            }
             val obj = JSONObject(f.readText())
             val active = obj.optInt("active", 0)
             val title = obj.optString("title", "ADM Downloads")
@@ -340,8 +381,21 @@ class DownloadForegroundService : Service() {
                     for (i in 0 until arr.length()) {
                         val ev = arr.optJSONObject(i) ?: continue
                         val evId = ev.optString("id", "")
-                        if (evId.isEmpty() || !notifiedCompleted.add(evId)) continue
-                        if (notifiedCompleted.size > 200) notifiedCompleted.clear()
+                        val added = synchronized(notifiedCompleted) {
+                            if (evId.isEmpty() || !notifiedCompleted.add(evId)) {
+                                false
+                            } else {
+                                while (notifiedCompleted.size > 200) {
+                                    val it = notifiedCompleted.iterator()
+                                    if (it.hasNext()) {
+                                        it.next()
+                                        it.remove()
+                                    } else break
+                                }
+                                true
+                            }
+                        }
+                        if (!added) continue
                         val evTitle = ev.optString("title", "Download Complete")
                         val evText = ev.optString("text", "")
                         val doneNotif = buildNotification(
@@ -386,6 +440,11 @@ class DownloadForegroundService : Service() {
                     if (!liveNotifs || active == 0) {
                         nm.cancel(notifId)
                     }
+                    if (!isExporting) {
+                        isStopped = true
+                        handler.removeCallbacks(ticker)
+                        stopSelf()
+                    }
                 }
             }
         } catch (_: Exception) {
@@ -424,9 +483,10 @@ class DownloadForegroundService : Service() {
     private fun processMediaStoreQueueAsync() {
         if (isExporting) return
         val qFile = File(filesDir, "adm_mediastore_queue.txt")
-        if (!qFile.exists()) return
         val procFile = File(filesDir, "adm_mediastore_queue.processing")
-        if (!procFile.exists() && !qFile.renameTo(procFile)) return
+        if (!procFile.exists()) {
+            if (!qFile.exists() || !qFile.renameTo(procFile)) return
+        }
         isExporting = true
         Thread {
             try {
@@ -476,7 +536,7 @@ class DownloadForegroundService : Service() {
                                     }
                                     out.flush()
                                 }
-                                if (copiedBytes == expectedLen && expectedLen > 0L) {
+                                if (copiedBytes == expectedLen && expectedLen >= 0L) {
                                     values.clear()
                                     values.put(MediaStore.Downloads.IS_PENDING, 0)
                                     contentResolver.update(uri, values, null, null)
@@ -639,6 +699,7 @@ class MainActivity : TauriActivity() {
   @Volatile private var currentPageHost: String = ""
   @Volatile private var lastBridgeLoadMs: Long = 0L
   @Volatile private var manifestCapturedOnPage: Boolean = false
+  @Volatile private var currentPageIsLocalUi: Boolean = true
   private var attachAttempts: Int = 0
   private var pickedFolder: String = ""
 
@@ -747,6 +808,7 @@ class MainActivity : TauriActivity() {
     return out
   }
 
+  @Synchronized
   private fun loadBridgeInfo(force: Boolean = false): Pair<Int, String>? {
     val now = System.currentTimeMillis()
     if (!force && bridgePort > 0 && bridgeToken.isNotEmpty() && (now - lastBridgeLoadMs) < 1500L) {
@@ -1090,6 +1152,12 @@ class MainActivity : TauriActivity() {
       cookie: String?,
       reqId: String?
     ): Boolean {
+      val trimmedUrl = url.trim()
+      val lowUrl = trimmedUrl.lowercase()
+      if (!lowUrl.startsWith("http://") && !lowUrl.startsWith("https://") && !lowUrl.startsWith("magnet:")) {
+        Log.w(tag, "[capture] rejected unsupported triggerDownload scheme: ${shortUrl(trimmedUrl)}")
+        return false
+      }
       val info = loadBridgeInfo() ?: return false
       captureExecutor.execute {
         var conn: HttpURLConnection? = null
@@ -1100,7 +1168,7 @@ class MainActivity : TauriActivity() {
             .append("/capture?token=")
             .append(URLEncoder.encode(info.second, "UTF-8"))
             .append("&dl=1&url=")
-            .append(URLEncoder.encode(url, "UTF-8"))
+            .append(URLEncoder.encode(trimmedUrl, "UTF-8"))
           if (!filename.isNullOrEmpty()) sb.append("&name=").append(URLEncoder.encode(filename, "UTF-8"))
           if (!referer.isNullOrEmpty()) sb.append("&ref=").append(URLEncoder.encode(referer, "UTF-8"))
           if (!origin.isNullOrEmpty()) sb.append("&origin=").append(URLEncoder.encode(origin, "UTF-8"))
@@ -1113,7 +1181,7 @@ class MainActivity : TauriActivity() {
           }
           val code = conn.responseCode
           ok = code in 200..299
-          Log.i(tag, "[capture] native dl trigger status=$code (${shortUrl(url)})")
+          Log.i(tag, "[capture] native dl trigger status=$code (${shortUrl(trimmedUrl)})")
         } catch (t: Throwable) {
           Log.w(tag, "[capture] native dl trigger error: ${t.javaClass.simpleName}: ${t.message}")
         } finally {
@@ -1143,11 +1211,19 @@ class MainActivity : TauriActivity() {
 
     @JavascriptInterface
     fun openFile(pathOrUri: String): Boolean {
+      if (!currentPageIsLocalUi) {
+        Log.w(tag, "[security] blocked openFile from untrusted web origin")
+        return false
+      }
       return openCompletedFile(pathOrUri)
     }
 
     @JavascriptInterface
     fun setDesktopMode(enabled: Boolean) {
+      if (!currentPageIsLocalUi) {
+        Log.w(tag, "[security] blocked setDesktopMode from untrusted web origin")
+        return
+      }
       mainHandler.post {
         val wv = activeWebView ?: findWebView(window.decorView) ?: return@post
         try {
@@ -1158,6 +1234,8 @@ class MainActivity : TauriActivity() {
             settings.loadWithOverviewMode = true
           } else {
             settings.userAgentString = WebSettings.getDefaultUserAgent(this@MainActivity)
+            settings.useWideViewPort = false
+            settings.loadWithOverviewMode = false
           }
           wv.reload()
           Log.i(tag, "[browser] desktopMode=$enabled")
@@ -1490,10 +1568,11 @@ class MainActivity : TauriActivity() {
       val low = u.trim().lowercase()
       if (low.startsWith("magnet:") || low.endsWith(".torrent") || low.contains(".torrent?") || low.contains(".torrent#")) {
         val pageUrl = try { view?.url } catch (_: Exception) { null }
-        AdmJsBridge().triggerDownload(u.trim(), null, pageUrl, null, null, null, null)
+        val added = AdmJsBridge().triggerDownload(u.trim(), null, pageUrl, null, null, null, null)
         mainHandler.post {
           try {
-            android.widget.Toast.makeText(this@MainActivity, "Added torrent to ADM", android.widget.Toast.LENGTH_SHORT).show()
+            val msg = if (added) "Added torrent to ADM" else "ADM bridge not ready — try again"
+            android.widget.Toast.makeText(this@MainActivity, msg, android.widget.Toast.LENGTH_SHORT).show()
           } catch (_: Exception) {}
         }
         return true
@@ -1543,6 +1622,7 @@ class MainActivity : TauriActivity() {
           low.startsWith("http://127.0.0.1") ||
           low.startsWith("http://localhost") ||
           low.startsWith("file://")
+        currentPageIsLocalUi = isLocalUi
         view?.settings?.apply {
           setSupportZoom(!isLocalUi)
           builtInZoomControls = !isLocalUi

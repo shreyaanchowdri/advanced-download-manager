@@ -329,6 +329,17 @@ struct AppState {
     data_usage: Arc<tokio::sync::RwLock<DataUsageStats>>,
 }
 
+fn media_cancel_set() -> &'static tokio::sync::Mutex<std::collections::HashSet<String>> {
+    static SET: std::sync::OnceLock<tokio::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(|| tokio::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn pump_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 fn spawn_hls_dash_task(
     app: AppHandle,
     engine: Arc<DownloadEngine>,
@@ -349,10 +360,8 @@ fn spawn_hls_dash_task(
         job.error = None;
         let _ = engine.storage.upsert_download(&job).await;
         let meta_snap = { download_meta.read().await.get(&job.id).cloned() };
-        let _ = app.emit(
-            "download-progress",
-            enrich_download(job.clone(), meta_snap.as_ref()),
-        );
+        job = enrich_download(job, meta_snap.as_ref());
+        let _ = app.emit("download-progress", job.clone());
 
         let client = engine.network_client().await;
         let dest = PathBuf::from(&job.destination);
@@ -375,7 +384,6 @@ fn spawn_hls_dash_task(
                 _ => 10usize,
             })
             .unwrap_or(10usize);
-
         let res = if is_dash {
             download_dash_to_file_resumable_with_concurrency(
                 &client,
@@ -400,6 +408,16 @@ fn spawn_hls_dash_task(
                                 m.parts_total = Some(total);
                                 out_job = enrich_download(out_job, Some(m));
                             }
+                        } else {
+                            let meta_async = Arc::clone(&meta_prog);
+                            let jid = job_id_prog.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let mut g = meta_async.write().await;
+                                if let Some(m) = g.get_mut(&jid) {
+                                    m.parts_done = Some(done);
+                                    m.parts_total = Some(total);
+                                }
+                            });
                         }
                         let _ = app_prog.emit("download-progress", out_job);
                     }
@@ -434,6 +452,16 @@ fn spawn_hls_dash_task(
                                 m.parts_total = Some(total);
                                 out_job = enrich_download(out_job, Some(m));
                             }
+                        } else {
+                            let meta_async = Arc::clone(&meta_prog);
+                            let jid = job_id_prog.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let mut g = meta_async.write().await;
+                                if let Some(m) = g.get_mut(&jid) {
+                                    m.parts_done = Some(done);
+                                    m.parts_total = Some(total);
+                                }
+                            });
                         }
                         let _ = app_prog.emit("download-progress", out_job);
                     }
@@ -455,6 +483,7 @@ fn spawn_hls_dash_task(
                 flags.remove(&job.id);
             }
         }
+        let was_cancelled = media_cancel_set().lock().await.remove(&job.id);
 
         match res {
             Ok(total_bytes) => {
@@ -478,17 +507,38 @@ fn spawn_hls_dash_task(
             Err(media_engine::MediaError::Paused) => {
                 job.speed_bytes_per_second = 0;
                 job.eta_seconds = None;
-                job.status = DownloadStatus::Paused;
+                job.status = if was_cancelled {
+                    DownloadStatus::Cancelled
+                } else {
+                    DownloadStatus::Paused
+                };
                 job.error = None;
             }
             Err(e) => {
                 job.speed_bytes_per_second = 0;
                 job.eta_seconds = None;
-                job.status = DownloadStatus::Failed;
-                job.error = Some(e.to_string());
+                job.status = if was_cancelled {
+                    DownloadStatus::Cancelled
+                } else {
+                    DownloadStatus::Failed
+                };
+                job.error = if was_cancelled {
+                    None
+                } else {
+                    Some(e.to_string())
+                };
             }
         }
-        let _ = engine.storage.upsert_download(&job).await;
+        if engine
+            .storage
+            .get_download(&job.id)
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            let _ = engine.storage.upsert_download(&job).await;
+        }
         let final_meta = {
             let mut g = download_meta.write().await;
             if let Some(m) = g.get_mut(&job.id) {
@@ -558,6 +608,7 @@ async fn pump_download_queue(
     download_meta: Arc<tokio::sync::RwLock<HashMap<String, DownloadMeta>>>,
     media_pause_flags: Arc<tokio::sync::Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>>,
 ) {
+    let _pump_guard = pump_lock().lock().await;
     let Ok(settings) = engine.storage.get_settings(&default_dest).await else {
         return;
     };
@@ -631,20 +682,6 @@ async fn pump_download_queue(
             );
         }
     }
-}
-
-fn spawn_download_task(app: AppHandle, engine: Arc<DownloadEngine>, id: String) {
-    let (tx, mut rx) = mpsc::unbounded_channel::<DownloadProgress>();
-    let app_events = app.clone();
-    tauri::async_runtime::spawn(async move {
-        while let Some(progress) = rx.recv().await {
-            let _ = app_events.emit("download-progress", progress);
-        }
-    });
-
-    tauri::async_runtime::spawn(async move {
-        let _ = engine.run_download(&id, Some(tx)).await;
-    });
 }
 
 #[tauri::command]
@@ -759,7 +796,9 @@ async fn queue_download_from_sheet(
     let hdrs = params.headers.clone().unwrap_or_default();
 
     let job = if is_stream {
-        let dest_path = unique_destination_path(Path::new(&dest_dir), &clean_name)?;
+        let reserved = reserved_destination_paths(&state.engine.storage).await;
+        let dest_path =
+            unique_destination_path_with_reserved(Path::new(&dest_dir), &clean_name, &reserved)?;
         let final_name = dest_path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -1012,6 +1051,7 @@ async fn set_download_wifi_only(
 
 #[tauri::command]
 async fn cancel_download(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    media_cancel_set().lock().await.insert(id.clone());
     if let Some(flag) = state.media_pause_flags.lock().await.get(&id).cloned() {
         flag.store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -1041,17 +1081,27 @@ async fn list_downloads(state: State<'_, AppState>) -> Result<Vec<DownloadProgre
 }
 
 #[tauri::command]
-async fn delete_download(state: State<'_, AppState>, id: String) -> Result<(), String> {
+async fn delete_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), String> {
+    media_cancel_set().lock().await.insert(id.clone());
     if let Some(flag) = state.media_pause_flags.lock().await.get(&id).cloned() {
         flag.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     if let Ok(Some(job)) = state.engine.storage.get_download(&id).await {
         let dest = PathBuf::from(&job.destination);
         let part = PathBuf::from(format!("{}.part", dest.display()));
-        let _ = std::fs::remove_file(part);
+        let _ = tokio::fs::remove_file(part).await;
+        let ts_alt = dest.with_extension("ts");
+        if ts_alt != dest {
+            let ts_part = PathBuf::from(format!("{}.part", ts_alt.display()));
+            let _ = tokio::fs::remove_file(ts_part).await;
+        }
         if let Some(fname) = dest.file_name().and_then(|s| s.to_str()) {
             let state_file = dest.with_file_name(format!(".{fname}.adm_state"));
-            let _ = std::fs::remove_file(state_file);
+            let _ = tokio::fs::remove_file(state_file).await;
         }
     }
     {
@@ -1064,7 +1114,17 @@ async fn delete_download(state: State<'_, AppState>, id: String) -> Result<(), S
         .engine
         .delete_download(&id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    pump_download_queue(
+        app,
+        Arc::clone(&state.engine),
+        state.data_dir.clone(),
+        state.default_dest.clone(),
+        Arc::clone(&state.download_meta),
+        Arc::clone(&state.media_pause_flags),
+    )
+    .await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -1672,12 +1732,30 @@ async fn pause_all_transfers(state: State<'_, AppState>) -> Result<(), String> {
 
 #[tauri::command]
 async fn resume_all_transfers(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let mut queued_any = false;
     if let Ok(list) = state.engine.storage.list_downloads().await {
-        for job in list {
+        let meta = state.download_meta.read().await;
+        for mut job in list {
             if matches!(job.status, DownloadStatus::Paused | DownloadStatus::Failed) {
-                spawn_download_task(app.clone(), Arc::clone(&state.engine), job.id);
+                job.status = DownloadStatus::Queued;
+                job.error = None;
+                let _ = state.engine.storage.upsert_download(&job).await;
+                let m = meta.get(&job.id);
+                let _ = app.emit("download-progress", enrich_download(job, m));
+                queued_any = true;
             }
         }
+    }
+    if queued_any {
+        pump_download_queue(
+            app,
+            Arc::clone(&state.engine),
+            state.data_dir.clone(),
+            state.default_dest.clone(),
+            Arc::clone(&state.download_meta),
+            Arc::clone(&state.media_pause_flags),
+        )
+        .await;
     }
     let _ = state.torrents.resume_all().await;
     Ok(())
@@ -1784,9 +1862,23 @@ async fn open_external_url(url: String) -> Result<(), String> {
     Ok(())
 }
 
-fn unique_destination_path(dir: &Path, filename: &str) -> Result<PathBuf, String> {
+fn path_is_busy(candidate: &Path, reserved: &std::collections::HashSet<PathBuf>) -> bool {
+    if candidate.exists() || reserved.contains(candidate) {
+        return true;
+    }
+    let part = PathBuf::from(format!("{}.part", candidate.display()));
+    let part0 = PathBuf::from(format!("{}.part0", candidate.display()));
+    let ts_alt = candidate.with_extension("ts");
+    part.exists() || part0.exists() || (ts_alt != candidate && ts_alt.exists())
+}
+
+fn unique_destination_path_with_reserved(
+    dir: &Path,
+    filename: &str,
+    reserved: &std::collections::HashSet<PathBuf>,
+) -> Result<PathBuf, String> {
     let base = safe_destination_path(dir, filename).map_err(|e| e.to_string())?;
-    if !base.exists() {
+    if !path_is_busy(&base, reserved) {
         return Ok(base);
     }
     let stem = base
@@ -1800,11 +1892,36 @@ fn unique_destination_path(dir: &Path, filename: &str) -> Result<PathBuf, String
         .unwrap_or_default();
     for idx in 1..1000u32 {
         let candidate = dir.join(format!("{stem}_{idx}{ext}"));
-        if !candidate.exists() {
+        if !path_is_busy(&candidate, reserved) {
             return Ok(candidate);
         }
     }
     Ok(dir.join(format!("{stem}_{}{ext}", uuid::Uuid::new_v4().simple())))
+}
+
+fn unique_destination_path(dir: &Path, filename: &str) -> Result<PathBuf, String> {
+    unique_destination_path_with_reserved(dir, filename, &std::collections::HashSet::new())
+}
+
+async fn reserved_destination_paths(
+    storage: &storage::StorageRepository,
+) -> std::collections::HashSet<PathBuf> {
+    storage
+        .list_downloads()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|d| {
+            matches!(
+                d.status,
+                DownloadStatus::Queued
+                    | DownloadStatus::Connecting
+                    | DownloadStatus::Downloading
+                    | DownloadStatus::Paused
+            )
+        })
+        .map(|d| PathBuf::from(d.destination))
+        .collect()
 }
 
 #[tauri::command]
@@ -2235,9 +2352,16 @@ async fn list_torrents(state: State<'_, AppState>) -> Result<Vec<TorrentProgress
     Ok(list)
 }
 
+fn parse_torrent_id(id: f64) -> Result<usize, String> {
+    if !id.is_finite() || id < 0.0 || id > (usize::MAX as f64) {
+        return Err(format!("Invalid torrent id: {id}"));
+    }
+    Ok(id as usize)
+}
+
 #[tauri::command]
 async fn pause_torrent(state: State<'_, AppState>, id: f64) -> Result<(), String> {
-    let id = id as usize;
+    let id = parse_torrent_id(id)?;
     if is_pending_torrent_id(id) {
         return Ok(());
     }
@@ -2264,7 +2388,7 @@ async fn pause_torrent(state: State<'_, AppState>, id: f64) -> Result<(), String
 
 #[tauri::command]
 async fn resume_torrent(state: State<'_, AppState>, id: f64) -> Result<(), String> {
-    let id = id as usize;
+    let id = parse_torrent_id(id)?;
     if is_pending_torrent_id(id) {
         return Ok(());
     }
@@ -2294,7 +2418,7 @@ async fn get_torrent_details(
     state: State<'_, AppState>,
     id: f64,
 ) -> Result<shared_types::TorrentDetails, String> {
-    let id = id as usize;
+    let id = parse_torrent_id(id)?;
     if is_pending_torrent_id(id) {
         let pending = state.pending_torrents.lock().await;
         let name = pending
@@ -2350,7 +2474,7 @@ async fn delete_torrent(
     id: f64,
     delete_files: bool,
 ) -> Result<(), String> {
-    let id = id as usize;
+    let id = parse_torrent_id(id)?;
     if is_pending_torrent_id(id) {
         let mut pending = state.pending_torrents.lock().await;
         pending.retain(|(k, _)| *k != id);
@@ -2378,7 +2502,7 @@ async fn list_torrent_files(
     state: State<'_, AppState>,
     id: f64,
 ) -> Result<Vec<shared_types::TorrentFileInfo>, String> {
-    let id = id as usize;
+    let id = parse_torrent_id(id)?;
     if is_pending_torrent_id(id) {
         return Ok(vec![]);
     }
@@ -2395,7 +2519,7 @@ async fn set_torrent_selected_files(
     id: f64,
     indices: Vec<usize>,
 ) -> Result<(), String> {
-    let id = id as usize;
+    let id = parse_torrent_id(id)?;
     if is_pending_torrent_id(id) {
         return Ok(());
     }
@@ -2980,9 +3104,12 @@ async fn start_capture_bridge(
                                                         .collect::<String>()
                                                 )
                                             });
-                                        let Ok(dest) = unique_destination_path(
+                                        let reserved =
+                                            reserved_destination_paths(&state.engine.storage).await;
+                                        let Ok(dest) = unique_destination_path_with_reserved(
                                             Path::new(&settings.default_destination),
                                             &base_name,
+                                            &reserved,
                                         ) else {
                                             return;
                                         };
@@ -2990,7 +3117,8 @@ async fn start_capture_bridge(
                                             .file_name()
                                             .map(|n| n.to_string_lossy().to_string())
                                             .unwrap_or(base_name);
-                                        let mut job = DownloadProgress {
+                                        let media_type_str = if is_dash { "DASH" } else { "HLS" };
+                                        let job = DownloadProgress {
                                             id: uuid::Uuid::new_v4().to_string(),
                                             url: url_dl.clone(),
                                             filename: final_name.clone(),
@@ -3003,12 +3131,9 @@ async fn start_capture_bridge(
                                             connections: 6,
                                             priority: DownloadPriority::Normal,
                                             category: infer_category(&final_name),
-                                            status: DownloadStatus::Downloading,
+                                            status: DownloadStatus::Queued,
                                             error: None,
-                                            media_type: Some(infer_media_type_badge(
-                                                &url_dl,
-                                                &final_name,
-                                            )),
+                                            media_type: Some(media_type_str.to_string()),
                                             parts_done: None,
                                             parts_total: None,
                                             duration_secs: None,
@@ -3018,92 +3143,31 @@ async fn start_capture_bridge(
                                             wifi_only: false,
                                             can_resume: Some(true),
                                         };
-                                        let _ = state.engine.storage.upsert_download(&job).await;
-                                        let _ = app_dl.emit("download-progress", job.clone());
-                                        let client = state.engine.network_client().await;
-                                        let app_prog = app_dl.clone();
-                                        let storage_prog = state.engine.storage.clone();
-                                        let mut last_emit = std::time::Instant::now();
-                                        let start_time = std::time::Instant::now();
-                                        let res = if is_dash {
-                                            download_dash_to_file_with_headers(
-                                                &client,
-                                                &url_dl,
-                                                &dest,
-                                                fwd_headers_opt.as_ref(),
-                                                |bytes, done, total| {
-                                                    if last_emit.elapsed().as_millis() >= 400
-                                                        || done == total
-                                                    {
-                                                        last_emit = std::time::Instant::now();
-                                                        let secs = start_time
-                                                            .elapsed()
-                                                            .as_secs_f64()
-                                                            .max(0.2);
-                                                        job.downloaded_bytes = bytes;
-                                                        job.speed_bytes_per_second =
-                                                            (bytes as f64 / secs) as u64;
-                                                        job.percentage = Some(
-                                                            (done as f64 / total.max(1) as f64)
-                                                                * 100.0,
-                                                        );
-                                                        job.parts_done = Some(done);
-                                                        job.parts_total = Some(total);
-                                                        let _ = app_prog
-                                                            .emit("download-progress", job.clone());
-                                                    }
+                                        {
+                                            let mut g = state.download_meta.write().await;
+                                            g.insert(
+                                                job.id.clone(),
+                                                DownloadMeta {
+                                                    media_type: Some(media_type_str.to_string()),
+                                                    date_added: job.date_added.clone(),
+                                                    can_resume: Some(true),
+                                                    headers: fwd_headers_opt.unwrap_or_default(),
+                                                    ..Default::default()
                                                 },
-                                            )
-                                            .await
-                                        } else {
-                                            download_hls_to_file_with_headers(
-                                                &client,
-                                                &url_dl,
-                                                &dest,
-                                                fwd_headers_opt.as_ref(),
-                                                |bytes, done, total| {
-                                                    if last_emit.elapsed().as_millis() >= 400
-                                                        || done == total
-                                                    {
-                                                        last_emit = std::time::Instant::now();
-                                                        let secs = start_time
-                                                            .elapsed()
-                                                            .as_secs_f64()
-                                                            .max(0.2);
-                                                        job.downloaded_bytes = bytes;
-                                                        job.speed_bytes_per_second =
-                                                            (bytes as f64 / secs) as u64;
-                                                        job.percentage = Some(
-                                                            (done as f64 / total.max(1) as f64)
-                                                                * 100.0,
-                                                        );
-                                                        job.parts_done = Some(done);
-                                                        job.parts_total = Some(total);
-                                                        let _ = app_prog
-                                                            .emit("download-progress", job.clone());
-                                                    }
-                                                },
-                                            )
-                                            .await
-                                        };
-                                        match res {
-                                            Ok(total_bytes) => {
-                                                job.downloaded_bytes = total_bytes;
-                                                job.total_bytes = Some(total_bytes);
-                                                job.percentage = Some(100.0);
-                                                job.speed_bytes_per_second = 0;
-                                                job.eta_seconds = None;
-                                                job.status = DownloadStatus::Completed;
-                                            }
-                                            Err(e) => {
-                                                job.speed_bytes_per_second = 0;
-                                                job.eta_seconds = None;
-                                                job.status = DownloadStatus::Failed;
-                                                job.error = Some(e.to_string());
-                                            }
+                                            );
+                                            save_download_meta(&state.data_dir, &g);
                                         }
-                                        let _ = storage_prog.upsert_download(&job).await;
-                                        let _ = app_prog.emit("download-progress", job);
+                                        let _ = state.engine.storage.upsert_download(&job).await;
+                                        let _ = app_dl.emit("download-progress", job);
+                                        pump_download_queue(
+                                            app_dl,
+                                            Arc::clone(&state.engine),
+                                            state.data_dir.clone(),
+                                            state.default_dest.clone(),
+                                            Arc::clone(&state.download_meta),
+                                            Arc::clone(&state.media_pause_flags),
+                                        )
+                                        .await;
                                         return;
                                     }
                                     state
@@ -3128,11 +3192,16 @@ async fn start_capture_bridge(
                                         .await
                                     {
                                         Ok(job) => {
-                                            spawn_download_task(
-                                                app_dl.clone(),
+                                            let _ = app_dl.emit("download-progress", job);
+                                            pump_download_queue(
+                                                app_dl,
                                                 Arc::clone(&state.engine),
-                                                job.id,
-                                            );
+                                                state.data_dir.clone(),
+                                                state.default_dest.clone(),
+                                                Arc::clone(&state.download_meta),
+                                                Arc::clone(&state.media_pause_flags),
+                                            )
+                                            .await;
                                         }
                                         Err(e) => {
                                             let _ = app_dl.emit("download-error", e.to_string());
@@ -4346,24 +4415,6 @@ pub fn run() {
                     .await;
                 let _ = engine.set_proxy(settings.proxy_url.as_deref()).await;
             });
-            // Resume queued/paused downloads on startup so interrupted transfers
-            // continue instead of staying stuck after an app restart.
-            let app_handle_resume = app.handle().clone();
-            let engine_resume = Arc::clone(&engine);
-            tauri::async_runtime::spawn(async move {
-                if let Ok(list) = engine_resume.storage.list_downloads().await {
-                    for d in list {
-                        if d.status == DownloadStatus::Queued {
-                            let eng = Arc::clone(&engine_resume);
-                            let ah = app_handle_resume.clone();
-                            let id = d.id.clone();
-                            tokio::spawn(async move {
-                                spawn_download_task(ah, eng, id);
-                            });
-                        }
-                    }
-                }
-            });
             let dht_dir = app.path().app_data_dir().ok().map(|d| d.join("dht"));
             let torrents = Arc::new(TorrentEngine::with_dht_dir(
                 PathBuf::from(&settings.default_destination),
@@ -4399,6 +4450,24 @@ pub fn run() {
             let media_pause_flags: Arc<
                 tokio::sync::Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
             > = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+
+            let app_handle_resume = app.handle().clone();
+            let engine_resume = Arc::clone(&engine);
+            let data_dir_resume = data_dir.clone();
+            let default_dest_resume = default_dest.clone();
+            let meta_resume = Arc::clone(&download_meta);
+            let flags_resume = Arc::clone(&media_pause_flags);
+            tauri::async_runtime::spawn(async move {
+                pump_download_queue(
+                    app_handle_resume,
+                    engine_resume,
+                    data_dir_resume,
+                    default_dest_resume,
+                    meta_resume,
+                    flags_resume,
+                )
+                .await;
+            });
 
             let initial_usage = Arc::new(tokio::sync::RwLock::new(load_data_usage(&data_dir)));
             {

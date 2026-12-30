@@ -273,7 +273,7 @@ impl NetworkClient {
             }
         }
 
-        if !accepts_ranges && content_length != Some(0) {
+        if (!accepts_ranges || content_length.is_none()) && content_length != Some(0) {
             let mut resp_opt = None;
             for attempt in 0..=3u32 {
                 let mut get_req = self.client.get(url).header(header::RANGE, "bytes=0-0");

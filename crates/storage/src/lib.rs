@@ -80,6 +80,29 @@ impl StorageRepository {
                 .await?;
             migrator.run(&pool).await?;
         }
+        for (col, ddl) in [
+            (
+                "wifi_only",
+                "ALTER TABLE downloads ADD COLUMN wifi_only INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "source_page",
+                "ALTER TABLE downloads ADD COLUMN source_page TEXT",
+            ),
+            (
+                "media_type",
+                "ALTER TABLE downloads ADD COLUMN media_type TEXT",
+            ),
+        ] {
+            let has_col: bool = sqlx::query("PRAGMA table_info(downloads)")
+                .fetch_all(&pool)
+                .await?
+                .iter()
+                .any(|r| r.try_get::<String, _>("name").ok().as_deref() == Some(col));
+            if !has_col {
+                sqlx::query(ddl).execute(&pool).await?;
+            }
+        }
         Ok(Self { pool })
     }
 
@@ -89,9 +112,10 @@ impl StorageRepository {
             r#"
             INSERT INTO downloads (
                 id, url, filename, destination, downloaded_bytes, total_bytes,
-                connections, priority, status, error, created_at, updated_at
+                connections, priority, status, error, wifi_only, source_page, media_type,
+                created_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 filename = excluded.filename,
                 destination = excluded.destination,
@@ -101,6 +125,9 @@ impl StorageRepository {
                 total_bytes = excluded.total_bytes,
                 status = excluded.status,
                 error = excluded.error,
+                wifi_only = excluded.wifi_only,
+                source_page = COALESCE(excluded.source_page, downloads.source_page),
+                media_type = COALESCE(excluded.media_type, downloads.media_type),
                 updated_at = excluded.updated_at
             "#,
         )
@@ -114,6 +141,9 @@ impl StorageRepository {
         .bind(item.priority as i64)
         .bind(item.status.as_str())
         .bind(&item.error)
+        .bind(if item.wifi_only { 1_i64 } else { 0_i64 })
+        .bind(&item.source_page)
+        .bind(&item.media_type)
         .bind(now)
         .bind(now)
         .execute(&self.pool)
@@ -282,7 +312,7 @@ impl StorageRepository {
         let row = sqlx::query(
             r#"
             SELECT id, url, filename, destination, downloaded_bytes, total_bytes,
-                   connections, priority, status, error
+                   connections, priority, status, error, wifi_only, source_page, media_type
             FROM downloads WHERE id = ?
             "#,
         )
@@ -296,7 +326,7 @@ impl StorageRepository {
         let rows = sqlx::query(
             r#"
             SELECT id, url, filename, destination, downloaded_bytes, total_bytes,
-                   connections, priority, status, error
+                   connections, priority, status, error, wifi_only, source_page, media_type
             FROM downloads
             ORDER BY created_at DESC
             "#,
@@ -620,14 +650,14 @@ fn row_to_progress(row: &sqlx::sqlite::SqliteRow) -> DownloadProgress {
         category,
         status: parse_status(row.get::<String, _>("status").as_str()),
         error: row.get("error"),
-        media_type: None,
+        media_type: row.try_get("media_type").ok().flatten(),
         parts_done: None,
         parts_total: None,
         duration_secs: None,
         resolution: None,
-        source_page: None,
+        source_page: row.try_get("source_page").ok().flatten(),
         date_added: None,
-        wifi_only: false,
+        wifi_only: row.try_get::<i64, _>("wifi_only").unwrap_or(0) != 0,
         can_resume: None,
     }
 }

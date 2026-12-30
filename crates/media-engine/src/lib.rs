@@ -696,7 +696,7 @@ async fn fetch_bytes_resilient(
             Ok(resp) => {
                 let status = resp.status();
                 let ok_status = if range.is_some() {
-                    status.as_u16() == 206 || status.is_success()
+                    status.as_u16() == 206
                 } else {
                     status.is_success()
                 };
@@ -1540,7 +1540,11 @@ where
     let mut file = tokio::io::BufWriter::with_capacity(1024 * 1024, raw_file);
     file.seek(std::io::SeekFrom::Start(total_bytes)).await?;
 
-    let mut last_written_init: Option<HlsInitMap> = None;
+    let mut last_written_init: Option<HlsInitMap> = if done_segs > 0 {
+        segments.get(done_segs - 1).and_then(|s| s.init.clone())
+    } else {
+        None
+    };
     let mut next_spawn_idx = done_segs;
     let mut completed_buf: std::collections::BTreeMap<usize, Vec<u8>> =
         std::collections::BTreeMap::new();

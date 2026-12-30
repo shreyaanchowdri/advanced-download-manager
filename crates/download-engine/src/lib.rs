@@ -84,6 +84,7 @@ pub struct DownloadEngine {
     network: Arc<RwLock<NetworkClient>>,
     pub speed_limiter: SpeedLimiter,
     controls: Arc<Mutex<HashMap<String, watch::Sender<ControlSignal>>>>,
+    active_done: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
     job_headers: Arc<Mutex<HashMap<String, HashMap<String, String>>>>,
     max_concurrent: Arc<AtomicUsize>,
     active_count: Arc<AtomicUsize>,
@@ -110,6 +111,7 @@ impl DownloadEngine {
             network: Arc::new(RwLock::new(network)),
             speed_limiter: SpeedLimiter::new(0),
             controls: Arc::new(Mutex::new(HashMap::new())),
+            active_done: Arc::new(Mutex::new(HashMap::new())),
             job_headers: Arc::new(Mutex::new(HashMap::new())),
             max_concurrent: Arc::new(AtomicUsize::new(3)),
             active_count: Arc::new(AtomicUsize::new(0)),
@@ -237,12 +239,19 @@ impl DownloadEngine {
     }
 
     pub async fn cancel_download(&self, id: &str) -> Result<(), DownloadError> {
-        {
+        let done_notify = {
             let guard = self.controls.lock().await;
             if let Some(tx) = guard.get(id) {
                 let _ = tx.send(ControlSignal::Cancel);
-                return Ok(());
+                self.active_done.lock().await.get(id).cloned()
+            } else {
+                None
             }
+        };
+        if let Some(notify) = done_notify {
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(5), notify.notified()).await;
+            return Ok(());
         }
         if let Some(mut job) = self.storage.get_download(id).await? {
             let segs = self.storage.list_segments(id).await?;
@@ -313,12 +322,17 @@ impl DownloadEngine {
         }
 
         let (ctrl_tx, ctrl_rx) = watch::channel(ControlSignal::Running);
+        let done_notify = Arc::new(Notify::new());
         {
             let mut guard = self.controls.lock().await;
             if guard.contains_key(id) {
                 return Ok(job); // already running or queued in run_download
             }
             guard.insert(id.to_string(), ctrl_tx);
+            self.active_done
+                .lock()
+                .await
+                .insert(id.to_string(), Arc::clone(&done_notify));
         }
 
         let mut ctrl_rx_wait = ctrl_rx.clone();
@@ -328,15 +342,21 @@ impl DownloadEngine {
             if sig != ControlSignal::Running {
                 let mut guard = self.controls.lock().await;
                 guard.remove(id);
+                self.active_done.lock().await.remove(id);
+                done_notify.notify_waiters();
                 if sig == ControlSignal::Pause {
                     job.status = DownloadStatus::Paused;
-                    let _ = self.storage.upsert_download(&job).await;
+                    if self.storage.get_download(id).await?.is_some() {
+                        let _ = self.storage.upsert_download(&job).await;
+                    }
                     emit_progress(&progress_tx, &job);
                 } else if sig == ControlSignal::Cancel {
                     let segs = self.storage.list_segments(id).await.unwrap_or_default();
                     cleanup_part_files(&job.destination, &segs).await;
                     job.status = DownloadStatus::Cancelled;
-                    let _ = self.storage.upsert_download(&job).await;
+                    if self.storage.get_download(id).await?.is_some() {
+                        let _ = self.storage.upsert_download(&job).await;
+                    }
                     emit_progress(&progress_tx, &job);
                 }
                 return Ok(job);
@@ -360,17 +380,23 @@ impl DownloadEngine {
             }
         };
 
-        job = self
-            .storage
-            .get_download(id)
-            .await?
-            .ok_or_else(|| DownloadError::NotFound(id.to_string()))?;
+        job = match self.storage.get_download(id).await? {
+            Some(j) => j,
+            None => {
+                self.controls.lock().await.remove(id);
+                self.active_done.lock().await.remove(id);
+                done_notify.notify_waiters();
+                return Err(DownloadError::NotFound(id.to_string()));
+            }
+        };
         if matches!(
             job.status,
             DownloadStatus::Completed | DownloadStatus::Cancelled
         ) {
             let mut guard = self.controls.lock().await;
             guard.remove(id);
+            self.active_done.lock().await.remove(id);
+            done_notify.notify_waiters();
             return Ok(job);
         }
 
@@ -381,13 +407,17 @@ impl DownloadEngine {
         {
             let mut guard = self.controls.lock().await;
             guard.remove(id);
+            self.active_done.lock().await.remove(id);
+            done_notify.notify_waiters();
         }
 
         if let Err(err) = result {
             job.status = DownloadStatus::Failed;
             job.speed_bytes_per_second = 0;
             job.error = Some(err.to_string());
-            let _ = self.storage.upsert_download(&job).await;
+            if self.storage.get_download(id).await.ok().flatten().is_some() {
+                let _ = self.storage.upsert_download(&job).await;
+            }
             emit_progress(&progress_tx, &job);
             return Err(err);
         }
@@ -557,7 +587,12 @@ impl DownloadEngine {
         let total_counter = Arc::new(AtomicU64::new(initial_total_downloaded));
         let pending: std::collections::VecDeque<SegmentRecord> =
             segments.iter().filter(|s| !s.done).cloned().collect();
-        let worker_count = (job.connections as usize).max(1).min(pending.len().max(1));
+        let pending_count = pending.len();
+        let worker_count = if pending_count == 0 {
+            0
+        } else {
+            (job.connections as usize).max(1)
+        };
         let queue = Arc::new(tokio::sync::Mutex::new(pending));
         let active_ranges: Arc<tokio::sync::Mutex<HashMap<i64, ActiveRange>>> =
             Arc::new(tokio::sync::Mutex::new(HashMap::new()));
@@ -566,7 +601,7 @@ impl DownloadEngine {
         ));
         let mut handles = Vec::with_capacity(worker_count);
 
-        for _ in 0..worker_count {
+        for worker_idx in 0..worker_count {
             let network = client.clone();
             let storage = self.storage.clone();
             let speed_limiter = self.speed_limiter.clone();
@@ -581,6 +616,9 @@ impl DownloadEngine {
             let mut rx = ctrl_rx.clone();
 
             handles.push(tokio::spawn(async move {
+                if worker_idx >= pending_count {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
                 loop {
                     if *rx.borrow() != ControlSignal::Running {
                         break;
@@ -592,9 +630,18 @@ impl DownloadEngine {
                     let seg = match next_seg {
                         Some(s) => s,
                         None => {
-                            let stolen = {
+                            let stolen_pair = {
+                                struct StealCandidate {
+                                    v_idx: i64,
+                                    v_start: u64,
+                                    v_dl: u64,
+                                    v_end: u64,
+                                    s_start: u64,
+                                    s_end: u64,
+                                    end_atom: Arc<AtomicU64>,
+                                }
                                 let guard = active_map.lock().await;
-                                let mut best: Option<(i64, u64, u64, u64, Arc<AtomicU64>)> = None;
+                                let mut best: Option<StealCandidate> = None;
                                 let mut best_rem = 0u64;
                                 for (k, ar) in guard.iter() {
                                     let end = ar.end.load(Ordering::SeqCst);
@@ -607,34 +654,45 @@ impl DownloadEngine {
                                                 try_steal_range(ar.start, dl, end, 256 * 1024)
                                             {
                                                 best_rem = rem;
-                                                best = Some((
-                                                    *k,
+                                                best = Some(StealCandidate {
+                                                    v_idx: *k,
+                                                    v_start: ar.start,
+                                                    v_dl: dl,
                                                     v_end,
                                                     s_start,
                                                     s_end,
-                                                    Arc::clone(&ar.end),
-                                                ));
+                                                    end_atom: Arc::clone(&ar.end),
+                                                });
                                             }
                                         }
                                     }
                                 }
-                                if let Some((_, v_end, s_start, s_end, end_atom)) = best {
-                                    end_atom.store(v_end, Ordering::SeqCst);
+                                if let Some(cand) = best {
+                                    cand.end_atom.store(cand.v_end, Ordering::SeqCst);
                                     let new_idx = idx_gen.fetch_add(1, Ordering::Relaxed);
-                                    Some(SegmentRecord {
+                                    let victim_seg = SegmentRecord {
+                                        segment_index: cand.v_idx,
+                                        start_byte: cand.v_start,
+                                        end_byte: Some(cand.v_end),
+                                        downloaded_bytes: cand.v_dl,
+                                        done: false,
+                                    };
+                                    let stolen_seg = SegmentRecord {
                                         segment_index: new_idx,
-                                        start_byte: s_start,
-                                        end_byte: Some(s_end),
+                                        start_byte: cand.s_start,
+                                        end_byte: Some(cand.s_end),
                                         downloaded_bytes: 0,
                                         done: false,
-                                    })
+                                    };
+                                    Some((victim_seg, stolen_seg))
                                 } else {
                                     None
                                 }
                             };
-                            let Some(stolen_seg) = stolen else {
+                            let Some((victim_seg, stolen_seg)) = stolen_pair else {
                                 break;
                             };
+                            storage.upsert_segment(&download_id, &victim_seg).await?;
                             storage.upsert_segment(&download_id, &stolen_seg).await?;
                             stolen_seg
                         }
@@ -801,12 +859,38 @@ async fn download_segment(
             Err(DownloadError::Network(network_engine::NetworkError::UnexpectedStatus(st)))
                 if is_retryable_status(st) && attempt < MAX_RETRIES =>
             {
-                tokio::time::sleep(backoff_duration(attempt)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(backoff_duration(attempt)) => {}
+                    _ = ctrl_rx.changed() => {
+                        if *ctrl_rx.borrow() != ControlSignal::Running {
+                            return Ok(());
+                        }
+                    }
+                }
             }
             Err(DownloadError::Network(network_engine::NetworkError::Http(_)))
                 if attempt < MAX_RETRIES =>
             {
-                tokio::time::sleep(backoff_duration(attempt)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(backoff_duration(attempt)) => {}
+                    _ = ctrl_rx.changed() => {
+                        if *ctrl_rx.borrow() != ControlSignal::Running {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            Err(DownloadError::Other(ref msg))
+                if msg.starts_with("Premature EOF") && attempt < MAX_RETRIES =>
+            {
+                tokio::select! {
+                    _ = tokio::time::sleep(backoff_duration(attempt)) => {}
+                    _ = ctrl_rx.changed() => {
+                        if *ctrl_rx.borrow() != ControlSignal::Running {
+                            return Ok(());
+                        }
+                    }
+                }
             }
             Err(e) => return Err(e),
         }
@@ -994,15 +1078,12 @@ async fn download_segment_once(
     }
     if let Some(end) = seg.end_byte {
         let expected_len = end - seg.start_byte + 1;
+        if seg.downloaded_bytes > expected_len {
+            file.get_mut().set_len(expected_len).await?;
+            seg.downloaded_bytes = expected_len;
+        }
         if seg.downloaded_bytes < expected_len {
-            storage
-                .update_segment_progress(
-                    download_id,
-                    seg.segment_index,
-                    seg.downloaded_bytes,
-                    false,
-                )
-                .await?;
+            storage.upsert_segment(download_id, seg).await?;
             return Err(DownloadError::Other(format!(
                 "Premature EOF on segment {}: got {} of {} bytes",
                 seg.segment_index, seg.downloaded_bytes, expected_len

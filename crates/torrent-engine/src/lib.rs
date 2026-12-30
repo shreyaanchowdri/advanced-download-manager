@@ -224,33 +224,27 @@ impl TorrentEngine {
                 };
 
                 let mut persistent_dht_file: Option<PathBuf> = None;
-                if cfg!(target_os = "android") {
-                    if let Some(d) = self.dht_dir.as_ref() {
-                        if tokio::fs::create_dir_all(d).await.is_ok() {
-                            persistent_dht_file = Some(d.join("dht.json"));
-                        }
+                if let Some(d) = self.dht_dir.as_ref() {
+                    if tokio::fs::create_dir_all(d).await.is_ok() {
+                        persistent_dht_file = Some(d.join("dht.json"));
                     }
                 }
 
                 let make_dht = |persistent: bool| {
-                    if cfg!(target_os = "android") {
-                        let persistence = if persistent {
-                            persistent_dht_file.clone().map(|f| {
-                                librqbit::dht::DhtPersistenceConfig {
-                                    config_filename: Some(f),
-                                    ..Default::default()
-                                }
-                            })
-                        } else {
-                            None
-                        };
-                        Some(DhtSessionConfig {
-                            persistence,
-                            ..Default::default()
+                    let persistence = if persistent {
+                        persistent_dht_file.clone().map(|f| {
+                            librqbit::dht::DhtPersistenceConfig {
+                                config_filename: Some(f),
+                                ..Default::default()
+                            }
                         })
                     } else {
-                        Some(DhtSessionConfig::default())
-                    }
+                        None
+                    };
+                    Some(DhtSessionConfig {
+                        persistence,
+                        ..Default::default()
+                    })
                 };
 
                 if let Some(ref dht_file) = persistent_dht_file {

@@ -1000,12 +1000,17 @@ export default function App() {
         // fallback to basic capture metadata
       }
     }
+    const activeTabTitle = tabs.find((t) => t.id === activeTabId)?.title;
+    const resolvedPageTitle =
+      activeTabTitle && activeTabTitle !== 'New Tab'
+        ? activeTabTitle
+        : browseResult?.title || undefined;
     setAddSheetData({
       url: chosenUrl,
       filename: item.filename || guessFilenameFromUrl(chosenUrl),
       destination: settings.defaultDestination,
       sourcePage: browserUrl || undefined,
-      pageTitle: typeof document !== 'undefined' ? document.title : undefined,
+      pageTitle: resolvedPageTitle,
       headers: item.headers,
       mediaType,
       estimatedSizeBytes,
@@ -2548,7 +2553,7 @@ export default function App() {
                             try {
                               const host = new URL(browserUrl).hostname;
                               if (isTauri && host) {
-                                const updated = await invoke<AdblockState>('toggle_site_allowlist', { domain: host });
+                                const updated = await invoke<AdblockState>('toggle_site_allowlist', { host });
                                 setAdblockState(updated);
                                 showToast(`Toggled Shields on ${host}`);
                               }
@@ -2772,7 +2777,21 @@ export default function App() {
                         {tabs.length > 1 && (
                           <button
                             type="button"
-                            onClick={() => setTabs((prev) => prev.filter((t) => t.id !== tab.id))}
+                            onClick={() => {
+                              const nextTabs = tabs.filter((t) => t.id !== tab.id);
+                              setTabs(nextTabs);
+                              if (tab.id === activeTabId && nextTabs.length > 0) {
+                                const fallback = nextTabs[0];
+                                setActiveTabId(fallback.id);
+                                setBrowserUrl(fallback.url);
+                                if (fallback.url) {
+                                  navigateBrowser(fallback.url, fallback.id);
+                                } else {
+                                  setBrowseResult(null);
+                                  setBrowserPaneActive(false);
+                                }
+                              }
+                            }}
                             className="ml-2 text-neutral-500 hover:text-rose-400"
                           >✕</button>
                         )}
@@ -4012,6 +4031,7 @@ export default function App() {
           setAddSheetData(null);
           setBrowserUrl(u);
           setView('browser');
+          void navigateBrowser(u);
         }}
         onSendToPc={
           pcTargetHost.trim()
