@@ -870,7 +870,7 @@ export default function App() {
   // Device Transfer (Phone <-> PC) state
   const [transferDestination, setTransferDestination] = useState('');
   const [pcTargetName, setPcTargetName] = useState(() => {
-    try { return localStorage.getItem('adm_pc_handoff_name') || ''; } catch { return ''; }
+    try { localStorage.removeItem('adm_pc_handoff_name'); } catch {} return '';
   });
   const [transferPing, setTransferPing] = useState<TransferPingResult | null>(null);
   const [transferPingBusy, setTransferPingBusy] = useState(false);
@@ -995,13 +995,11 @@ export default function App() {
       if (data?.host) {
         setPcTargetHost(data.host);
         try {
-          localStorage.setItem('adm_pc_handoff_target', data.host);
         } catch {}
       }
       if (data?.pin) {
         setPcTargetToken(data.pin);
         try {
-          localStorage.setItem('adm_pc_handoff_token', data.pin);
         } catch {}
         showToast(data.name ? `Paired with ${data.name}` : 'Device paired successfully');
       }
@@ -1047,10 +1045,10 @@ export default function App() {
     transferDestination?: string;
   } | null>(null);
   const [pcTargetHost, setPcTargetHost] = useState(() => {
-    try { return localStorage.getItem('adm_pc_handoff_target') || ''; } catch { return ''; }
+    try { localStorage.removeItem('adm_pc_handoff_target'); } catch {} return '';
   });
   const [pcTargetToken, setPcTargetToken] = useState(() => {
-    try { return localStorage.getItem('adm_pc_handoff_token') || ''; } catch { return ''; }
+    try { localStorage.removeItem('adm_pc_handoff_token'); } catch {} return '';
   });
   const pcTargetHostRef = useRef(pcTargetHost);
   pcTargetHostRef.current = pcTargetHost;
@@ -1183,7 +1181,6 @@ export default function App() {
           setPcTargetName((prev) => {
             if (prev.trim()) return prev;
             try {
-              localStorage.setItem('adm_pc_handoff_name', foundName);
             } catch {
               // ignore
             }
@@ -4669,7 +4666,6 @@ export default function App() {
                         onChange={(e) => {
                           setPcTargetHost(e.target.value);
                           try {
-                            localStorage.setItem('adm_pc_handoff_target', e.target.value);
                           } catch {
                             // ignore storage errors
                           }
@@ -4683,7 +4679,6 @@ export default function App() {
                         onChange={(e) => {
                           setPcTargetToken(e.target.value);
                           try {
-                            localStorage.setItem('adm_pc_handoff_token', e.target.value);
                           } catch {
                             // ignore storage errors
                           }
