@@ -1459,6 +1459,10 @@ class MainActivity : TauriActivity() {
   private val tsSegmentRegex = Regex("\\.(ts|m4s|m4f|cmfv|cmfa)(\\?|$)")
   private val ignoreProbeRegex = Regex("\\.(css|woff2?|ttf|eot|otf|svg|ico|gif|jpe?g|png|webp|avif|bmp|wasm|ts|m4s|m4f|cmfv|cmfa)(\\?|$)")
   private val imageAssetRegex = Regex("\\.(jpe?g|png|webp|gif|svg|ico|avif|bmp)(\\?|$)")
+  // Static assets/images and disguised numbered segments must never consume
+  // sniff probes, even when the URL path contains streaming hints like "hls".
+  private val staticProbeSkipRegex = Regex("\\.(js|mjs|css|map|woff2?|ttf|json|jpe?g|png|webp|gif|svg|ico)(\\?|$)")
+  private val disguisedNumberedSegmentRegex = Regex("_[0-9]{2,}\\.[a-z0-9]{1,5}(\\?|$)|_[0-9]{3,}(\\?|$)")
   private val segmentPathRegex = Regex("(/(seg|segs|segment|segments|chunk|chunks|frag|frags|fragment|fragments)([-_/.]|$)|[/_.-](seg|segment|chunk|frag)[-_]?\\d+|/init\\.(mp4|m4s|webm)|/(stsd|init|header)\\.(mp4|m4s))")
   private val previewAdRegex = Regex("(preview|thumb|thumbnail|teaser|ad_clip|vast|vmap)")
   private val disguisedExtRegex = Regex("\\.(txt|bin|js|json|png|jpe?g|html?|php|aspx?)(\\?|$)")
@@ -1522,6 +1526,9 @@ class MainActivity : TauriActivity() {
     if (low.contains("127.0.0.1") || low.contains("tauri.localhost")) return false
     if (isAdUrl(url)) return false
     if (ignoreProbeRegex.containsMatchIn(low)) return false
+    val lowPath = low.substringBefore('?').substringBefore('#')
+    if (staticProbeSkipRegex.containsMatchIn(lowPath)) return false
+    if (disguisedNumberedSegmentRegex.containsMatchIn(lowPath)) return false
     if (segmentPathRegex.containsMatchIn(low)) return false
     if (previewAdRegex.containsMatchIn(low)) return false
     val acc = accept?.lowercase() ?: ""
@@ -1545,6 +1552,8 @@ class MainActivity : TauriActivity() {
       low.contains("proxy") ||
       low.contains("worker") ||
       low.contains("videoplayback") ||
+      low.contains("/hls/") ||
+      low.contains("/m3/") ||
       low.contains("/index")
     if (!hasStreamHint) return false
     // Allow extensionless OR disguised extensions (.txt, .bin, .js, .json, .png, .jpg, .html) when streaming hints exist
@@ -1581,7 +1590,8 @@ class MainActivity : TauriActivity() {
     cookie: String?,
     ct: String? = null,
     sizeBytes: Long? = null,
-    quality: String? = null
+    quality: String? = null,
+    title: String? = null
   ) {
     val info = loadBridgeInfo()
     if (info == null) {
@@ -1603,6 +1613,7 @@ class MainActivity : TauriActivity() {
       if (!ct.isNullOrEmpty()) sb.append("&ct=").append(URLEncoder.encode(ct, "UTF-8"))
       if (sizeBytes != null && sizeBytes > 0) sb.append("&size=").append(sizeBytes)
       if (!quality.isNullOrEmpty()) sb.append("&quality=").append(URLEncoder.encode(quality, "UTF-8"))
+      if (!title.isNullOrEmpty()) sb.append("&title=").append(URLEncoder.encode(title, "UTF-8"))
       conn = (URL(sb.toString()).openConnection() as HttpURLConnection).apply {
         connectTimeout = 2000
         readTimeout = 2000
@@ -3612,12 +3623,13 @@ class MainActivity : TauriActivity() {
       origin: String?,
       ua: String?,
       cookie: String?,
-      ct: String?
+      ct: String?,
+      title: String?
     ) {
       if (!trusted("reportCaptured")) return
       captureExecutor.execute {
         try {
-          sendToBridge(url, referer, origin, ua, cookie, ct?.takeIf { it.isNotEmpty() })
+          sendToBridge(url, referer, origin, ua, cookie, ct?.takeIf { it.isNotEmpty() }, null, null, title?.take(200)?.takeIf { it.isNotEmpty() })
         } catch (t: Throwable) {
           Log.w(tag, "[capture] forward error (js): ${t.javaClass.simpleName}: ${t.message}")
         }
@@ -3858,7 +3870,8 @@ class MainActivity : TauriActivity() {
     referer: String?,
     origin: String?,
     ua: String?,
-    cookie: String?
+    cookie: String?,
+    extraHeaders: Map<String, String>? = null
   ): HttpURLConnection {
     return (URL(url).openConnection() as HttpURLConnection).apply {
       requestMethod = "GET"
@@ -3871,7 +3884,40 @@ class MainActivity : TauriActivity() {
       if (!origin.isNullOrEmpty()) setRequestProperty("Origin", origin)
       if (!ua.isNullOrEmpty()) setRequestProperty("User-Agent", ua)
       if (!cookie.isNullOrEmpty()) setRequestProperty("Cookie", cookie)
+      // Forward the WebView's own request headers (Accept, Sec-Fetch-*,
+      // Referer/Origin/User-Agent/Cookie) so disguised manifests are served
+      // the same response the player receives instead of a generic rejection.
+      if (extraHeaders != null) {
+        for ((k, v) in extraHeaders) {
+          val kl = k.lowercase()
+          if (v.isNotEmpty() && (kl == "referer" || kl == "origin" || kl == "user-agent" ||
+              kl == "accept" || kl == "cookie" || kl.startsWith("sec-fetch-"))) {
+            setRequestProperty(k, v)
+          }
+        }
+      }
     }
+  }
+
+  private fun sanitizeBodyPreview(bytes: ByteArray, maxChars: Int = 80): String {
+    if (bytes.isEmpty()) return "-"
+    val text = try {
+      String(bytes, 0, minOf(bytes.size, 2048), Charsets.UTF_8)
+    } catch (_: Exception) {
+      return "-"
+    }
+    val sb = StringBuilder(minOf(maxChars, text.length))
+    for (ch in text) {
+      if (sb.length >= maxChars) break
+      if (ch == '\r' || ch == '\n' || ch == '\t') {
+        if (sb.isNotEmpty() && sb[sb.length - 1] != ' ') sb.append(' ')
+        continue
+      }
+      if (ch.code < 0x20 || ch.code == 0x7F) continue
+      sb.append(ch)
+    }
+    val out = sb.toString().trim()
+    return if (out.isEmpty()) "-" else out
   }
 
   private fun recordNegativeSegmentIfNeeded(lowUrl: String) {
@@ -3891,15 +3937,20 @@ class MainActivity : TauriActivity() {
     origin: String?,
     ua: String?,
     cookie: String?,
-    accept: String?
+    accept: String?,
+    extraHeaders: Map<String, String>? = null
   ) {
     val direct = looksLikeMediaUrl(url)
     val probe = !direct && isExtensionlessProbeCandidate(url, accept)
     if (!direct && !probe) return
     val lowUrl = url.lowercase()
-    // Cheap pre-filters BEFORE spawning sniffExecutor: never probe images or
-    // known HLS/DASH segment files (the player already fetches those).
-    if (!direct && (imageAssetRegex.containsMatchIn(lowUrl) || segmentPathRegex.containsMatchIn(lowUrl))) return
+    val lowPath = lowUrl.substringBefore('?').substringBefore('#')
+    // Cheap pre-filters BEFORE spawning sniffExecutor: never probe images,
+    // static assets, numbered segments or known HLS/DASH segment files.
+    if (!direct && (imageAssetRegex.containsMatchIn(lowPath) ||
+        staticProbeSkipRegex.containsMatchIn(lowPath) ||
+        disguisedNumberedSegmentRegex.containsMatchIn(lowPath) ||
+        segmentPathRegex.containsMatchIn(lowPath))) return
     val now = System.currentTimeMillis()
     if (!direct) {
       val segIdx = lowUrl.indexOf("/segment")
@@ -3939,7 +3990,7 @@ class MainActivity : TauriActivity() {
       var conn: HttpURLConnection? = null
       val hasExplicitMediaHint = lowUrl.contains(".m3u8") || lowUrl.contains(".mpd") || lowUrl.contains(".mp4")
       try {
-        conn = openSniffConnection(url, true, referer, origin, ua, cookie)
+        conn = openSniffConnection(url, true, referer, origin, ua, cookie, extraHeaders)
         var status = conn.responseCode
         if (status !in 200..299) {
           recordNegativeSegmentIfNeeded(lowUrl)
@@ -3958,7 +4009,7 @@ class MainActivity : TauriActivity() {
         var bodyBytes = readSniffBody(conn, ce)
         if (status == 206 && (ce.contains("gzip") || ce.contains("deflate")) && bodyBytes.isEmpty()) {
           try { conn.disconnect() } catch (_: Exception) {}
-          conn = openSniffConnection(url, false, referer, origin, ua, cookie)
+          conn = openSniffConnection(url, false, referer, origin, ua, cookie, extraHeaders)
           status = conn.responseCode
           if (status in 200..299) {
             ct = (conn.contentType ?: "").lowercase()
@@ -3983,6 +4034,13 @@ class MainActivity : TauriActivity() {
           ""
         }
         Log.i(tag, "[capture] sniff result status=$status ct=${if (ct.isEmpty()) "-" else ct} ce=${if (ce.isEmpty()) "-" else ce} bytes=$readTotal hls=$isHls dash=$isDash mp4Magic=$isMp4Magic$extraOctetDiag ${shortUrl(url)}")
+
+        val isManifestHintUrl = lowUrl.contains("master") || lowUrl.contains("playlist") ||
+          lowUrl.contains("/hls/") || lowUrl.contains("/m3/")
+        val sniffMediaDetected = isHls || isDash || isVideo || isAudio || isPdf || isMp4Magic
+        if ((readTotal <= 256 && ct.contains("text/html")) || (isManifestHintUrl && !sniffMediaDetected)) {
+          Log.i(tag, "[capture] sniff preview ct=${if (ct.isEmpty()) "-" else ct} bytes=$readTotal preview=${sanitizeBodyPreview(bodyBytes)} ${shortUrl(url)}")
+        }
 
         val isImage = ct.startsWith("image/") || imageAssetRegex.containsMatchIn(lowUrl)
         if (isImage) {
@@ -4068,15 +4126,30 @@ class MainActivity : TauriActivity() {
             return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
           }
           val hdrs = request.requestHeaders
-          val reqCookie = hdrs?.get("Cookie") ?: try { CookieManager.getInstance()?.getCookie(u) } catch (_: Exception) { null }
+          val cmCookie = try { CookieManager.getInstance()?.getCookie(u) } catch (_: Exception) { null }
+          val headerCookie = hdrs?.entries?.firstOrNull { it.key.equals("Cookie", ignoreCase = true) }?.value
+          val reqCookie = if (!cmCookie.isNullOrEmpty()) cmCookie else headerCookie
+          val sniffHeaders = LinkedHashMap<String, String>()
+          if (hdrs != null) {
+            for ((k, v) in hdrs) {
+              val kl = k.lowercase()
+              if (v.isNotEmpty() && (kl == "referer" || kl == "origin" || kl == "user-agent" ||
+                  kl == "accept" || kl == "cookie" || kl.startsWith("sec-fetch-"))) {
+                sniffHeaders[k] = v
+              }
+            }
+          }
+          if (!reqCookie.isNullOrEmpty()) sniffHeaders["Cookie"] = reqCookie
+          val getHdr = { name: String -> hdrs?.entries?.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value }
           forwardMediaUrl(
             u,
             request.isForMainFrame,
-            hdrs?.get("Referer"),
-            hdrs?.get("Origin"),
-            hdrs?.get("User-Agent"),
+            getHdr("Referer"),
+            getHdr("Origin"),
+            getHdr("User-Agent") ?: sniffHeaders["User-Agent"],
             reqCookie,
-            hdrs?.get("Accept")
+            getHdr("Accept"),
+            sniffHeaders
           )
         }
       }

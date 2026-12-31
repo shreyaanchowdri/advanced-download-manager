@@ -4987,6 +4987,10 @@ fn build_browser_init_js(
     if (location.origin && location.origin !== 'null') q += '&origin=' + encodeURIComponent(location.origin);
     if (navigator.userAgent) q += '&ua=' + encodeURIComponent(navigator.userAgent);
     try {{
+      const pageTitle = String(document.title || '').slice(0, 200);
+      if (pageTitle) q += '&title=' + encodeURIComponent(pageTitle);
+    }} catch (_) {{}}
+    try {{
       if (document.cookie && document.cookie.length <= 2048) {{
         q += '&cookie=' + encodeURIComponent(document.cookie);
       }}
@@ -5015,7 +5019,9 @@ fn build_browser_init_js(
             let ck = '';
             try {{ if (document.cookie && document.cookie.length <= 2048) ck = document.cookie; }} catch (_) {{}}
             const orig = (location.origin && location.origin !== 'null') ? location.origin : '';
-            window.AdmBridge.reportCaptured(info.url, location.href, orig, navigator.userAgent || '', ck, extraCt || '');
+            let pageTitle = '';
+            try {{ pageTitle = String(document.title || '').slice(0, 200); }} catch (_) {{}}
+            window.AdmBridge.reportCaptured(info.url, location.href, orig, navigator.userAgent || '', ck, extraCt || '', pageTitle);
             return;
           }}
         }} catch (_) {{}}
@@ -5039,6 +5045,37 @@ fn build_browser_init_js(
     if (!ct) return false;
     const low = ct.toLowerCase();
     return low.startsWith('video/') || low.startsWith('audio/') || low.includes('mpegurl') || low.includes('dash+xml') || low.includes('application/pdf');
+  }}
+  function isManifestPeekUrl(u) {{
+    try {{
+      if (!u || typeof u !== 'string') return false;
+      const low = u.toLowerCase();
+      const path = low.split('?')[0].split('#')[0];
+      if (!(path.includes('master') || path.includes('playlist') || path.includes('/hls/') || path.includes('/m3/'))) return false;
+      if (/\.(js|mjs|css|map|woff2?|ttf|json|jpe?g|png|webp|gif|svg|ico)($|\?)/i.test(path)) return false;
+      if (/(\/seg|\/segment|\/chunk|\/frag|\/init\.)/i.test(path)) return false;
+      if (/_[0-9]{{2,}}\.[a-z0-9]{{1,5}}($|\?)|_[0-9]{{3,}}($|\?)/i.test(path)) return false;
+      return true;
+    }} catch (_) {{ return false; }}
+  }}
+  function peekManifestResponse(res, resUrl) {{
+    try {{
+      if (!res || !isManifestPeekUrl(resUrl)) return;
+      if (res.body && typeof res.body.getReader === 'function') {{
+        const reader = res.clone().body.getReader();
+        reader.read().then((step) => {{
+          try {{
+            if (step && !step.done && step.value && step.value.length) {{
+              const head = new TextDecoder().decode(step.value.slice(0, 256));
+              if (/^\s*(#EXTM3U|<MPD\b)/i.test(head)) {{
+                report(resUrl, true, true, '');
+              }}
+            }}
+          }} catch (_) {{}}
+          try {{ reader.cancel().catch(() => {{}}); }} catch (_) {{}}
+        }}).catch(() => {{}});
+      }}
+    }} catch (_) {{}}
   }}
   function inspectManifestPayload(url, ct, txt) {{
     if (!txt || typeof txt !== 'string') return;
@@ -5096,6 +5133,9 @@ fn build_browser_init_js(
         try {{
           const ct = res && res.headers ? (res.headers.get('content-type') || '') : '';
           const resUrl = res.url || u;
+          if (isManifestPeekUrl(resUrl)) {{
+            peekManifestResponse(res, resUrl);
+          }}
           if (isMediaContentType(ct)) {{
             report(resUrl, true, true, ct);
           }} else if (!ct || /text\/|octet-stream|xml|json/i.test(ct)) {{
@@ -5124,6 +5164,15 @@ fn build_browser_init_js(
           try {{
             const ct = (this.getResponseHeader && this.getResponseHeader('content-type')) || '';
             const resUrl = this.responseURL || this.__admUrl;
+            if (isManifestPeekUrl(resUrl)) {{
+              let head = '';
+              if ((!this.responseType || this.responseType === 'text') && typeof this.responseText === 'string') {{
+                head = this.responseText.slice(0, 256);
+              }} else if (this.responseType === 'arraybuffer' && this.response instanceof ArrayBuffer && this.response.byteLength > 0) {{
+                head = new TextDecoder().decode(this.response.slice(0, 256));
+              }}
+              if (head && /^\s*(#EXTM3U|<MPD\b)/i.test(head)) report(resUrl, true, true, ct);
+            }}
             if (isMediaContentType(ct)) {{
               report(resUrl, true, true, ct);
             }} else if ((!this.responseType || this.responseType === 'text') && typeof this.responseText === 'string') {{
