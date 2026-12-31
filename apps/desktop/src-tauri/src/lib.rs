@@ -7483,7 +7483,22 @@ fn build_browser_init_js(
       return {{ url: abs, key: abs, label: abs, filename: '', isTorrent: false }};
     }}
   }}
-  const NON_MEDIA_EXT_RE = /\.(js|mjs|css|png|jpe?g|gif|svg|webp|ico|woff2?|ttf|eot|otf|json|html?|xml|wasm)(\?|$)/i;
+  const NON_MEDIA_EXT_RE = /\.(js|mjs|css|png|jpe?g|gif|svg|webp|ico|woff2?|ttf|eot|otf|json|html?|xml|wasm)(\?|$)/i);
+  // Normalize key for deduplication: lowercase, strip query and fragment
+  // For magnet URLs, use the info hash (xt parameter) as the unique key
+  function normalizeKeyForDedup(k) {{
+    try {{
+      if (typeof k !== 'string') return k;
+      if (k.toLowerCase().startsWith('magnet:?')) {{
+        try {{
+          const m = new URL(k);
+          const xt = m.searchParams.get('xt') || '';
+          if (xt) return 'magnet:' + xt.toLowerCase();
+        }} catch {{}}
+      }}
+      return k.toLowerCase().split('?')[0].split('#')[0];
+    }} catch {{ return k.toLowerCase().split('?')[0].split('#')[0]; }}
+  }}
   function addCapturedItem(abs, force, meta) {{
     if (!meta) {{
       if (!force && !isMediaUrl(abs)) return;
@@ -7509,8 +7524,9 @@ fn build_browser_init_js(
         info.label = info.label + q + sz;
       }}
     }}
-    if (seen.has(info.key)) return;
-    seen.add(info.key);
+    const normKey = normalizeKeyForDedup(info.key);
+    if (seen.has(normKey)) return;
+    seen.add(normKey);
     captured.unshift(info);
     return info;
   }}
@@ -7626,7 +7642,7 @@ fn build_browser_init_js(
       const matches = txt.match(/https?:\\?\/\\?\/[^\s"'<>\\]+(?:\.m3u8|\.mpd|\.mp4)(?:[^\s"'<>\\]*)/gi);
       if (matches) {{
         for (let i = 0; i < Math.min(matches.length, 8); i++) {{
-          report(matches[i].replace(/\\\//g, '/'), true, true);
+          report(matches[i].replace(/\\\//g, '/'), true, true, ct);
         }}
       }}
     }}
@@ -7865,7 +7881,11 @@ fn build_browser_init_js(
         if (/^https?:\/\//i.test(abs) && !low.includes('cloudflare.com') && !low.includes('/cdn-cgi/') && !low.includes('recaptcha') && !low.includes('hcaptcha') && !seenFrames.has(abs)) {{
           seenFrames.add(abs);
           // Use fetch with credentials to get iframe content, then scan for media URLs
-          origFetchRef(ENDPOINT + encodeURIComponent(abs) + '&frame=1' + hdrQuery()).catch(() => {{}});
+          // Pass the iframe's own URL as referer/origin so embedded media URLs are captured correctly
+          const iframeOrigin = (() => {{ try {{ return new URL(abs).origin; }} catch {{ return ''; }} }})();
+          let iframeHdrs = '&ref=' + encodeURIComponent(abs);
+          if (iframeOrigin && iframeOrigin !== 'null') iframeHdrs += '&origin=' + encodeURIComponent(iframeOrigin);
+          origFetchRef(ENDPOINT + encodeURIComponent(abs) + '&frame=1' + iframeHdrs).catch(() => {{}});
         }}
       }} catch (_) {{}}
     }});

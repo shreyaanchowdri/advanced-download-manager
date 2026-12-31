@@ -100,7 +100,7 @@ export function DownloadPropertiesModal({
                 {item.mediaType || item.category.toUpperCase()}
               </span>
               <span className="rounded-full bg-[#1E292B] px-2 py-0.5 text-slate-300">
-                {item.status.toUpperCase()}
+                {item.status === 'failed' && item.error ? `${item.error.slice(0, 30)}${item.error.length > 30 ? '…' : ''}` : item.status.toUpperCase()}
               </span>
               <span className="rounded-full bg-[#1E292B] px-2 py-0.5 text-slate-300">
                 Resume: {item.canResume === false ? 'No' : 'Yes'}
