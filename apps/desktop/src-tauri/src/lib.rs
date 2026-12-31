@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use storage::{SavedTorrent, StorageRepository};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Listener, Manager, State};
 use tokio::sync::mpsc;
 use torrent_engine::TorrentEngine;
 
@@ -309,6 +309,35 @@ fn is_on_wifi(data_dir: &Path) -> bool {
         }
     }
     true
+}
+
+fn read_network_online(data_dir: &Path) -> bool {
+    for p in [
+        data_dir.join("adm_network_online.txt"),
+        data_dir.join("files").join("adm_network_online.txt"),
+    ] {
+        if let Ok(raw) = std::fs::read_to_string(p) {
+            return raw.trim() != "offline";
+        }
+    }
+    true
+}
+
+type LiveProgressMap = Arc<std::sync::Mutex<HashMap<String, DownloadProgress>>>;
+
+/// In-memory latest DownloadProgress per job, updated from the same
+/// `download-progress` events the UI receives. Background loops must read this
+/// instead of polling SQLite, whose rows lag behind the live ticker.
+fn live_progress_map() -> &'static LiveProgressMap {
+    static MAP: std::sync::OnceLock<LiveProgressMap> = std::sync::OnceLock::new();
+    MAP.get_or_init(|| Arc::new(std::sync::Mutex::new(HashMap::new())))
+}
+
+fn live_downloads_snapshot() -> Vec<DownloadProgress> {
+    live_progress_map()
+        .lock()
+        .map(|g| g.values().cloned().collect())
+        .unwrap_or_default()
 }
 
 fn now_iso_lite() -> String {
@@ -1263,7 +1292,11 @@ async fn cancel_download(state: State<'_, AppState>, id: String) -> Result<(), S
         .engine
         .cancel_download(&id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if let Ok(mut map) = live_progress_map().lock() {
+        map.remove(&id);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1319,6 +1352,9 @@ async fn delete_download(
         .delete_download(&id)
         .await
         .map_err(|e| e.to_string())?;
+    if let Ok(mut map) = live_progress_map().lock() {
+        map.remove(&id);
+    }
     pump_download_queue(
         app,
         Arc::clone(&state.engine),
@@ -1909,29 +1945,42 @@ async fn set_handoff_enabled(
             })?;
         let handle = tauri::async_runtime::spawn(async move {
             use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let conn_sem = Arc::new(tokio::sync::Semaphore::new(4));
             while flag.load(std::sync::atomic::Ordering::Relaxed) {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
+                let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+                        )
+                        .await;
+                    continue;
+                };
                 let expected_token = token.clone();
                 let app_req = app_clone.clone();
                 tauri::async_runtime::spawn(async move {
-                    let mut buf = Vec::<u8>::with_capacity(4096);
-                    let mut tmp = [0u8; 4096];
-                    let mut header_end: Option<usize> = None;
-                    let mut content_len: usize = 0;
-                    let mut read_deadline =
-                        tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-                    let is_file_transfer = head_is_file_transfer_hint(&buf);
-                    if is_file_transfer {
-                        read_deadline =
-                            tokio::time::Instant::now() + std::time::Duration::from_secs(120);
-                    }
+                    let _permit = permit;
+                    let mut buf = Vec::<u8>::with_capacity(8192);
+                    let mut tmp = [0u8; 8192];
                     let max_body: usize = 128 * 1024 * 1024;
+                    let max_header: usize = 16 * 1024;
+
+                    // Phase 1: read only through the end of headers with a short
+                    // deadline. Nothing past the header block is buffered before
+                    // the request token has been verified.
+                    let header_deadline =
+                        tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+                    let mut header_end: Option<usize> = None;
                     loop {
-                        let rem =
-                            read_deadline.saturating_duration_since(tokio::time::Instant::now());
-                        if rem.is_zero() || buf.len() >= max_body {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            break;
+                        }
+                        let rem = header_deadline
+                            .saturating_duration_since(tokio::time::Instant::now());
+                        if rem.is_zero() || buf.len() >= max_header {
                             break;
                         }
                         let Ok(Ok(n)) = tokio::time::timeout(rem, stream.read(&mut tmp)).await
@@ -1942,55 +1991,70 @@ async fn set_handoff_enabled(
                             break;
                         }
                         buf.extend_from_slice(&tmp[..n]);
-                        if header_end.is_none() {
-                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                                let end = pos + 4;
-                                header_end = Some(end);
-                                let head_str = String::from_utf8_lossy(&buf[..pos]);
-                                for line in head_str.lines().skip(1) {
-                                    if let Some((k, v)) = line.split_once(':') {
-                                        if k.trim().eq_ignore_ascii_case("content-length") {
-                                            content_len = v.trim().parse().unwrap_or(0);
-                                            if content_len > 131_072 {
-                                                read_deadline = tokio::time::Instant::now()
-                                                    + std::time::Duration::from_secs(120);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if let Some(end) = header_end {
-                            if buf.len() >= end + content_len {
-                                break;
-                            }
-                        }
                     }
                     let Some(end) = header_end else {
                         return;
                     };
-                    let head = String::from_utf8_lossy(&buf[..end - 4]);
-                    let body_end = (end + content_len).min(buf.len());
-                    let body_slice = if content_len > 0 {
-                        &buf[end..body_end]
-                    } else {
-                        &buf[end..]
-                    };
-                    let body = String::from_utf8_lossy(body_slice);
+                    let head = String::from_utf8_lossy(&buf[..end - 4]).to_string();
+                    let mut content_len: usize = 0;
                     let mut hdr_token = String::new();
                     for line in head.lines().skip(1) {
                         if let Some((k, v)) = line.split_once(':') {
-                            if k.trim().eq_ignore_ascii_case("x-adm-token") {
+                            let key = k.trim();
+                            if key.eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            } else if key.eq_ignore_ascii_case("x-adm-token") {
                                 hdr_token = v.trim().to_string();
                             }
                         }
                     }
-                    if hdr_token != expected_token {
+                    // Authenticate BEFORE buffering the request body.
+                    if hdr_token.is_empty() || hdr_token != expected_token {
                         let _ = stream
                             .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
                             .await;
                         return;
                     }
+                    if content_len > max_body {
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    }
+                    let is_file_transfer = head_is_file_transfer_hint(&buf[..end]);
+                    let body_secs = if is_file_transfer || content_len > 131_072 {
+                        120
+                    } else {
+                        10
+                    };
+                    let body_deadline =
+                        tokio::time::Instant::now() + std::time::Duration::from_secs(body_secs);
+                    let target_len = end + content_len;
+                    while buf.len() < target_len {
+                        let rem = body_deadline
+                            .saturating_duration_since(tokio::time::Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        let Ok(Ok(n)) = tokio::time::timeout(rem, stream.read(&mut tmp)).await
+                        else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let allow = target_len.saturating_sub(buf.len());
+                        buf.extend_from_slice(&tmp[..n.min(allow)]);
+                    }
+                    if buf.len() < target_len {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    let body = String::from_utf8_lossy(&buf[end..target_len]).to_string();
                     // Direct file / folder transfer from another ADM device.
                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(body.trim()) {
                         if val.get("kind").and_then(|v| v.as_str()) == Some("files") {
@@ -2019,16 +2083,33 @@ async fn set_handoff_enabled(
                                     if safe_rel.as_os_str().is_empty() {
                                         continue;
                                     }
+                                    let parent_rel = safe_rel
+                                        .parent()
+                                        .map(|p| p.to_path_buf())
+                                        .unwrap_or_default();
+                                    let target_dir = if parent_rel.as_os_str().is_empty() {
+                                        dest_root.clone()
+                                    } else {
+                                        dest_root.join(&parent_rel)
+                                    };
                                     if let Some(b64) =
                                         f.get("dataBase64").and_then(|v| v.as_str())
                                     {
                                         if let Some(bytes) = base64_decode(b64) {
-                                            let target = dest_root.join(&safe_rel);
-                                            if let Some(parent) = target.parent() {
-                                                let _ = std::fs::create_dir_all(parent);
-                                            }
-                                            if std::fs::write(&target, &bytes).is_ok() {
-                                                saved += 1;
+                                            if tokio::fs::create_dir_all(&target_dir).await.is_ok()
+                                            {
+                                                let file_name = safe_rel
+                                                    .file_name()
+                                                    .and_then(|n| n.to_str())
+                                                    .unwrap_or("file");
+                                                if let Ok(target) =
+                                                    unique_destination_path(&target_dir, file_name)
+                                                {
+                                                    if tokio::fs::write(&target, &bytes).await.is_ok()
+                                                    {
+                                                        saved += 1;
+                                                    }
+                                                }
                                             }
                                         }
                                     } else if f
@@ -2036,7 +2117,7 @@ async fn set_handoff_enabled(
                                         .and_then(|v| v.as_bool())
                                         .unwrap_or(false)
                                     {
-                                        let _ = std::fs::create_dir_all(dest_root.join(&safe_rel));
+                                        let _ = tokio::fs::create_dir_all(&target_dir).await;
                                     }
                                 }
                             }
@@ -2279,7 +2360,11 @@ async fn clear_completed_downloads(state: State<'_, AppState>) -> Result<(), Str
         .engine
         .clear_completed()
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if let Ok(mut map) = live_progress_map().lock() {
+        map.retain(|_, d| d.status != DownloadStatus::Completed);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -6058,6 +6143,17 @@ pub fn run() {
             #[cfg(target_os = "android")]
             init_android_tls_verifier();
 
+            {
+                let live = live_progress_map().clone();
+                let _ = app.listen("download-progress", move |event| {
+                    if let Ok(job) = serde_json::from_str::<DownloadProgress>(event.payload()) {
+                        if let Ok(mut map) = live.lock() {
+                            map.insert(job.id.clone(), job);
+                        }
+                    }
+                });
+            }
+
             let data_dir = app
                 .path()
                 .app_data_dir()
@@ -6111,12 +6207,17 @@ pub fn run() {
             let torrents_restore = Arc::clone(&torrents);
             tauri::async_runtime::spawn(async move {
                 if let Ok(saved) = engine_restore.storage.list_saved_torrents().await {
+                    let restore_sem = Arc::new(tokio::sync::Semaphore::new(2));
                     for t in saved {
                         if t.status.eq_ignore_ascii_case("paused") {
                             continue;
                         }
                         let tr = Arc::clone(&torrents_restore);
+                        let sem = Arc::clone(&restore_sem);
                         tokio::spawn(async move {
+                            let Ok(_permit) = sem.acquire_owned().await else {
+                                return;
+                            };
                             let _ = tr.add_torrent_to_dir(&t.source, Some(&t.destination)).await;
                         });
                     }
@@ -6158,7 +6259,6 @@ pub fn run() {
 
             let initial_usage = Arc::new(tokio::sync::RwLock::new(load_data_usage(&data_dir)));
             {
-                let engine_u = Arc::clone(&engine);
                 let torrents_u = Arc::clone(&torrents);
                 let data_dir_u = data_dir.clone();
                 let usage_u = Arc::clone(&initial_usage);
@@ -6167,18 +6267,24 @@ pub fn run() {
                     loop {
                         tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
                         let mut delta: u64 = 0;
-                        if let Ok(dls) = engine_u.storage.list_downloads().await {
-                            for d in dls {
-                                if let Some(prev) = last_bytes.insert(d.id, d.downloaded_bytes) {
-                                    if d.downloaded_bytes > prev {
-                                        delta = delta.saturating_add(d.downloaded_bytes - prev);
-                                    }
+                        let live_dls = live_downloads_snapshot();
+                        let present_dl: std::collections::HashSet<String> =
+                            live_dls.iter().map(|d| d.id.clone()).collect();
+                        for d in &live_dls {
+                            if let Some(prev) =
+                                last_bytes.insert(d.id.clone(), d.downloaded_bytes)
+                            {
+                                if d.downloaded_bytes > prev {
+                                    delta = delta.saturating_add(d.downloaded_bytes - prev);
                                 }
                             }
                         }
+                        let mut present_tor: std::collections::HashSet<String> =
+                            std::collections::HashSet::new();
                         if let Ok(ts) = torrents_u.list_torrents().await {
                             for t in ts {
                                 let k = format!("tor:{}", t.info_hash);
+                                present_tor.insert(k.clone());
                                 if let Some(prev) = last_bytes.insert(k, t.downloaded_bytes) {
                                     if t.downloaded_bytes > prev {
                                         delta = delta.saturating_add(t.downloaded_bytes - prev);
@@ -6186,6 +6292,13 @@ pub fn run() {
                                 }
                             }
                         }
+                        last_bytes.retain(|k, _| {
+                            if k.starts_with("tor:") {
+                                present_tor.contains(k)
+                            } else {
+                                present_dl.contains(k)
+                            }
+                        });
                         if delta > 0 {
                             let on_wifi = is_on_wifi(&data_dir_u);
                             let mut guard = usage_u.write().await;
@@ -6239,11 +6352,22 @@ pub fn run() {
                 let mediastore_exported_proc = data_dir.join("adm_mediastore_exported.processing");
                 let pending_intents_path = data_dir.join("adm_pending_intents.txt");
                 let pending_intents_proc = data_dir.join("adm_pending_intents.processing");
+                let mediastore_ack_path = data_dir.join("adm_mediastore_ack.txt");
                 tauri::async_runtime::spawn(async move {
                     let mut known_completed = std::collections::HashSet::<String>::new();
                     let mut seeded_completed = false;
                     let mut known_completed_torrents = std::collections::HashSet::<String>::new();
-                    let mut seeded_torrents = false;
+                    // Preserve completion across restarts: saved torrents that were already
+                    // marked completed/seeding must not raise a duplicate alert when their
+                    // restored session finishes verification and transitions to seeding.
+                    if let Ok(saved) = engine_notify.storage.list_saved_torrents().await {
+                        for t in saved {
+                            let s = t.status.to_ascii_lowercase();
+                            if s == "completed" || s == "seeding" {
+                                known_completed_torrents.insert(t.info_hash);
+                            }
+                        }
+                    }
                     let mut completed_events: Vec<serde_json::Value> = Vec::new();
                     let mut was_wifi = true;
                     let mut was_online = true;
@@ -6252,10 +6376,7 @@ pub fn run() {
                         tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
 
                         let now_wifi = is_on_wifi(&data_dir_notify);
-                        let now_online =
-                            std::fs::read_to_string(data_dir_notify.join("adm_network_online.txt"))
-                                .map(|s| s.trim() != "offline")
-                                .unwrap_or(true);
+                        let now_online = read_network_online(&data_dir_notify);
 
                         if was_wifi && !now_wifi {
                             let global_wifi = engine_notify
@@ -6372,19 +6493,42 @@ pub fn run() {
                                 tokio::fs::read_to_string(&mediastore_exported_proc).await
                             {
                                 let _ = tokio::fs::remove_file(&mediastore_exported_proc).await;
+                                let mut ack_lines: Vec<String> = Vec::new();
                                 for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
                                     if let Some((dl_id, public_dest)) = line.split_once('|') {
+                                        let id_clean = dl_id.trim();
+                                        let new_dest = public_dest.trim().to_string();
                                         if let Ok(Some(mut job)) =
-                                            engine_notify.storage.get_download(dl_id.trim()).await
+                                            engine_notify.storage.get_download(id_clean).await
                                         {
-                                            job.destination = public_dest.trim().to_string();
-                                            let _ =
-                                                engine_notify.storage.upsert_download(&job).await;
-                                            let m = meta_notify.read().await.get(&job.id).cloned();
-                                            let _ = app_notify.emit(
-                                                "download-progress",
-                                                enrich_download(job, m.as_ref()),
-                                            );
+                                            let previous_dest = job.destination.clone();
+                                            job.destination = new_dest.clone();
+                                            if engine_notify.storage.upsert_download(&job).await.is_ok() {
+                                                if !previous_dest.is_empty() {
+                                                    ack_lines.push(format!(
+                                                        "{id_clean}|{previous_dest}\n"
+                                                    ));
+                                                }
+                                                let m =
+                                                    meta_notify.read().await.get(&job.id).cloned();
+                                                let _ = app_notify.emit(
+                                                    "download-progress",
+                                                    enrich_download(job, m.as_ref()),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                if !ack_lines.is_empty() {
+                                    use tokio::io::AsyncWriteExt;
+                                    if let Ok(mut ack) = tokio::fs::OpenOptions::new()
+                                        .create(true)
+                                        .append(true)
+                                        .open(&mediastore_ack_path)
+                                        .await
+                                    {
+                                        for line in ack_lines {
+                                            let _ = ack.write_all(line.as_bytes()).await;
                                         }
                                     }
                                 }
@@ -6443,7 +6587,10 @@ pub fn run() {
                         let mut pct_count: usize = 0;
                         let mut first_name = String::new();
                         let mut newly_completed_paths = Vec::<(String, String)>::new();
-                        if let Ok(dls) = engine_notify.storage.list_downloads().await {
+                        // Background notification state comes from the live progress
+                        // map fed by `download-progress` events, not lagging SQLite rows.
+                        {
+                            let dls = live_downloads_snapshot();
                             let present_dl_ids: std::collections::HashSet<String> =
                                 dls.iter().map(|d| d.id.clone()).collect();
                             known_completed.retain(|id| present_dl_ids.contains(id));
@@ -6493,25 +6640,31 @@ pub fn run() {
                             }
                         }
                         if let Ok(ts) = torrents_notify.list_torrents().await {
-                            let present_hashes: std::collections::HashSet<String> =
-                                ts.iter().map(|t| t.info_hash.clone()).collect();
-                            known_completed_torrents.retain(|h| present_hashes.contains(h));
                             for t in ts {
                                 let s = t.status.to_ascii_lowercase();
-                                if s == "completed" {
-                                    if !seeded_torrents {
-                                        known_completed_torrents.insert(t.info_hash.clone());
-                                    } else if known_completed_torrents.insert(t.info_hash.clone()) {
+                                if s == "seeding" || s == "completed" || s == "finished" {
+                                    // Fire exactly once on the first transition into a
+                                    // completed state. Pre-seeded saved torrents are already
+                                    // in `known_completed_torrents`, so they do not re-alert.
+                                    if known_completed_torrents.insert(t.info_hash.clone()) {
                                         completed_events.push(serde_json::json!({
                                             "id": format!("tor:{}", t.info_hash),
                                             "title": "Torrent Complete",
                                             "text": t.name,
                                         }));
                                     }
+                                    active += 1;
+                                    total_speed += t.speed_bytes_per_second;
+                                    sum_pct += t.percentage;
+                                    pct_count += 1;
+                                    if first_name.is_empty() {
+                                        first_name = t.name;
+                                    }
                                 } else if s == "live"
                                     || s == "downloading"
                                     || s == "initializing"
                                     || s == "queued"
+                                    || s == "checking"
                                 {
                                     active += 1;
                                     total_speed += t.speed_bytes_per_second;
@@ -6522,7 +6675,6 @@ pub fn run() {
                                     }
                                 }
                             }
-                            seeded_torrents = true;
                         }
                         // Pending (INITIALIZING) torrents are not in librqbit's engine list yet,
                         // so count them here to keep the foreground service alive while metadata
@@ -6591,13 +6743,7 @@ pub fn run() {
             }
 
             let initial_shields = adblock_cfg.shields_enabled;
-            let handoff_token = format!(
-                "{:08x}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.subsec_nanos() ^ (d.as_secs() as u32))
-                    .unwrap_or(0x41444d31)
-            );
+            let handoff_token = uuid::Uuid::new_v4().simple().to_string();
             app.manage(AppState {
                 engine,
                 torrents,

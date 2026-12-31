@@ -201,6 +201,10 @@ import java.util.Collections
 
 class DownloadForegroundService : Service() {
     private val handler = Handler(Looper.getMainLooper())
+    private val ioExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private val mediaExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private val tickPending = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val exporting = java.util.concurrent.atomic.AtomicBoolean(false)
     private var wakeLock: PowerManager.WakeLock? = null
     private val channelId = "adm_downloads"
     private val completedChannelId = "adm_completed"
@@ -208,13 +212,31 @@ class DownloadForegroundService : Service() {
     private var idleTicks = 0
     private val notifiedCompleted = LinkedHashSet<String>()
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private val networkLock = Any()
+    private val activeNetworks = HashSet<android.net.Network>()
+    @Volatile private var lastWifiState: String? = null
+    @Volatile private var lastNetworkOnline: String? = null
+    @Volatile private var lastActiveNotifKey: String? = null
+    @Volatile private var isForeground = true
+
+    private data class CompletedEvent(val id: String, val title: String, val text: String)
+    private data class NotifyStatus(
+        val present: Boolean,
+        val active: Int,
+        val title: String,
+        val text: String,
+        val bgEnabled: Boolean,
+        val liveNotifs: Boolean,
+        val doneNotifs: Boolean,
+        val completedEvents: List<CompletedEvent>
+    )
 
     private val ticker = object : Runnable {
         override fun run() {
-            updateNotificationFromStatus()
-            if (!isStopped) {
-                handler.postDelayed(this, 1000)
-            }
+            if (isStopped) return
+            scheduleTick()
+            processMediaStoreQueueAsync()
+            handler.postDelayed(this, 1000)
         }
     }
 
@@ -238,21 +260,34 @@ class DownloadForegroundService : Service() {
             stopSelf()
             return
         }
+        try {
+            ioExecutor.execute {
+                lastWifiState = readIpcText("adm_wifi_state.txt")?.trim()
+                lastNetworkOnline = readIpcText("adm_network_online.txt")?.trim()
+            }
+        } catch (_: Exception) {
+        }
         registerNetworkWatcher()
-        handler.post(ticker)
+        scheduleTick()
+        processMediaStoreQueueAsync()
+        handler.postDelayed(ticker, 1000)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         idleTicks = 0
         isStopped = false
+        scheduleTick()
+        processMediaStoreQueueAsync()
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
         isStopped = true
-        handler.removeCallbacks(ticker)
+        handler.removeCallbacksAndMessages(null)
         unregisterNetworkWatcher()
         releaseWakeLock()
+        try { ioExecutor.shutdownNow() } catch (_: Exception) {}
+        try { mediaExecutor.shutdownNow() } catch (_: Exception) {}
         super.onDestroy()
     }
 
@@ -262,20 +297,49 @@ class DownloadForegroundService : Service() {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: android.net.Network) {
-                    updateWifiState()
-                    try { File(filesDir, "adm_network_online.txt").writeText("online") } catch (_: Exception) {}
+                    synchronized(networkLock) { activeNetworks.add(network) }
+                    notifyNetworkChanged()
                 }
                 override fun onCapabilitiesChanged(network: android.net.Network, caps: NetworkCapabilities) {
-                    updateWifiState()
-                    try { File(filesDir, "adm_network_online.txt").writeText("online") } catch (_: Exception) {}
+                    synchronized(networkLock) { activeNetworks.add(network) }
+                    notifyNetworkChanged()
                 }
                 override fun onLost(network: android.net.Network) {
-                    updateWifiState()
-                    try { File(filesDir, "adm_network_online.txt").writeText("offline") } catch (_: Exception) {}
+                    val online = synchronized(networkLock) {
+                        activeNetworks.remove(network)
+                        activeNetworks.isNotEmpty()
+                    }
+                    scheduleOnlineWrite(online)
+                    scheduleWifiWrite()
                 }
             }
             cm.registerDefaultNetworkCallback(cb)
             networkCallback = cb
+            try {
+                cm.activeNetwork?.let { synchronized(networkLock) { activeNetworks.add(it) } }
+            } catch (_: Exception) {
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun notifyNetworkChanged() {
+        val online = synchronized(networkLock) { activeNetworks.isNotEmpty() }
+        scheduleOnlineWrite(online)
+        scheduleWifiWrite()
+    }
+
+    private fun scheduleOnlineWrite(online: Boolean) {
+        val value = if (online) "online" else "offline"
+        try {
+            ioExecutor.execute { writeStateIfChanged("adm_network_online.txt", value, false) }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun scheduleWifiWrite() {
+        try {
+            ioExecutor.execute { refreshWifiStateNow() }
         } catch (_: Exception) {
         }
     }
@@ -320,10 +384,6 @@ class DownloadForegroundService : Service() {
         }
     }
 
-    private var isForeground = true
-    @Volatile
-    private var isExporting = false
-
     private fun stopFg() {
         if (!isForeground) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -335,11 +395,58 @@ class DownloadForegroundService : Service() {
         isForeground = false
     }
 
-    @Synchronized
-    private fun updateWifiState() {
+    // Canonical IPC directory: Tauri's Android app_data_dir resolves to
+    // Context.getDataDir() (applicationInfo.dataDir). Rust reads/writes all adm_*
+    // IPC files there; filesDir is only a legacy read fallback.
+    private fun canonicalDataDir(): File {
+        val root = try { applicationInfo.dataDir } catch (_: Exception) { null }
+        if (!root.isNullOrEmpty()) return File(root)
+        return try { filesDir?.parentFile ?: filesDir } catch (_: Exception) { File("/data/data/$packageName") }
+    }
+
+    private fun canonicalFile(name: String): File = File(canonicalDataDir(), name)
+
+    private fun legacyFile(name: String): File? {
+        return try {
+            val fd = filesDir ?: return null
+            if (fd.absolutePath == canonicalDataDir().absolutePath) null else File(fd, name)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun readIpcText(name: String): String? {
+        val candidates = listOfNotNull(canonicalFile(name), legacyFile(name))
+        for (f in candidates) {
+            try {
+                if (f.exists() && f.isFile) return f.readText()
+            } catch (_: Exception) {
+            }
+        }
+        return null
+    }
+
+    private fun writeStateIfChanged(name: String, value: String, wifi: Boolean) {
+        val last = if (wifi) lastWifiState else lastNetworkOnline
+        val target = canonicalFile(name)
+        if (last == value && target.exists()) return
+        try {
+            target.parentFile?.mkdirs()
+            val tmp = File(target.parentFile, "${target.name}.tmp")
+            tmp.writeText(value)
+            if (!tmp.renameTo(target)) {
+                target.writeText(value)
+                try { tmp.delete() } catch (_: Exception) {}
+            }
+            if (wifi) lastWifiState = value else lastNetworkOnline = value
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun computeWifiState(): String {
+        var state = "metered"
         try {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            var state = "metered"
             if (cm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 val net = cm.activeNetwork
                 val caps = if (net != null) cm.getNetworkCapabilities(net) else null
@@ -360,78 +467,115 @@ class DownloadForegroundService : Service() {
                     (info.type == ConnectivityManager.TYPE_WIFI || info.type == ConnectivityManager.TYPE_ETHERNET)
                 state = if (onWifi) "wifi" else "metered"
             }
-            // Tauri's Android app_data_dir resolves to Context.getDataDir(), so write
-            // the state file there (Rust reads app_data_dir/adm_wifi_state.txt). Keep
-            // the filesDir copy in sync for backwards compatibility.
-            val dataDir = try {
-                applicationInfo.dataDir
-            } catch (_: Exception) {
-                filesDir.parentFile?.absolutePath ?: filesDir.absolutePath
-            }
-            if (!dataDir.isNullOrEmpty()) {
-                File(dataDir, "adm_wifi_state.txt").writeText(state)
-            }
-            File(filesDir, "adm_wifi_state.txt").writeText(state)
         } catch (_: Exception) {
+        }
+        return state
+    }
+
+    private fun refreshWifiStateNow() {
+        writeStateIfChanged("adm_wifi_state.txt", computeWifiState(), true)
+    }
+
+    private fun readNotifyStatus(): NotifyStatus? {
+        val raw = readIpcText("adm_notify_status.json")
+        if (raw == null) {
+            return NotifyStatus(false, 0, "ADM Downloads", "", true, true, true, emptyList())
+        }
+        return try {
+            val obj = JSONObject(raw)
+            val events = ArrayList<CompletedEvent>()
+            val arr = obj.optJSONArray("completedEvents")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val ev = arr.optJSONObject(i) ?: continue
+                    events.add(CompletedEvent(
+                        ev.optString("id", ""),
+                        ev.optString("title", "Download Complete"),
+                        ev.optString("text", "")
+                    ))
+                }
+            }
+            NotifyStatus(
+                present = true,
+                active = obj.optInt("active", 0),
+                title = obj.optString("title", "ADM Downloads"),
+                text = obj.optString("text", ""),
+                bgEnabled = obj.optBoolean("backgroundDownloadsEnabled", true),
+                liveNotifs = obj.optBoolean("liveProgressNotifications", true),
+                doneNotifs = obj.optBoolean("completionNotifications", true),
+                completedEvents = events
+            )
+        } catch (_: Exception) {
+            null
         }
     }
 
-    private fun updateNotificationFromStatus() {
-        updateWifiState()
-        processMediaStoreQueueAsync()
+    private fun scheduleTick() {
+        if (!tickPending.compareAndSet(false, true)) return
         try {
-            val f = File(filesDir, "adm_notify_status.json")
-            if (!f.exists()) {
+            ioExecutor.execute {
+                var status: NotifyStatus? = null
+                try {
+                    refreshWifiStateNow()
+                    status = readNotifyStatus()
+                } catch (_: Exception) {
+                }
+                handler.post {
+                    tickPending.set(false)
+                    if (!isStopped) applyNotifyStatus(status)
+                }
+            }
+        } catch (_: Exception) {
+            tickPending.set(false)
+        }
+    }
+
+    private fun applyNotifyStatus(status: NotifyStatus?) {
+        if (isStopped || status == null) return
+        try {
+            if (!status.present) {
                 idleTicks += 1
                 if (idleTicks >= 5) {
                     stopFg()
                     isStopped = true
                     handler.removeCallbacks(ticker)
+                    handler.removeCallbacksAndMessages(null)
                     stopSelf()
                 }
                 return
             }
-            val obj = JSONObject(f.readText())
-            val active = obj.optInt("active", 0)
-            val title = obj.optString("title", "ADM Downloads")
-            val text = obj.optString("text", "")
-            val bgEnabled = obj.optBoolean("backgroundDownloadsEnabled", true)
-            val liveNotifs = obj.optBoolean("liveProgressNotifications", true)
-            val doneNotifs = obj.optBoolean("completionNotifications", true)
+            val active = status.active
+            val title = status.title
+            val text = status.text
+            val bgEnabled = status.bgEnabled
+            val liveNotifs = status.liveNotifs
+            val doneNotifs = status.doneNotifs
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
             if (doneNotifs) {
-                val arr = obj.optJSONArray("completedEvents")
-                if (arr != null) {
-                    for (i in 0 until arr.length()) {
-                        val ev = arr.optJSONObject(i) ?: continue
-                        val evId = ev.optString("id", "")
-                        val added = synchronized(notifiedCompleted) {
-                            if (evId.isEmpty() || !notifiedCompleted.add(evId)) {
-                                false
-                            } else {
-                                while (notifiedCompleted.size > 200) {
-                                    val it = notifiedCompleted.iterator()
-                                    if (it.hasNext()) {
-                                        it.next()
-                                        it.remove()
-                                    } else break
-                                }
-                                true
-                            }
+                for (ev in status.completedEvents) {
+                    val evId = ev.id
+                    val added = if (evId.isEmpty() || !notifiedCompleted.add(evId)) {
+                        false
+                    } else {
+                        while (notifiedCompleted.size > 200) {
+                            val it = notifiedCompleted.iterator()
+                            if (it.hasNext()) {
+                                it.next()
+                                it.remove()
+                            } else break
                         }
-                        if (!added) continue
-                        val evTitle = ev.optString("title", "Download Complete")
-                        val evText = ev.optString("text", "")
-                        val doneNotif = buildNotification(
-                            completedChannelId,
-                            evTitle,
-                            evText,
-                            false,
-                            android.R.drawable.stat_sys_download_done
-                        )
-                        nm.notify(2000 + (evId.hashCode() and 0x0FFF), doneNotif)
+                        true
                     }
+                    if (!added) continue
+                    val doneNotif = buildNotification(
+                        completedChannelId,
+                        ev.title,
+                        ev.text,
+                        false,
+                        android.R.drawable.stat_sys_download_done
+                    )
+                    nm.notify(2000 + (evId.hashCode() and 0x0FFF), doneNotif)
                 }
             }
 
@@ -440,23 +584,34 @@ class DownloadForegroundService : Service() {
                 acquireWakeLock()
                 val notifTitle = if (liveNotifs) title else "ADM Background Engine"
                 val notifText = if (liveNotifs) text else "Running in background"
-                val notif = buildNotification(channelId, notifTitle, notifText, true, android.R.drawable.stat_sys_download)
+                val key = "$channelId|$notifTitle|$notifText|true"
                 if (!isForeground) {
+                    val notif = buildNotification(channelId, notifTitle, notifText, true, android.R.drawable.stat_sys_download)
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         startForeground(notifId, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
                     } else {
                         startForeground(notifId, notif)
                     }
                     isForeground = true
-                } else {
+                    lastActiveNotifKey = key
+                } else if (key != lastActiveNotifKey) {
+                    val notif = buildNotification(channelId, notifTitle, notifText, true, android.R.drawable.stat_sys_download)
                     nm.notify(notifId, notif)
+                    lastActiveNotifKey = key
                 }
             } else if (active > 0 && liveNotifs) {
                 idleTicks = 0
                 releaseWakeLock()
-                stopFg()
-                val notif = buildNotification(channelId, title, text, true, android.R.drawable.stat_sys_download)
-                nm.notify(notifId, notif)
+                if (isForeground) {
+                    stopFg()
+                    lastActiveNotifKey = null
+                }
+                val key = "$channelId|$title|$text|true"
+                if (key != lastActiveNotifKey) {
+                    val notif = buildNotification(channelId, title, text, true, android.R.drawable.stat_sys_download)
+                    nm.notify(notifId, notif)
+                    lastActiveNotifKey = key
+                }
             } else {
                 releaseWakeLock()
                 idleTicks += 1
@@ -464,10 +619,12 @@ class DownloadForegroundService : Service() {
                     stopFg()
                     if (!liveNotifs || active == 0) {
                         nm.cancel(notifId)
+                        lastActiveNotifKey = null
                     }
-                    if (!isExporting) {
+                    if (!exporting.get()) {
                         isStopped = true
                         handler.removeCallbacks(ticker)
+                        handler.removeCallbacksAndMessages(null)
                         stopSelf()
                     }
                 }
@@ -506,29 +663,141 @@ class DownloadForegroundService : Service() {
     }
 
     private fun processMediaStoreQueueAsync() {
-        if (isExporting) return
-        val qFile = File(filesDir, "adm_mediastore_queue.txt")
-        val procFile = File(filesDir, "adm_mediastore_queue.processing")
+        if (!exporting.compareAndSet(false, true)) return
+        try {
+            mediaExecutor.execute {
+                try {
+                    processMediaStoreQueueBlocking()
+                } catch (e: Exception) {
+                    Log.w("ADMStorage", "[storage] queue error: ${e.message}")
+                } finally {
+                    exporting.set(false)
+                }
+            }
+        } catch (_: Exception) {
+            exporting.set(false)
+        }
+    }
+
+    private fun isPrivateAppPath(path: String, roots: List<File>): Boolean {
+        return try {
+            val target = File(path).canonicalFile
+            for (root in roots) {
+                val base = try { root.canonicalFile } catch (_: Exception) { continue }
+                val prefix = base.absolutePath.trimEnd(File.separatorChar) + File.separator
+                if (target.absolutePath.startsWith(prefix)) return true
+            }
+            false
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun privateRoots(): List<File> = listOfNotNull(
+        try { canonicalDataDir() } catch (_: Exception) { null },
+        try { filesDir } catch (_: Exception) { null },
+        try { cacheDir } catch (_: Exception) { null },
+        try { getExternalFilesDir(null) } catch (_: Exception) { null }
+    )
+
+    // Rust writes an ack line (dlId|privatePath) only after it has persisted the
+    // exported public destination. Only then is the private source deleted.
+    private fun processMediaStoreAcks(dataDir: File) {
+        val ackFile = File(dataDir, "adm_mediastore_ack.txt")
+        val ackProc = File(dataDir, "adm_mediastore_ack.processing")
+        if (!ackProc.exists() && ackFile.exists()) {
+            try {
+                if (!ackFile.renameTo(ackProc)) return
+            } catch (_: Exception) {
+                return
+            }
+        }
+        if (!ackProc.exists()) return
+        val lines = try {
+            ackProc.readLines().map { it.trim() }.filter { it.isNotEmpty() }
+        } catch (_: Exception) {
+            emptyList()
+        } finally {
+            try { ackProc.delete() } catch (_: Exception) {}
+        }
+        if (lines.isEmpty()) return
+        val roots = privateRoots()
+        for (line in lines) {
+            val sep = line.indexOf('|')
+            val path = if (sep > 0) line.substring(sep + 1).trim() else line
+            if (path.isEmpty()) continue
+            if (!isPrivateAppPath(path, roots)) {
+                Log.w("ADMStorage", "[storage] skip non-private ack path")
+                continue
+            }
+            try {
+                val src = File(path)
+                if (src.exists() && src.isFile && src.delete()) {
+                    Log.i("ADMStorage", "[storage] deleted private source after ack ${src.name}")
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun processMediaStoreQueueBlocking() {
+        val dataDir = canonicalDataDir()
+        try { dataDir.mkdirs() } catch (_: Exception) {}
+        processMediaStoreAcks(dataDir)
+        val qFile = File(dataDir, "adm_mediastore_queue.txt")
+        val procFile = File(dataDir, "adm_mediastore_queue.processing")
+        val legacyDir = legacyFile("adm_mediastore_queue.txt")?.parentFile
+        if (legacyDir != null && legacyDir.absolutePath != dataDir.absolutePath) {
+            try {
+                val lq = File(legacyDir, "adm_mediastore_queue.txt")
+                val lp = File(legacyDir, "adm_mediastore_queue.processing")
+                if (lq.exists() && !qFile.exists() && !procFile.exists()) {
+                    lq.renameTo(qFile)
+                }
+                if (lp.exists() && !procFile.exists()) {
+                    lp.renameTo(procFile)
+                }
+            } catch (_: Exception) {
+            }
+        }
         if (!procFile.exists()) {
             if (!qFile.exists() || !qFile.renameTo(procFile)) return
         }
-        isExporting = true
-        Thread {
-            try {
-                val lines = try {
-                    procFile.readLines().map { it.trim() }.filter { it.isNotEmpty() }.distinct()
-                } finally {
-                    try { procFile.delete() } catch (_: Exception) {}
+        val lines = try {
+            procFile.readLines().map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        } catch (_: Exception) {
+            emptyList()
+        } finally {
+            try { procFile.delete() } catch (_: Exception) {}
+        }
+        if (lines.isEmpty()) return
+        val exportedOut = File(dataDir, "adm_mediastore_exported.txt")
+        val doneLedger = File(dataDir, "adm_mediastore_done.txt")
+        val doneIds = HashSet<String>()
+        try {
+            if (doneLedger.exists()) {
+                doneLedger.readLines().forEach { val t = it.trim(); if (t.isNotEmpty()) doneIds.add(t) }
+            }
+        } catch (_: Exception) {}
+        try {
+            if (exportedOut.exists()) {
+                exportedOut.readLines().forEach { line ->
+                    val sep = line.indexOf('|')
+                    if (sep > 0) doneIds.add(line.substring(0, sep).trim())
                 }
-                @Suppress("DEPRECATION")
-                val publicDlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-                val publicDlPath = publicDlDir?.absolutePath
-                val appPrivateRoot = filesDir?.absolutePath
-                val exportedOut = File(filesDir, "adm_mediastore_exported.txt")
+            }
+        } catch (_: Exception) {}
+        @Suppress("DEPRECATION")
+        val publicDlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        val publicDlPath = publicDlDir?.absolutePath
                 for (entry in lines) {
                     val sep = entry.indexOf('|')
                     val dlId = if (sep > 0) entry.substring(0, sep).trim() else ""
                     val path = if (sep > 0) entry.substring(sep + 1).trim() else entry
+                    if (dlId.isNotEmpty() && doneIds.contains(dlId)) {
+                        Log.i("ADMStorage", "[storage] ledger hit, skipping duplicate export for $dlId")
+                        continue
+                    }
                     val src = File(path)
                     if (!src.exists() || !src.isFile) {
                         Log.w("ADMStorage", "[storage] skip missing file: $path")
@@ -541,6 +810,10 @@ class DownloadForegroundService : Service() {
                     val alreadyPublic = publicDlPath != null && src.absolutePath.startsWith(publicDlPath)
                     if (alreadyPublic) {
                         MediaScannerConnection.scanFile(this, arrayOf(src.absolutePath), arrayOf(mime), null)
+                        if (dlId.isNotEmpty()) {
+                            try { doneLedger.appendText("$dlId\n") } catch (_: Exception) {}
+                            doneIds.add(dlId)
+                        }
                         Log.i("ADMStorage", "[storage] scanned public file ${src.name} ($expectedLen B)")
                         continue
                     }
@@ -593,11 +866,15 @@ class DownloadForegroundService : Service() {
                                     if (!publicDest.startsWith("content://")) {
                                         MediaScannerConnection.scanFile(this, arrayOf(publicDest), arrayOf(mime), null)
                                     }
-                                    if (appPrivateRoot != null && src.absolutePath.startsWith(appPrivateRoot)) {
-                                        src.delete()
-                                    }
+                                    // Keep the private source until Rust acknowledges it has
+                                    // persisted the public destination in SQLite.
                                     if (dlId.isNotEmpty()) {
-                                        exportedOut.appendText("$dlId|$publicDest\n")
+                                        try {
+                                            exportedOut.appendText("$dlId|$publicDest\n")
+                                            doneLedger.appendText("$dlId\n")
+                                            doneIds.add(dlId)
+                                        } catch (_: Exception) {
+                                        }
                                     }
                                     Log.i("ADMStorage", "[storage] exported ${actualDisplayName ?: src.name} -> $publicDest ($copiedBytes B)")
                                 } else {
@@ -613,15 +890,13 @@ class DownloadForegroundService : Service() {
                         }
                     } else {
                         MediaScannerConnection.scanFile(this, arrayOf(src.absolutePath), arrayOf(mime), null)
+                        if (dlId.isNotEmpty()) {
+                            try { doneLedger.appendText("$dlId\n") } catch (_: Exception) {}
+                            doneIds.add(dlId)
+                        }
                         Log.i("ADMStorage", "[storage] legacy scan ${src.name} ($expectedLen B)")
                     }
                 }
-            } catch (e: Exception) {
-                Log.w("ADMStorage", "[storage] queue error: ${e.message}")
-            } finally {
-                isExporting = false
-            }
-        }.start()
     }
 
     private fun buildNotification(chId: String, title: String, text: String, ongoing: Boolean, iconRes: Int): Notification {
@@ -806,6 +1081,10 @@ class MainActivity : TauriActivity() {
   private var pendingViewAction: String? = null
   private var pendingCapturedItemJson: String? = null
   private var pendingDispatchActive: Boolean = false
+  private var pendingCapturedListJson: String? = null
+  private var pendingFolderPickedPath: String? = null
+  private var pendingDlResultReqId: String? = null
+  private var pendingDlResultOk: Boolean = false
   private var drawerWidthPx: Int = 0
   private var systemInsetTop: Int = 0
   private var systemInsetBottom: Int = 0
@@ -844,7 +1123,8 @@ class MainActivity : TauriActivity() {
   @Volatile private var currentPageHost: String = ""
   @Volatile private var lastBridgeLoadMs: Long = 0L
   @Volatile private var manifestCapturedOnPage: Boolean = false
-  @Volatile private var currentPageIsLocalUi: Boolean = true
+  @Volatile private var currentPageIsLocalUi: Boolean = false
+  @Volatile private var currentPageUrl: String = ""
   private var attachAttempts: Int = 0
   private var pickedFolder: String = ""
 
@@ -928,9 +1208,8 @@ class MainActivity : TauriActivity() {
           contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
           val path = uri.toString()
           mainHandler.post {
-            val wv = activeWebView
-            val q = JSONObject.quote(path)
-            wv?.evaluateJavascript("try{if(window.__admOnFolderPicked){window.__admOnFolderPicked($q);}}catch(_){}", null)
+            pendingFolderPickedPath = path
+            flushPendingLocalUiCallbacks()
           }
         } catch (e: Exception) {
           Log.w(tag, "[folder] onActivityResult failed: ${e.message}")
@@ -1369,22 +1648,15 @@ class MainActivity : TauriActivity() {
   }
 
   private fun pushCapturedListToWebView() {
-    val wv = activeWebView ?: return
     val json = fetchCapturedListJson()
-    val quoted = JSONObject.quote(json)
     mainHandler.post {
       lastCapturedJson = json
       try {
         updateCapturedBadge(countEnabledCaptures(JSONArray(json)))
       } catch (_: Exception) {
       }
-      try {
-        wv.evaluateJavascript(
-          "try{if(window.__admReceiveCapturedList){window.__admReceiveCapturedList(JSON.parse($quoted));}}catch(_){}",
-          null
-        )
-      } catch (_: Throwable) {
-      }
+      pendingCapturedListJson = json
+      flushPendingLocalUiCallbacks()
     }
   }
 
@@ -1726,13 +1998,75 @@ class MainActivity : TauriActivity() {
   }
 
   private fun isLocalUiUrl(url: String?): Boolean {
-    val low = (url ?: "").lowercase()
-    return low.isEmpty() ||
-      low.startsWith("http://tauri.localhost") ||
-      low.startsWith("https://tauri.localhost") ||
-      low.startsWith("http://127.0.0.1") ||
-      low.startsWith("http://localhost") ||
-      low.startsWith("file://")
+    val raw = url?.trim().orEmpty()
+    if (raw.isEmpty()) return false
+    val uri = try { Uri.parse(raw) } catch (_: Exception) { return false }
+    val scheme = uri.scheme?.lowercase() ?: return false
+    if (scheme != "http" && scheme != "https") return false
+    val host = uri.host?.lowercase() ?: return false
+    val port = uri.port
+    val defaultPort = (scheme == "http" && port == 80) || (scheme == "https" && port == 443)
+    return when (host) {
+      "tauri.localhost" -> port == -1 || defaultPort
+      "localhost", "127.0.0.1" -> port == -1 || port == 1420 || defaultPort
+      else -> false
+    }
+  }
+
+  private fun updatePageTrust(url: String?) {
+    currentPageUrl = url.orEmpty()
+    currentPageIsLocalUi = isLocalUiUrl(url)
+  }
+
+  private fun isTrustedBridgeCaller(): Boolean = isLocalUiUrl(currentPageUrl)
+
+  private fun evalOnActiveLocalUi(js: String): Boolean {
+    val wv = activeWebView ?: return false
+    val url = try { wv.url } catch (_: Exception) { null }
+    if (!isLocalUiUrl(url)) return false
+    return try {
+      wv.evaluateJavascript(js, null)
+      true
+    } catch (_: Throwable) {
+      false
+    }
+  }
+
+  private fun flushPendingLocalUiCallbacks() {
+    val wv = activeWebView ?: return
+    val url = try { wv.url } catch (_: Exception) { null }
+    if (!isLocalUiUrl(url)) return
+    val listJson = pendingCapturedListJson
+    if (listJson != null) {
+      val quoted = JSONObject.quote(listJson)
+      try {
+        wv.evaluateJavascript(
+          "try{if(window.__admReceiveCapturedList){window.__admReceiveCapturedList(JSON.parse($quoted));}}catch(_){}",
+          null
+        )
+        pendingCapturedListJson = null
+      } catch (_: Throwable) {
+      }
+    }
+    val folderPath = pendingFolderPickedPath
+    if (folderPath != null) {
+      val q = JSONObject.quote(folderPath)
+      try {
+        wv.evaluateJavascript("try{if(window.__admOnFolderPicked){window.__admOnFolderPicked($q);}}catch(_){}", null)
+        pendingFolderPickedPath = null
+      } catch (_: Throwable) {
+      }
+    }
+    val reqId = pendingDlResultReqId
+    if (reqId != null) {
+      val qId = JSONObject.quote(reqId)
+      val ok = pendingDlResultOk
+      try {
+        wv.evaluateJavascript("try{if(window.__admOnDlResult){window.__admOnDlResult($qId,$ok);}}catch(_){}", null)
+        pendingDlResultReqId = null
+      } catch (_: Throwable) {
+      }
+    }
   }
 
   private fun applyChromeVisibility() {
@@ -1766,7 +2100,7 @@ class MainActivity : TauriActivity() {
     val current = try { wv.url } catch (_: Exception) { null }
     if (!current.isNullOrBlank()) {
       val local = isLocalUiUrl(current)
-      currentPageIsLocalUi = local
+      updatePageTrust(current)
       if (!local) {
         currentUrl = current
         try {
@@ -3241,23 +3575,33 @@ class MainActivity : TauriActivity() {
   }
 
   inner class AdmJsBridge {
+    private fun trusted(action: String): Boolean {
+      if (isTrustedBridgeCaller()) return true
+      Log.w(tag, "[security] blocked $action from untrusted web origin")
+      return false
+    }
+
     @JavascriptInterface
     fun getCapturedListJson(): String {
+      if (!trusted("getCapturedListJson")) return "[]"
       return fetchCapturedListJson()
     }
 
     @JavascriptInterface
     fun clearCaptured() {
+      if (!trusted("clearCaptured")) return
       synchronized(seenMedia) { seenMedia.clear() }
       synchronized(sniffCache) { sniffCache.clear() }
       synchronized(negativeSegmentPrefixes) { negativeSegmentPrefixes.clear() }
       captureExecutor.execute { clearBridgeCaptured() }
       lastCapturedJson = "[]"
+      pendingCapturedListJson = "[]"
       mainHandler.post { updateCapturedBadge(0) }
     }
 
     @JavascriptInterface
     fun reportShieldBlocked() {
+      if (!trusted("reportShieldBlocked")) return
       this@MainActivity.reportShieldBlocked()
     }
 
@@ -3270,6 +3614,7 @@ class MainActivity : TauriActivity() {
       cookie: String?,
       ct: String?
     ) {
+      if (!trusted("reportCaptured")) return
       captureExecutor.execute {
         try {
           sendToBridge(url, referer, origin, ua, cookie, ct?.takeIf { it.isNotEmpty() })
@@ -3289,6 +3634,7 @@ class MainActivity : TauriActivity() {
       cookie: String?,
       reqId: String?
     ): Boolean {
+      if (!trusted("triggerDownload")) return false
       val trimmedUrl = url.trim()
       val lowUrl = trimmedUrl.lowercase()
       if (!lowUrl.startsWith("http://") && !lowUrl.startsWith("https://") && !lowUrl.startsWith("magnet:")) {
@@ -3328,16 +3674,10 @@ class MainActivity : TauriActivity() {
         } finally {
           try { conn?.disconnect() } catch (_: Exception) {}
           if (!reqId.isNullOrEmpty()) {
-            val wv = activeWebView
-            val qId = JSONObject.quote(reqId)
             mainHandler.post {
-              try {
-                wv?.evaluateJavascript(
-                  "try{if(window.__admOnDlResult){window.__admOnDlResult($qId,$ok);}}catch(_){}",
-                  null
-                )
-              } catch (_: Throwable) {
-              }
+              pendingDlResultReqId = reqId
+              pendingDlResultOk = ok
+              flushPendingLocalUiCallbacks()
             }
           }
         }
@@ -3347,24 +3687,19 @@ class MainActivity : TauriActivity() {
 
     @JavascriptInterface
     fun logPillCount(count: Int) {
+      if (!trusted("logPillCount")) return
       Log.i(tag, "[capture] pill updated count=$count")
     }
 
     @JavascriptInterface
     fun openFile(pathOrUri: String): Boolean {
-      if (!currentPageIsLocalUi) {
-        Log.w(tag, "[security] blocked openFile from untrusted web origin")
-        return false
-      }
+      if (!trusted("openFile")) return false
       return openCompletedFile(pathOrUri)
     }
 
     @JavascriptInterface
     fun setDesktopMode(enabled: Boolean) {
-      if (!currentPageIsLocalUi) {
-        Log.w(tag, "[security] blocked setDesktopMode from untrusted web origin")
-        return
-      }
+      if (!trusted("setDesktopMode")) return
       mainHandler.post {
         desktopSite = enabled
         applyDesktopMode(enabled)
@@ -3373,10 +3708,7 @@ class MainActivity : TauriActivity() {
 
     @JavascriptInterface
     fun pickFolder(): String {
-      if (!currentPageIsLocalUi) {
-        Log.w(tag, "[security] blocked pickFolder from untrusted web origin")
-        return ""
-      }
+      if (!trusted("pickFolder")) return ""
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
         try {
           val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
@@ -3399,10 +3731,7 @@ class MainActivity : TauriActivity() {
 
     @JavascriptInterface
     fun resolveFolderUri(uriString: String): String {
-      if (!currentPageIsLocalUi) {
-        Log.w(tag, "[security] blocked resolveFolderUri from untrusted web origin")
-        return ""
-      }
+      if (!trusted("resolveFolderUri")) return ""
       return try {
         val uri = Uri.parse(uriString)
         contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
@@ -3806,7 +4135,7 @@ class MainActivity : TauriActivity() {
       }
       applyIncognitoMode(view)
       val local = isLocalUiUrl(url)
-      currentPageIsLocalUi = local
+      updatePageTrust(url)
       if (!url.isNullOrBlank()) {
         if (local) {
           if (url.startsWith("http://tauri.localhost") || url.startsWith("http://127.0.0.1") || url.startsWith("http://localhost")) {
@@ -3847,7 +4176,7 @@ class MainActivity : TauriActivity() {
         activeWebView = view
         val finalUrl = (url ?: try { view.url } catch (_: Exception) { null } ?: currentUrl).orEmpty()
         val local = isLocalUiUrl(finalUrl)
-        currentPageIsLocalUi = local
+        updatePageTrust(finalUrl)
         val title = try { view.title ?: "" } catch (_: Exception) { "" }
         if (!local && finalUrl.startsWith("http")) {
           currentUrl = finalUrl
@@ -3867,7 +4196,10 @@ class MainActivity : TauriActivity() {
           progressStrip?.visibility = View.GONE
           if (!local) updateUrlField(finalUrl)
           applyChromeVisibility()
-          if (local) dispatchPendingReactAction()
+          if (local) {
+            dispatchPendingReactAction()
+            flushPendingLocalUiCallbacks()
+          }
           if (drawerOpen) {
             drawerSubtitle?.text = if (currentPageHost.isNotEmpty()) currentPageHost else "Fast private browsing"
           }

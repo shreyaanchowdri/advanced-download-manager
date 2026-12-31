@@ -180,7 +180,9 @@ pub struct TorrentEngine {
 }
 
 /// Human-readable torrent status label. Never exposes Rust debug formatting.
-fn torrent_status_label(stats: &librqbit::TorrentStats, upload_bps: u64) -> String {
+/// Once complete the label is a stable "seeding": upload throughput fluctuates
+/// to zero between ticks and must not flap the status to "completed".
+fn torrent_status_label(stats: &librqbit::TorrentStats) -> String {
     use librqbit::TorrentStatsState;
     if stats.error.is_some() {
         return "error".into();
@@ -202,11 +204,7 @@ fn torrent_status_label(stats: &librqbit::TorrentStats, upload_bps: u64) -> Stri
             let complete = stats.finished
                 || (stats.total_bytes > 0 && stats.progress_bytes >= stats.total_bytes);
             if complete {
-                if upload_bps > 0 {
-                    "seeding".into()
-                } else {
-                    "completed".into()
-                }
+                "seeding".into()
             } else {
                 "downloading".into()
             }
@@ -250,10 +248,13 @@ fn build_torrent_progress(
     let seeders = peer_stats.map(|p| p.live_seeders as usize).unwrap_or(0);
     // Exercise BEP-11 PEX on public torrents: librqbit advertises ut_pex and
     // sends every 60s; nothing to configure here, just keep uploads/peers live.
-    let metadata_bytes_total = handle
-        .with_metadata(|m| m.info_bytes.len() as u64)
-        .unwrap_or(0);
-    let metadata_bytes_received = metadata_bytes_total;
+    // Only report metadata byte counts once librqbit has actually resolved the
+    // metainfo; until then the received amount is unmeasured (0), not synthesized.
+    let (metadata_bytes_total, metadata_bytes_received) =
+        match handle.with_metadata(|m| m.info_bytes.len() as u64) {
+            Ok(n) => (n, n),
+            Err(_) => (0, 0),
+        };
 
     TorrentProgress {
         id,
@@ -268,7 +269,7 @@ fn build_torrent_progress(
         peers_live,
         seeders,
         percentage: pct,
-        status: torrent_status_label(&stats, upload_bps),
+        status: torrent_status_label(&stats),
         error: stats.error,
         elapsed_seconds: started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0),
         metadata_bytes_received,
@@ -507,7 +508,7 @@ impl TorrentEngine {
 
         let make_add_opts = |extra_trackers: Option<Vec<String>>| AddTorrentOptions {
             output_folder: target_dir.clone(),
-            overwrite: true,
+            overwrite: false,
             trackers: extra_trackers.filter(|v| !v.is_empty()),
             ..Default::default()
         };
@@ -784,10 +785,13 @@ impl TorrentEngine {
             .map(|t| t.elapsed().as_secs())
             .unwrap_or(0);
         // Exact metadata size once librqbit has resolved the metainfo; 0/0 otherwise.
-        let metadata_bytes_total = handle
-            .with_metadata(|m| m.info_bytes.len() as u64)
-            .unwrap_or(0);
-        let metadata_bytes_received = metadata_bytes_total;
+        // Only report metadata byte counts once librqbit has actually resolved the
+        // metainfo; until then the received amount is unmeasured (0), not synthesized.
+        let (metadata_bytes_total, metadata_bytes_received) =
+            match handle.with_metadata(|m| m.info_bytes.len() as u64) {
+                Ok(n) => (n, n),
+                Err(_) => (0, 0),
+            };
 
         let only_files = handle.only_files();
         let files = handle
@@ -827,7 +831,7 @@ impl TorrentEngine {
             info_hash: handle.info_hash().as_string(),
             source,
             output_folder: handle.output_folder().to_string_lossy().to_string(),
-            status: torrent_status_label(&stats, upload_bps),
+            status: torrent_status_label(&stats),
             error: stats.error,
             finished: stats.finished,
             percentage: pct,
