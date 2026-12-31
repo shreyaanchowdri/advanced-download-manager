@@ -2164,7 +2164,7 @@ class MainActivity : TauriActivity() {
     scroll.addView(content)
     panel.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
-    // Sticky bottom bar: Transfers | Settings
+    // Sticky bottom bar: Downloads | File Transfer | Browser | Settings
     val barWrap = LinearLayout(this).apply {
       orientation = LinearLayout.VERTICAL
       setBackgroundColor(Color.rgb(18, 24, 26))
@@ -2175,9 +2175,13 @@ class MainActivity : TauriActivity() {
       gravity = Gravity.CENTER_VERTICAL
       setPadding(dp(16), dp(10), dp(16), dp(10))
     }
-    val barTransfers = makeButton("Transfers", true) { jumpToAdmView("transfers") }
+    val barDownloads = makeButton("Downloads", true) { jumpToAdmView("downloads") }
+    val barFileTransfer = makeButton("File Transfer", true) { jumpToAdmView("media") }
+    val barBrowser = makeButton("Browser", true) { jumpToAdmView("browser") }
     val barSettings = makeButton("Settings", false) { jumpToAdmView("settings") }
-    bar.addView(barTransfers, LinearLayout.LayoutParams(0, dp(44), 1f).apply { marginEnd = dp(8) })
+    bar.addView(barDownloads, LinearLayout.LayoutParams(0, dp(44), 1f).apply { marginEnd = dp(8) })
+    bar.addView(barFileTransfer, LinearLayout.LayoutParams(0, dp(44), 1f).apply { marginEnd = dp(8) })
+    bar.addView(barBrowser, LinearLayout.LayoutParams(0, dp(44), 1f).apply { marginEnd = dp(8) })
     bar.addView(barSettings, LinearLayout.LayoutParams(0, dp(44), 1f))
     barWrap.addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
     panel.addView(barWrap, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))

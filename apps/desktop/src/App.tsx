@@ -6,6 +6,7 @@ import { TorrentDetailsModal } from './components/TorrentDetailsModal';
 import { AddDownloadModal, type AddDownloadSheetData } from './components/AddDownloadModal';
 import { DownloadPropertiesModal } from './components/DownloadPropertiesModal';
 import { PendingTransferModal } from './components/PendingTransferModal';
+import QRCode from './qrcode';
 import type {
   AppSettings,
   DownloadCategory,
@@ -556,6 +557,42 @@ function ToggleRow({
   );
 }
 
+// Minimal structural type for the vendored qrcode-generator model.
+interface TransferQrModel {
+  addData(data: string): void;
+  make(): void;
+  getModuleCount(): number;
+  isDark(row: number, col: number): boolean;
+}
+
+function TransferQrCode({ payload, size = 176 }: { payload: string; size?: number }) {
+  const model = useMemo(() => {
+    try {
+      const qr = (QRCode as unknown as (typeNumber: number, level: string) => TransferQrModel)(0, 'M');
+      qr.addData(payload);
+      qr.make();
+      return qr;
+    } catch {
+      return null;
+    }
+  }, [payload]);
+  if (!model) return null;
+  const n = model.getModuleCount();
+  const rects: ReactNode[] = [];
+  for (let y = 0; y < n; y++) {
+    for (let x = 0; x < n; x++) {
+      if (model.isDark(x, y)) {
+        rects.push(<rect key={`${x}-${y}`} x={x} y={y} width={1} height={1} fill="#111827" />);
+      }
+    }
+  }
+  return (
+    <svg viewBox={`0 0 ${n} ${n}`} width={size} height={size} shapeRendering="crispEdges" className="rounded-sm bg-white">
+      {rects}
+    </svg>
+  );
+}
+
 async function copyToClipboard(text: string): Promise<boolean> {
   try {
     if (navigator.clipboard?.writeText) {
@@ -843,6 +880,8 @@ export default function App() {
   const [receiveProgress, setReceiveProgress] = useState<TransferUiProgress | null>(null);
   const [receiveDestinationDraft, setReceiveDestinationDraft] = useState('');
   const [transferPicking, setTransferPicking] = useState(false);
+  // Device Transfer Receive/Send mode switch
+  const [transferMode, setTransferMode] = useState<'receive' | 'send'>('receive');
   const [receiveAccepting, setReceiveAccepting] = useState(false);
   const [pendingTransfer, setPendingTransfer] = useState<{
     sessionId: string | null;
@@ -1040,10 +1079,45 @@ export default function App() {
       }
     };
     // Run on view change to settings or transfers
-    if (view === 'settings' || view === 'transfers') {
+    if (view === 'settings' || view === 'transfers' || view === 'media') {
       refreshLocalIps();
     }
   }, [view, isTauri]);
+
+  // Refresh the handoff (Device Transfer) status, e.g. for the live LAN IP + Refresh button.
+  const refreshHandoffStatus = useCallback(async () => {
+    if (!isTauri) return;
+    try {
+      const status = await invoke<typeof handoffStatus>('get_handoff_status');
+      setHandoffStatus(status);
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  }, [isTauri, setHandoffStatus]);
+
+  // Regenerate the 6-digit pairing code (PIN).
+  const regenerateHandoffPin = useCallback(async () => {
+    if (!isTauri) {
+      showToast('Device transfer requires the desktop or Android app');
+      return;
+    }
+    try {
+      const res = await invoke<typeof handoffStatus>('set_handoff_token', {});
+      setHandoffStatus(res);
+      showToast('Pairing code regenerated');
+    } catch (err) {
+      setErrorMsg(String(err));
+      showToast('Could not regenerate pairing code');
+    }
+  }, [isTauri, setHandoffStatus, showToast]);
+
+  // QR payload for the Device Transfer QR code: { host, port: 47832, pin, name }
+  const deviceTransferQrPayload = JSON.stringify({
+    host: (handoffStatus?.localIps && handoffStatus.localIps[0]) || pcTargetHost.trim() || '',
+    port: 47832,
+    pin: handoffStatus?.token || pcTargetToken.trim() || '',
+    name: handoffStatus?.deviceName || pcTargetName.trim() || 'Device',
+  });
 
   const resolvedTheme = themeMode === 'system' ? (systemPrefersLight ? 'light' : 'dark') : themeMode;
 
@@ -2943,8 +3017,8 @@ export default function App() {
           {/* Desktop primary navigation */}
           <nav className="ml-2 hidden items-center gap-1 rounded-xl border border-[#1E292B] bg-[#0B0F10] p-1 md:flex">
             {([
-              ['transfers', 'Transfers', 'transfers'],
-              ['media', 'Media Grabber', 'media'],
+              ['transfers', 'Downloads', 'transfers'],
+              ['media', 'File Transfer', 'media'],
               ['browser', 'Browser', 'browser'],
               ['settings', 'Settings', 'settings'],
             ] as [WorkspaceView, string, IconName][]).map(([key, label, icon]) => (
@@ -4202,9 +4276,10 @@ export default function App() {
               <div className="flex items-start gap-3">
                 <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-emerald-500/30 bg-emerald-500/10 text-emerald-400">
                   <Icon name="media" className="h-5 w-5" />
+
                 </div>
                 <div>
-                  <h2 className="text-lg font-semibold tracking-tight text-neutral-100">Media Grabber</h2>
+                  <h2 className="text-lg font-semibold tracking-tight text-neutral-100">File Transfer</h2>
                   <p className="text-xs text-neutral-400">
                     Paste an HLS (.m3u8) or DASH (.mpd) stream link to inspect qualities and download.
                   </p>
@@ -4340,6 +4415,377 @@ export default function App() {
                   </div>
                 </div>
               )}
+              {/* Device Transfer (Phone <-> PC) */}
+              <div className="space-y-4">
+                {/* Receive / Send mode switch */}
+                <div className="flex items-center gap-1 rounded-xl border border-[#1E292B] bg-[#12181A] p-1">
+                  <button
+                    type="button"
+                    onClick={() => setTransferMode('receive')}
+                    className={`flex-1 rounded-lg px-3 py-1.5 text-xs font-semibold ${
+                      transferMode === 'receive'
+                        ? 'bg-emerald-500/15 text-emerald-300'
+                        : 'text-neutral-400 hover:bg-[#1E292B]'
+                    }`}
+                  >
+                    Receive
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTransferMode('send')}
+                    className={`flex-1 rounded-lg px-3 py-1.5 text-xs font-semibold ${
+                      transferMode === 'send'
+                        ? 'bg-emerald-500/15 text-emerald-300'
+                        : 'text-neutral-400 hover:bg-[#1E292B]'
+                    }`}
+                  >
+                    Send
+                  </button>
+                </div>
+                {transferMode === 'receive' ? (
+                  <div className="space-y-3">
+                    {/* Receive ON/OFF toggle (port 47832) */}
+                    <div className="rounded-xl border border-[#1E292B] bg-[#12181A] p-3">
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={!!handoffStatus?.enabled}
+                        onClick={async () => {
+                          if (!isTauri) {
+                            showToast('Device transfer requires the desktop or Android app');
+                            return;
+                          }
+                          const next = !(handoffStatus?.enabled ?? false);
+                          try {
+                            const res = await invoke<typeof handoffStatus>('set_handoff_enabled', { enabled: next });
+                            setHandoffStatus(res);
+                            if (next) {
+                              const port = res?.port || 47832;
+                              try {
+                                await fetch(`http://127.0.0.1:${port}/adm/ping`, {
+                                  method: 'OPTIONS',
+                                }).catch(() => {});
+                              } catch {
+                                // ignore
+                              }
+                            }
+                            showToast(next ? 'Receive enabled' : 'Receive turned off');
+                          } catch (err) {
+                            setErrorMsg(String(err));
+                            showToast('Could not update receiver');
+                          }
+                        }}
+                        className="flex min-h-[38px] items-center gap-2 rounded-xl border border-[#1E292B] bg-[#0B0F10] px-3 py-1.5 text-xs font-semibold text-neutral-200 active:scale-95"
+                      >
+                        <span>Receive {handoffStatus?.enabled ? 'ON' : 'OFF'}</span>
+                        <span
+                          className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                            handoffStatus?.enabled ? 'bg-emerald-500' : 'bg-neutral-700'
+                          }`}
+                        >
+                          <span
+                            className={`inline-block h-4 w-4 rounded-full bg-white shadow transition-transform ${
+                              handoffStatus?.enabled ? 'translate-x-[18px]' : 'translate-x-0.5'
+                            }`}
+                          />
+                        </span>
+                      </button>
+                    </div>
+                    {/* LAN IP & Pairing Code (auto-detected device name, live LAN IP + Refresh) */}
+                    {handoffStatus?.enabled && (
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-500/25 bg-[#0B0F10]/60 p-3">
+                          <div className="min-w-0 space-y-1">
+                            <div className="text-[10px] font-semibold uppercase tracking-wide text-neutral-500">
+                              LAN IP &amp; Pairing Code
+                            </div>
+                            <div className="break-all font-mono text-xs text-emerald-300 tabular-nums">
+                              {(handoffStatus.localIps && handoffStatus.localIps[0]) || '0.0.0.0'}:{handoffStatus.port}
+                            </div>
+                            <div className="break-all font-mono text-[11px] text-neutral-200">{handoffStatus.token}</div>
+                            <div className="text-[10px] text-neutral-500">
+                              This device: {handoffStatus.deviceName || (isAndroid ? 'Android Device' : 'ADM Device')}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const ip = (handoffStatus.localIps && handoffStatus.localIps[0]) || '0.0.0.0';
+                              const ok = await copyToClipboard(`${ip}:${handoffStatus.port}\n${handoffStatus.token}`);
+                              showToast(ok ? 'IP and pairing code copied' : 'Could not copy');
+                            }}
+                            className="flex min-h-[36px] shrink-0 items-center gap-1 rounded-lg border border-[#1E292B] bg-[#12181A] px-3 py-1.5 text-[11px] font-medium text-neutral-200 hover:bg-[#1E292B] active:scale-95"
+                          >
+                            <Icon name="copy" className="h-3.5 w-3.5" /> Copy
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                    {/* Transfer Destination folder picker */}
+                    <div className="rounded-xl border border-[#1E292B] bg-[#0B0F10]/60 p-3">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0 space-y-1">
+                          <div className="text-[10px] font-semibold uppercase tracking-wide text-neutral-500">
+                            Transfer Destination
+                          </div>
+                          <div className="break-all text-[11px] text-neutral-200">
+                            {transferDestination || 'No folder chosen yet'}
+                          </div>
+                          <div className="text-[10px] text-neutral-500">
+                            Incoming files are saved here. Kept separate from your download folder.
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handlePickTransferDestination()}
+                          className="flex min-h-[36px] shrink-0 items-center gap-1 rounded-lg border border-[#1E292B] bg-[#12181A] px-3 py-1.5 text-[11px] font-medium text-neutral-200 hover:bg-[#1E292B] active:scale-95"
+                        >
+                          <Icon name="folder" className="h-3.5 w-3.5" /> {transferDestination ? 'Change' : 'Choose Folder'}
+                        </button>
+                      </div>
+                    </div>
+                    {/* Scannable QR code (SVG) encoding { host, port: 47832, pin, name } */}
+                    <div className="rounded-xl border border-[#1E292B] bg-[#12181A] p-3">
+                      <div className="text-[10px] font-semibold uppercase tracking-wide text-neutral-500">
+                        Device QR Code
+                      </div>
+                      <div className="text-[11px] text-neutral-400">Payload: {deviceTransferQrPayload}</div>
+                      <TransferQrCode payload={deviceTransferQrPayload} size={176} />
+                    </div>
+                    {/* Large 6-digit PIN (Copy + Regenerate) */}
+                    <div className="rounded-xl border border-[#1E292B] bg-[#12181A] p-3">
+                      <div className="text-[10px] font-semibold uppercase tracking-wide text-neutral-500">
+                        Pairing Code (6-digit PIN)
+                      </div>
+                      <div className="break-all font-mono text-2xl text-emerald-300 tabular-nums">
+                        {handoffStatus?.token || '------'}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            if (!handoffStatus) return;
+                            const ip = (handoffStatus.localIps && handoffStatus.localIps[0]) || '0.0.0.0';
+                            const ok = await copyToClipboard(`${ip}:${handoffStatus.port}\n${handoffStatus.token}`);
+                            showToast(ok ? 'IP and pairing code copied' : 'Could not copy');
+                          }}
+                          className="flex min-h-[36px] flex-1 items-center justify-center gap-1 rounded-lg border border-[#1E292B] bg-[#12181A] px-3 py-1.5 text-[11px] font-medium text-neutral-200 hover:bg-[#1E292B] active:scale-95"
+                        >
+                          <Icon name="copy" className="h-3.5 w-3.5" /> Copy
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void regenerateHandoffPin()}
+                          className="flex min-h-[36px] flex-1 items-center justify-center gap-1 rounded-lg border border-[#1E292B] bg-[#12181A] px-3 py-1.5 text-[11px] font-medium text-neutral-200 hover:bg-[#1E292B] active:scale-95"
+                        >
+                          <Icon name="refresh" className="h-3.5 w-3.5" /> Regenerate
+                        </button>
+                      </div>
+                    </div>
+                    {/* Live LAN IP + Refresh */}
+                    <div className="flex items-center justify-between gap-2 rounded-xl border border-[#1E292B] bg-[#0B0F10]/60 p-3">
+                      <div className="min-w-0 space-y-1">
+                        <div className="text-[10px] font-semibold uppercase tracking-wide text-neutral-500">
+                          Live LAN IP
+                        </div>
+                        <div className="break-all font-mono text-xs text-emerald-300 tabular-nums">
+                          {(handoffStatus?.localIps && handoffStatus.localIps[0]) || 'Not detected'}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void refreshHandoffStatus()}
+                        className="flex min-h-[36px] shrink-0 items-center gap-1 rounded-lg border border-[#1E292B] bg-[#12181A] px-3 py-1.5 text-[11px] font-medium text-neutral-200 hover:bg-[#1E292B] active:scale-95"
+                      >
+                        <Icon name="refresh" className="h-3.5 w-3.5" /> Refresh
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {/* Live status indicator: ● Online • <device name> */}
+                    {(() => {
+                      const host = pcTargetHost.trim();
+                      const token = pcTargetToken.trim();
+                      const reachable = !!(transferPing && transferPing.online && transferPing.authorized);
+                      let dotCls = 'bg-neutral-600';
+                      let label = 'Not paired';
+                      let textCls = 'text-neutral-500';
+                      if (host && token) {
+                        if (reachable) {
+                          dotCls = 'bg-emerald-500';
+                          textCls = 'text-emerald-300';
+                          label = `● Online • ${transferPing?.deviceName || pcTargetName.trim() || host}`;
+                        } else if (transferPingBusy && !transferPing) {
+                          dotCls = 'bg-amber-400';
+                          textCls = 'text-amber-300';
+                          label = 'Checking…';
+                        } else if (transferPing?.online && !transferPing.authorized) {
+                          dotCls = 'bg-amber-400';
+                          textCls = 'text-amber-300';
+                          label = 'Reachable — pairing code mismatch';
+                        } else {
+                          dotCls = 'bg-rose-500';
+                          textCls = 'text-rose-300';
+                          label = 'Offline / unreachable';
+                        }
+                      }
+                      return (
+                        <div className={`flex min-w-0 items-center gap-1.5 text-[11px] font-medium ${textCls}`}>
+                          <span className={`inline-block h-2 w-2 shrink-0 rounded-full ${dotCls}`} />
+                          <span className="truncate">{label}</span>
+                        </div>
+                      );
+                    })()}
+                    {/* Manual fallback: Receiver IP + 6-digit PIN only; /ping auto-fetches device name */}
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <input
+                        type="text"
+                        value={pcTargetHost}
+                        onChange={(e) => {
+                          setPcTargetHost(e.target.value);
+                          try {
+                            localStorage.setItem('adm_pc_handoff_target', e.target.value);
+                          } catch {
+                            // ignore storage errors
+                          }
+                        }}
+                        placeholder="Receiver IP"
+                        className="min-w-0 rounded-xl border border-[#1E292B] bg-[#0B0F10] px-3 py-2.5 text-xs outline-none placeholder:text-neutral-500 focus:border-emerald-500/60"
+                      />
+                      <input
+                        type="text"
+                        value={pcTargetToken}
+                        onChange={(e) => {
+                          setPcTargetToken(e.target.value);
+                          try {
+                            localStorage.setItem('adm_pc_handoff_token', e.target.value);
+                          } catch {
+                            // ignore storage errors
+                          }
+                        }}
+                        placeholder="6-digit PIN"
+                        className="min-w-0 rounded-xl border border-[#1E292B] bg-[#0B0F10] px-3 py-2.5 text-xs outline-none placeholder:text-neutral-500 focus:border-emerald-500/60"
+                      />
+                    </div>
+                    {/* Scan QR Code (Android) */}
+                    {isAndroid && (
+                      <button
+                        type="button"
+                        onClick={() => showToast('Scan the Device QR Code from the receiving device')}
+                        className="flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-xl border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs font-semibold text-sky-300 hover:bg-sky-500/20"
+                      >
+                        Scan QR Code
+                      </button>
+                    )}
+                    {/* Choose Files / Choose Folder */}
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        disabled={sendingLocalFiles || transferPicking}
+                        onClick={() => void handlePickTransferFiles()}
+                        className="flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs font-semibold text-sky-300 hover:bg-sky-500/20 disabled:opacity-50 active:scale-95"
+                      >
+                        <Icon name="file" className="h-3.5 w-3.5" /> {transferPicking ? 'Choosing…' : 'Choose Files'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={sendingLocalFiles || transferPicking}
+                        onClick={() => void handlePickTransferFolder()}
+                        className="flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50 active:scale-95"
+                      >
+                        <Icon name="folder" className="h-3.5 w-3.5" /> Choose Folder
+                      </button>
+                    </div>
+                    <input
+                      ref={sendFileInputRef}
+                      type="file"
+                      multiple
+                      className="hidden"
+                      onChange={(e) => {
+                        const picked = e.target.files;
+                        handleWebFilesPicked(picked, false);
+                        e.target.value = '';
+                      }}
+                    />
+                    <input
+                      ref={sendFolderInputRef}
+                      type="file"
+                      multiple
+                      className="hidden"
+                      {...({ webkitdirectory: 'true', directory: 'true' } as Record<string, string>)}
+                      onChange={(e) => {
+                        const picked = e.target.files;
+                        handleWebFilesPicked(picked, true);
+                        e.target.value = '';
+                      }}
+                    />
+                    {/* Payload preview (type, count, total size) */}
+                    {sendPreview && (
+                      <div className="space-y-2 rounded-xl border border-sky-500/25 bg-[#0B0F10]/70 p-3">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="rounded-full border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-sky-300">
+                            {transferModeLabel(
+                              sendPreview.mode,
+                              sendPreview.files.length,
+                              computeFoldersFromOffer(sendPreview.files, sendPreview.emptyDirs)
+                            )}
+                          </span>
+                          <span className="text-[11px] text-neutral-300">
+                            {sendPreview.files.length} item{sendPreview.files.length === 1 ? '' : 's'}
+                          </span>
+                          <span className="text-[11px] text-neutral-300">• {formatBytes(sendPreview.totalBytes)}</span>
+                          {sendPreview.rootName && (
+                            <span className="truncate text-[11px] text-neutral-500">• {sendPreview.rootName}</span>
+                          )}
+                        </div>
+                        <details className="group rounded-lg border border-[#1E292B] bg-[#0B0F10] px-2.5 py-2">
+                          <summary className="cursor-pointer select-none text-[11px] font-medium text-neutral-300">
+                            Preview files ({sendPreview.files.length + sendPreview.emptyDirs.length})
+                          </summary>
+                          <div className="mt-2 max-h-40 space-y-1 overflow-y-auto pr-1">
+                            {sendPreview.emptyDirs.map((d) => (
+                              <div key={`dir:${d}`} className="flex items-center justify-between gap-2 text-[11px] text-neutral-500">
+                                <span className="min-w-0 truncate font-mono">{d}/</span>
+                                <span className="shrink-0 text-[10px] uppercase">empty folder</span>
+                              </div>
+                            ))}
+                            {sendPreview.files.map((f, idx) => (
+                              <div key={`${f.relativePath}:${idx}`} className="flex items-center justify-between gap-2 text-[11px] text-neutral-200">
+                                <span className="min-w-0 truncate font-mono">{f.relativePath}</span>
+                                <span className="shrink-0 text-neutral-500 tabular-nums">{formatBytes(f.sizeBytes)}</span>
+                              </div>
+                            ))}
+                          </div>
+                        </details>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={sendingLocalFiles || !(transferPing && transferPing.online && transferPing.authorized)}
+                            onClick={() => void handleConfirmSend()}
+                            className="flex min-h-[38px] flex-1 items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-40 active:scale-95"
+                          >
+                            <Icon name="send" className="h-3.5 w-3.5" /> {sendingLocalFiles ? 'Sending…' : 'Send'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={sendingLocalFiles}
+                            onClick={() => setSendPreview(null)}
+                            className="min-h-[38px] rounded-xl border border-[#1E292B] bg-[#12181A] px-3 py-2 text-xs font-semibold text-neutral-300 hover:bg-[#1E292B] disabled:opacity-40"
+                          >
+                            Clear
+                          </button>
+                        </div>
+                        {!(transferPing && transferPing.online && transferPing.authorized) && (
+                          <div className="text-[11px] text-amber-300">
+                            Target device must be online with a matching pairing code before sending.
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
           )}
 
@@ -5713,7 +6159,7 @@ export default function App() {
                 <div>
                   <h2 className="text-lg font-semibold tracking-tight text-neutral-100">Settings</h2>
                   <p className="text-xs text-neutral-400">
-                    Downloads, speed, appearance, storage, and device transfer.
+                    Downloads, speed, appearance, and storage.
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
@@ -6052,490 +6498,6 @@ export default function App() {
                 )}
               </SettingsCard>
 
-              {/* Device Transfer (Phone <-> PC) */}
-              <SettingsCard
-                icon="route"
-                title="Device Transfer"
-                subtitle="Send files to your PC or receive transfers on this device over the same Wi-Fi"
-                action={
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={!!handoffStatus?.enabled}
-                    onClick={async () => {
-                      if (!isTauri) {
-                        showToast('Device transfer requires the desktop or Android app');
-                        return;
-                      }
-                      const next = !(handoffStatus?.enabled ?? false);
-                      try {
-                        const res = await invoke<typeof handoffStatus>('set_handoff_enabled', { enabled: next });
-                        setHandoffStatus(res);
-                        if (next) {
-                          const port = res?.port || 47832;
-                          try {
-                            await fetch(`http://127.0.0.1:${port}/adm/ping`, {
-                              method: 'OPTIONS',
-                            }).catch(() => {});
-                          } catch {
-                            // ignore
-                          }
-                        }
-                        showToast(next ? 'Receive enabled' : 'Receive turned off');
-                      } catch (err) {
-                        setErrorMsg(String(err));
-                        showToast('Could not update receiver');
-                      }
-                    }}
-                    className="flex min-h-[38px] items-center gap-2 rounded-xl border border-[#1E292B] bg-[#0B0F10] px-3 py-1.5 text-xs font-semibold text-neutral-200 active:scale-95"
-                  >
-                    <span>Receive {handoffStatus?.enabled ? 'ON' : 'OFF'}</span>
-                    <span
-                      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
-                        handoffStatus?.enabled ? 'bg-emerald-500' : 'bg-neutral-700'
-                      }`}
-                    >
-                      <span
-                        className={`inline-block h-4 w-4 rounded-full bg-white shadow transition-transform ${
-                          handoffStatus?.enabled ? 'translate-x-[18px]' : 'translate-x-0.5'
-                        }`}
-                      />
-                    </span>
-                  </button>
-                }
-              >
-                {handoffStatus?.enabled && (
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-500/25 bg-[#0B0F10]/60 p-3">
-                      <div className="min-w-0 space-y-1">
-                        <div className="text-[10px] font-semibold uppercase tracking-wide text-neutral-500">
-                          LAN IP &amp; Pairing Code
-                        </div>
-                        <div className="break-all font-mono text-xs text-emerald-300 tabular-nums">
-                          {(handoffStatus.localIps && handoffStatus.localIps[0]) || '0.0.0.0'}:{handoffStatus.port}
-                        </div>
-                        <div className="break-all font-mono text-[11px] text-neutral-200">{handoffStatus.token}</div>
-                        <div className="text-[10px] text-neutral-500">
-                          This device: {handoffStatus.deviceName || (isAndroid ? 'Android Device' : 'ADM Device')}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          const ip = (handoffStatus.localIps && handoffStatus.localIps[0]) || '0.0.0.0';
-                          const ok = await copyToClipboard(`${ip}:${handoffStatus.port}\n${handoffStatus.token}`);
-                          showToast(ok ? 'IP and pairing code copied' : 'Could not copy');
-                        }}
-                        className="flex min-h-[36px] shrink-0 items-center gap-1 rounded-lg border border-[#1E292B] bg-[#12181A] px-3 py-1.5 text-[11px] font-medium text-neutral-200 hover:bg-[#1E292B] active:scale-95"
-                      >
-                        <Icon name="copy" className="h-3.5 w-3.5" /> Copy
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {/* Dedicated receive folder (separate from download destination) */}
-                <div className="rounded-xl border border-[#1E292B] bg-[#0B0F10]/60 p-3">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0 space-y-1">
-                      <div className="text-[10px] font-semibold uppercase tracking-wide text-neutral-500">
-                        Transfer Destination
-                      </div>
-                      <div className="break-all text-[11px] text-neutral-200">
-                        {transferDestination || 'No folder chosen yet'}
-                      </div>
-                      <div className="text-[10px] text-neutral-500">
-                        Incoming files are saved here. Kept separate from your download folder.
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void handlePickTransferDestination()}
-                      className="flex min-h-[36px] shrink-0 items-center gap-1 rounded-lg border border-[#1E292B] bg-[#12181A] px-3 py-1.5 text-[11px] font-medium text-neutral-200 hover:bg-[#1E292B] active:scale-95"
-                    >
-                      <Icon name="folder" className="h-3.5 w-3.5" /> {transferDestination ? 'Change' : 'Choose Folder'}
-                    </button>
-                  </div>
-                </div>
-
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="text-[11px] font-medium uppercase tracking-wide text-neutral-500">
-                      Send to paired device
-                    </div>
-                    {(() => {
-                      const host = pcTargetHost.trim();
-                      const token = pcTargetToken.trim();
-                      const reachable = !!(transferPing && transferPing.online && transferPing.authorized);
-                      let dotCls = 'bg-neutral-600';
-                      let label = 'Not paired';
-                      let textCls = 'text-neutral-500';
-                      if (host && token) {
-                        if (reachable) {
-                          dotCls = 'bg-emerald-500';
-                          textCls = 'text-emerald-300';
-                          label = `Online â€¢ ${transferPing?.deviceName || pcTargetName.trim() || host}`;
-                        } else if (transferPingBusy && !transferPing) {
-                          dotCls = 'bg-amber-400';
-                          textCls = 'text-amber-300';
-                          label = 'Checkingâ€¦';
-                        } else if (transferPing?.online && !transferPing.authorized) {
-                          dotCls = 'bg-amber-400';
-                          textCls = 'text-amber-300';
-                          label = 'Reachable â€” pairing code mismatch';
-                        } else {
-                          dotCls = 'bg-rose-500';
-                          textCls = 'text-rose-300';
-                          label = 'Offline / unreachable';
-                        }
-                      }
-                      return (
-                        <div className={`flex min-w-0 items-center gap-1.5 text-[11px] font-medium ${textCls}`}>
-                          <span className={`inline-block h-2 w-2 shrink-0 rounded-full ${dotCls} ${transferPingBusy ? 'animate-pulse' : ''}`} />
-                          <span className="truncate">{label}</span>
-                        </div>
-                      );
-                    })()}
-                  </div>
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                    <input
-                      type="text"
-                      value={pcTargetName}
-                      onChange={(e) => {
-                        setPcTargetName(e.target.value);
-                        try {
-                          localStorage.setItem('adm_pc_handoff_name', e.target.value);
-                        } catch {
-                          // ignore storage errors
-                        }
-                      }}
-                      placeholder="Device name"
-                      className="min-w-0 rounded-xl border border-[#1E292B] bg-[#0B0F10] px-3 py-2.5 text-xs outline-none placeholder:text-neutral-500 focus:border-emerald-500/60"
-                    />
-                    <input
-                      type="text"
-                      value={pcTargetHost}
-                      onChange={(e) => {
-                        setPcTargetHost(e.target.value);
-                        try {
-                          localStorage.setItem('adm_pc_handoff_target', e.target.value);
-                        } catch {
-                          // ignore storage errors
-                        }
-                      }}
-                      placeholder="IP (e.g. 192.168.1.20)"
-                      className="min-w-0 rounded-xl border border-[#1E292B] bg-[#0B0F10] px-3 py-2.5 text-xs outline-none placeholder:text-neutral-500 focus:border-emerald-500/60"
-                    />
-                    <input
-                      type="text"
-                      value={pcTargetToken}
-                      onChange={(e) => {
-                        setPcTargetToken(e.target.value);
-                        try {
-                          localStorage.setItem('adm_pc_handoff_token', e.target.value);
-                        } catch {
-                          // ignore storage errors
-                        }
-                      }}
-                      placeholder="Pairing code"
-                      className="min-w-0 rounded-xl border border-[#1E292B] bg-[#0B0F10] px-3 py-2.5 text-xs outline-none placeholder:text-neutral-500 focus:border-emerald-500/60"
-                    />
-                  </div>
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      disabled={sendingLocalFiles || transferPicking}
-                      onClick={() => void handlePickTransferFiles()}
-                      className="flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs font-semibold text-sky-300 hover:bg-sky-500/20 disabled:opacity-50 active:scale-95"
-                    >
-                      <Icon name="file" className="h-3.5 w-3.5" /> {transferPicking ? 'Choosingâ€¦' : 'Choose Files'}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={sendingLocalFiles || transferPicking}
-                      onClick={() => void handlePickTransferFolder()}
-                      className="flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50 active:scale-95"
-                    >
-                      <Icon name="folder" className="h-3.5 w-3.5" /> Choose Folder
-                    </button>
-                  </div>
-                  <input
-                    ref={sendFileInputRef}
-                    type="file"
-                    multiple
-                    className="hidden"
-                    onChange={(e) => {
-                      const picked = e.target.files;
-                      handleWebFilesPicked(picked, false);
-                      e.target.value = '';
-                    }}
-                  />
-                  <input
-                    ref={sendFolderInputRef}
-                    type="file"
-                    multiple
-                    className="hidden"
-                    {...({ webkitdirectory: 'true', directory: 'true' } as Record<string, string>)}
-                    onChange={(e) => {
-                      const picked = e.target.files;
-                      handleWebFilesPicked(picked, true);
-                      e.target.value = '';
-                    }}
-                  />
-
-                  {/* Pre-send preview: exact payload before anything is sent */}
-                  {sendPreview && (
-                    <div className="space-y-2 rounded-xl border border-sky-500/25 bg-[#0B0F10]/70 p-3">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="rounded-full border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-sky-300">
-                          {transferModeLabel(
-                            sendPreview.mode,
-                            sendPreview.files.length,
-                            computeFoldersFromOffer(sendPreview.files, sendPreview.emptyDirs)
-                          )}
-                        </span>
-                        <span className="text-[11px] text-neutral-300">
-                          {sendPreview.files.length} item{sendPreview.files.length === 1 ? '' : 's'}
-                        </span>
-                        <span className="text-[11px] text-neutral-300">â€¢ {formatBytes(sendPreview.totalBytes)}</span>
-                        {sendPreview.rootName && (
-                          <span className="truncate text-[11px] text-neutral-500">â€¢ {sendPreview.rootName}</span>
-                        )}
-                      </div>
-                      <details className="group rounded-lg border border-[#1E292B] bg-[#0B0F10] px-2.5 py-2">
-                        <summary className="cursor-pointer select-none text-[11px] font-medium text-neutral-300">
-                          Preview files ({sendPreview.files.length + sendPreview.emptyDirs.length})
-                        </summary>
-                        <div className="mt-2 max-h-40 space-y-1 overflow-y-auto pr-1">
-                          {sendPreview.emptyDirs.map((d) => (
-                            <div key={`dir:${d}`} className="flex items-center justify-between gap-2 text-[11px] text-neutral-500">
-                              <span className="min-w-0 truncate font-mono">{d}/</span>
-                              <span className="shrink-0 text-[10px] uppercase">empty folder</span>
-                            </div>
-                          ))}
-                          {sendPreview.files.map((f, idx) => (
-                            <div key={`${f.relativePath}:${idx}`} className="flex items-center justify-between gap-2 text-[11px] text-neutral-200">
-                              <span className="min-w-0 truncate font-mono">{f.relativePath}</span>
-                              <span className="shrink-0 text-neutral-500 tabular-nums">{formatBytes(f.sizeBytes)}</span>
-                            </div>
-                          ))}
-                        </div>
-                      </details>
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          disabled={sendingLocalFiles || !(transferPing && transferPing.online && transferPing.authorized)}
-                          onClick={() => void handleConfirmSend()}
-                          className="flex min-h-[38px] flex-1 items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-40 active:scale-95"
-                        >
-                          <Icon name="send" className="h-3.5 w-3.5" /> {sendingLocalFiles ? 'Sendingâ€¦' : 'Send'}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={sendingLocalFiles}
-                          onClick={() => setSendPreview(null)}
-                          className="min-h-[38px] rounded-xl border border-[#1E292B] bg-[#12181A] px-3 py-2 text-xs font-semibold text-neutral-300 hover:bg-[#1E292B] disabled:opacity-40"
-                        >
-                          Clear
-                        </button>
-                      </div>
-                      {!(transferPing && transferPing.online && transferPing.authorized) && (
-                        <div className="text-[11px] text-amber-300">
-                          Target device must be online with a matching pairing code before sending.
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {/* Sender live progress */}
-                  {sendProgress && (
-                    <div className="space-y-2 rounded-xl border border-[#1E292B] bg-[#0B0F10]/70 p-3">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="min-w-0">
-                          <div className="truncate text-xs font-semibold text-neutral-100">
-                            Sending to {sendProgress.peerName || pcTargetName.trim() || pcTargetHost.trim()}
-                          </div>
-                          <div className="text-[10px] uppercase tracking-wide text-neutral-500">
-                            {transferModeLabel(sendProgress.mode, sendProgress.filesTotal, sendProgress.foldersTotal)}
-                          </div>
-                        </div>
-                        <span
-                          className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                            sendProgress.status === 'completed'
-                              ? 'bg-emerald-500/15 text-emerald-300'
-                              : sendProgress.status === 'failed' || sendProgress.status === 'declined'
-                                ? 'bg-rose-500/15 text-rose-300'
-                                : 'bg-sky-500/15 text-sky-300'
-                          }`}
-                        >
-                          {transferStatusLabel(sendProgress.status)}
-                        </span>
-                      </div>
-                      {sendProgress.status === 'waiting' && (
-                        <div className="text-[11px] text-neutral-400">
-                          Waiting for {sendProgress.peerName || 'the other device'} to acceptâ€¦
-                        </div>
-                      )}
-                      {(sendProgress.status === 'transferring' || sendProgress.status === 'completed') && (
-                        <>
-                          {sendProgress.fileName && (
-                            <div className="flex items-center justify-between gap-2 text-[11px] text-neutral-300">
-                              <span className="min-w-0 truncate font-mono">
-                                {sendProgress.fileIndex}/{sendProgress.fileCount} {sendProgress.fileName}
-                              </span>
-                              {sendProgress.fileSize > 0 && (
-                                <span className="shrink-0 text-neutral-500 tabular-nums">
-                                  {Math.min(100, Math.round((sendProgress.fileBytesDone / sendProgress.fileSize) * 100))}%
-                                </span>
-                              )}
-                            </div>
-                          )}
-                          <div className="h-1.5 w-full overflow-hidden rounded-full bg-neutral-800">
-                            <div
-                              className="h-full rounded-full bg-emerald-500 transition-all"
-                              style={{
-                                width: `${sendProgress.totalBytes > 0 ? Math.min(100, (sendProgress.bytesDone / sendProgress.totalBytes) * 100) : sendProgress.status === 'completed' ? 100 : 0}%`,
-                              }}
-                            />
-                          </div>
-                          <div className="flex items-center justify-between gap-2 text-[10px] text-neutral-400 tabular-nums">
-                            <span>
-                              {sendProgress.totalBytes > 0
-                                ? Math.round((sendProgress.bytesDone / sendProgress.totalBytes) * 100)
-                                : 0}
-                              % â€¢ {formatBytes(sendProgress.bytesDone)} / {formatBytes(sendProgress.totalBytes)}
-                            </span>
-                            <span>{formatSpeedBps(sendProgress.speedBps)}</span>
-                          </div>
-                        </>
-                      )}
-                      {sendProgress.status === 'completed' && sendProgress.destination && (
-                        <div className="break-all text-[11px] text-neutral-400">
-                          Saved to {sendProgress.destination}
-                        </div>
-                      )}
-                      {(sendProgress.status === 'failed' || sendProgress.status === 'declined') && (
-                        <div className="break-words text-[11px] text-rose-300">
-                          {sendProgress.error || (sendProgress.status === 'declined' ? 'Declined by the other device' : 'Transfer failed')}
-                        </div>
-                      )}
-                      <div className="flex gap-2">
-                        {(sendProgress.status === 'waiting' || sendProgress.status === 'transferring') && (
-                          <button
-                            type="button"
-                            onClick={() => void handleCancelSend()}
-                            className="min-h-[34px] flex-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-[11px] font-semibold text-rose-300 hover:bg-rose-500/20 active:scale-95"
-                          >
-                            Cancel
-                          </button>
-                        )}
-                        {(sendProgress.status === 'completed' || sendProgress.status === 'failed' || sendProgress.status === 'declined') && (
-                          <button
-                            type="button"
-                            onClick={() => setSendProgress(null)}
-                            className="min-h-[34px] flex-1 rounded-lg border border-[#1E292B] bg-[#12181A] px-3 py-1.5 text-[11px] font-semibold text-neutral-300 hover:bg-[#1E292B] active:scale-95"
-                          >
-                            Dismiss
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Receiver live progress */}
-                  {receiveProgress && (
-                    <div className="space-y-2 rounded-xl border border-[#1E292B] bg-[#0B0F10]/70 p-3">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="min-w-0">
-                          <div className="truncate text-xs font-semibold text-neutral-100">
-                            Receiving from {receiveProgress.peerName || 'paired device'}
-                          </div>
-                          <div className="text-[10px] uppercase tracking-wide text-neutral-500">
-                            {transferModeLabel(receiveProgress.mode, receiveProgress.filesTotal, receiveProgress.foldersTotal)}
-                          </div>
-                        </div>
-                        <span
-                          className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                            receiveProgress.status === 'completed'
-                              ? 'bg-emerald-500/15 text-emerald-300'
-                              : receiveProgress.status === 'failed' || receiveProgress.status === 'declined'
-                                ? 'bg-rose-500/15 text-rose-300'
-                                : 'bg-sky-500/15 text-sky-300'
-                          }`}
-                        >
-                          {transferStatusLabel(receiveProgress.status)}
-                        </span>
-                      </div>
-                      {receiveProgress.status === 'importing' && (
-                        <div className="text-[11px] text-neutral-400">Saving files to the selected folderâ€¦</div>
-                      )}
-                      {(receiveProgress.status === 'transferring' || receiveProgress.status === 'importing' || receiveProgress.status === 'completed') && (
-                        <>
-                          {receiveProgress.fileName && (
-                            <div className="flex items-center justify-between gap-2 text-[11px] text-neutral-300">
-                              <span className="min-w-0 truncate font-mono">
-                                {receiveProgress.fileIndex}/{receiveProgress.fileCount} {receiveProgress.fileName}
-                              </span>
-                              {receiveProgress.fileSize > 0 && (
-                                <span className="shrink-0 text-neutral-500 tabular-nums">
-                                  {Math.min(100, Math.round((receiveProgress.fileBytesDone / receiveProgress.fileSize) * 100))}%
-                                </span>
-                              )}
-                            </div>
-                          )}
-                          <div className="h-1.5 w-full overflow-hidden rounded-full bg-neutral-800">
-                            <div
-                              className="h-full rounded-full bg-sky-500 transition-all"
-                              style={{
-                                width: `${receiveProgress.totalBytes > 0 ? Math.min(100, (receiveProgress.bytesDone / receiveProgress.totalBytes) * 100) : receiveProgress.status === 'completed' ? 100 : 0}%`,
-                              }}
-                            />
-                          </div>
-                          <div className="flex items-center justify-between gap-2 text-[10px] text-neutral-400 tabular-nums">
-                            <span>
-                              {receiveProgress.totalBytes > 0
-                                ? Math.round((receiveProgress.bytesDone / receiveProgress.totalBytes) * 100)
-                                : 0}
-                              % â€¢ {formatBytes(receiveProgress.bytesDone)} / {formatBytes(receiveProgress.totalBytes)}
-                            </span>
-                            <span>{formatSpeedBps(receiveProgress.speedBps)}</span>
-                          </div>
-                        </>
-                      )}
-                      {receiveProgress.status === 'completed' && receiveProgress.destination && (
-                        <div className="break-all text-[11px] text-neutral-400">
-                          Saved to {receiveProgress.destination}
-                        </div>
-                      )}
-                      {(receiveProgress.status === 'failed' || receiveProgress.status === 'declined') && (
-                        <div className="break-words text-[11px] text-rose-300">
-                          {receiveProgress.error || (receiveProgress.status === 'declined' ? 'Declined' : 'Transfer failed')}
-                        </div>
-                      )}
-                      {(receiveProgress.status === 'completed' || receiveProgress.status === 'failed' || receiveProgress.status === 'declined') && (
-                        <button
-                          type="button"
-                          onClick={() => setReceiveProgress(null)}
-                          className="min-h-[34px] w-full rounded-lg border border-[#1E292B] bg-[#12181A] px-3 py-1.5 text-[11px] font-semibold text-neutral-300 hover:bg-[#1E292B] active:scale-95"
-                        >
-                          Dismiss
-                        </button>
-                      )}
-                    </div>
-                  )}
-
-                  <p className="text-[11px] text-neutral-500">
-                    {pcTargetHost.trim() && pcTargetToken.trim()
-                      ? transferPing && transferPing.online && transferPing.authorized
-                        ? `Ready to send to ${transferPing.deviceName || pcTargetName.trim() || pcTargetHost.trim()}`
-                        : transferPing && transferPing.online
-                          ? 'Device reachable but the pairing code does not match.'
-                          : 'Target unreachable. Check that Receive is ON on the other device and both are on the same Wi-Fi.'
-                      : 'Enter the LAN IP and pairing code shown on the receiving device.'}
-                  </p>
-                </div>
-              </SettingsCard>
-
               {/* About */}
               <SettingsCard icon="info" title="About Advanced DM" subtitle="Version, engine, and diagnostics">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -6597,8 +6559,8 @@ export default function App() {
       {/* Mobile Bottom Navigation Bar */}
       <nav className="flex shrink-0 items-stretch justify-around border-t border-[#1E292B] bg-[#12181A] px-1 pb-[max(env(safe-area-inset-bottom),0.35rem)] pt-1 md:hidden">
         {([
-          ['transfers', 'Transfers', 'transfers'],
-          ['media', 'Media', 'media'],
+          ['transfers', 'Downloads', 'transfers'],
+          ['media', 'File Transfer', 'media'],
           ['browser', 'Browser', 'browser'],
           ['settings', 'Settings', 'settings'],
         ] as [WorkspaceView, string, IconName][]).map(([key, label, icon]) => {
@@ -6610,7 +6572,7 @@ export default function App() {
               type="button"
               onClick={() => setView(key)}
               aria-current={active ? 'page' : undefined}
-              className={`flex min-h-[52px] flex-1 flex-col items-center justify-center gap-0.5 rounded-xl px-1 py-1 transition-colors active:scale-95 ${
+              className={`flex min-h-[52px] flex-1 flex-col items-center justify-center gap-0.5 rounded-xl px-0.5 py-1 transition-colors active:scale-95 ${
                 active ? 'text-emerald-300' : 'text-neutral-400'
               }`}
             >
@@ -6626,7 +6588,7 @@ export default function App() {
                   </span>
                 )}
               </span>
-              <span className={`text-[10px] leading-none ${active ? 'font-semibold' : 'font-medium'}`}>
+              <span className={`text-[9px] leading-none ${active ? 'font-semibold' : 'font-medium'}`}>
                 {label}
               </span>
             </button>

@@ -575,6 +575,12 @@ struct ActiveReceiveSession {
     created_files: std::sync::Mutex<Vec<PathBuf>>,
     bytes_by_file: std::sync::Mutex<HashMap<String, u64>>,
     uploaded_files: std::sync::Mutex<std::collections::HashSet<String>>,
+    // Final receive summary tracking: verified file count, total file count,
+    // total bytes received, and the list of files that failed verification.
+    received_count: std::sync::atomic::AtomicUsize,
+    total_count: usize,
+    total_bytes_received: std::sync::atomic::AtomicU64,
+    failed: std::sync::Mutex<Vec<String>>,
     started_at: std::time::Instant,
     last_emit: std::sync::Mutex<std::time::Instant>,
     speed_state: std::sync::Mutex<(std::time::Instant, u64, u64)>,
@@ -725,7 +731,7 @@ struct AppState {
     download_meta: Arc<tokio::sync::RwLock<HashMap<String, DownloadMeta>>>,
     media_pause_flags: Arc<tokio::sync::Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>>,
     handoff_enabled: Arc<std::sync::atomic::AtomicBool>,
-    handoff_token: String,
+    handoff_token: std::sync::Mutex<String>,
     handoff_port: u16,
     handoff_task: Arc<tokio::sync::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>>,
     pending_transfer_sessions: Arc<tokio::sync::Mutex<HashMap<String, PendingTransferSession>>>,
@@ -2226,7 +2232,7 @@ async fn get_handoff_status(state: State<'_, AppState>) -> Result<HandoffStatus,
             .handoff_enabled
             .load(std::sync::atomic::Ordering::Relaxed),
         port: state.handoff_port,
-        token: state.handoff_token.clone(),
+        token: state.handoff_token.lock().unwrap().clone(),
         local_ips: detect_local_ips(),
         device_name: device_display_name(),
         transfer_destination,
@@ -2255,7 +2261,7 @@ async fn set_handoff_enabled(
             let _ = handle.await;
         }
         let flag = state.handoff_enabled.clone();
-        let token = state.handoff_token.clone();
+        let token = state.handoff_token.lock().unwrap().clone();
         let port = state.handoff_port;
         let app_clone = app.clone();
         let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
@@ -2290,6 +2296,13 @@ async fn set_handoff_enabled(
         *state.handoff_task.lock().await = Some(handle);
     }
     get_handoff_status(state).await
+}
+
+#[tauri::command]
+async fn set_handoff_token(state: State<'_, AppState>) -> Result<HandoffStatus, String> {
+    // Regenerate the 6-digit pairing code (PIN) used by Device Transfer.
+    *state.handoff_token.lock().unwrap() = format!("{:06}", rand::random::<u32>() % 1_000_000);
+    Ok(get_handoff_status(state).await?)
 }
 
 async fn handle_handoff_connection(
@@ -2977,6 +2990,10 @@ async fn prepare_receive_session(
         created_files: std::sync::Mutex::new(created_files),
         bytes_by_file: std::sync::Mutex::new(bytes_by_file),
         uploaded_files: std::sync::Mutex::new(std::collections::HashSet::new()),
+        received_count: std::sync::atomic::AtomicUsize::new(0),
+        total_count: offer.files.len(),
+        total_bytes_received: std::sync::atomic::AtomicU64::new(0),
+        failed: std::sync::Mutex::new(Vec::new()),
         started_at: now,
         last_emit: std::sync::Mutex::new(now - std::time::Duration::from_secs(1)),
         speed_state: std::sync::Mutex::new((now, 0, 0)),
@@ -3400,11 +3417,38 @@ async fn handle_adm_upload(
         .get(&rel)
         .copied()
         .unwrap_or(0);
+    // Verify bytes_written == expected_size for this received file.
+    if received != expected {
+        // The file did not receive its full byte count: record it as failed.
+        let mut failed = sess.failed.lock().unwrap();
+        if !failed.contains(&rel) {
+            failed.push(rel.clone());
+        }
+    }
     if received >= expected {
-        sess.uploaded_files.lock().unwrap().insert(rel.clone());
+        // insert() returns true only the first time this file is fully received.
+        if sess.uploaded_files.lock().unwrap().insert(rel.clone()) {
+            sess.received_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            sess.total_bytes_received.fetch_add(expected, std::sync::atomic::Ordering::Relaxed);
+        }
     }
     emit_receive_progress(&app, &sess, "transferring", None, Some(&rel));
     (200, serde_json::json!({ "ok": true }))
+}
+
+/// Final receive summary for a session: { ok, received, total, bytes, failed }.
+fn receive_session_summary(sess: &ActiveReceiveSession) -> serde_json::Value {
+    let failed = sess.failed.lock().unwrap().clone();
+    let received_count = sess.received_count.load(std::sync::atomic::Ordering::Relaxed);
+    let total_bytes_received = sess.total_bytes_received.load(std::sync::atomic::Ordering::Relaxed);
+    let ok = received_count == sess.total_count && failed.is_empty();
+    serde_json::json!({
+        "ok": ok,
+        "received": received_count,
+        "total": sess.total_count,
+        "bytes": total_bytes_received,
+        "failed": failed,
+    })
 }
 
 async fn cleanup_receive_session(sess: &ActiveReceiveSession) {
@@ -3461,11 +3505,13 @@ async fn handle_adm_complete(app: AppHandle, query: &HashMap<String, String>) ->
                     let mut active = st.active_transfer_sessions.lock().await;
                     active.remove(&sid);
                 }
+                // Final summary before marking complete.
+                let summary = receive_session_summary(&sess);
                 emit_receive_progress(&app, &sess, "completed", None, None);
                 let _ = app.emit("transfer-files-received", saved);
                 return (
                     200,
-                    serde_json::json!({ "destinationPath": dest_display, "savedFiles": saved }),
+                    serde_json::json!({ "destinationPath": dest_display, "savedFiles": saved, "summary": summary }),
                 );
             }
             Ok(Ok(Err(e))) => {
@@ -3496,11 +3542,13 @@ async fn handle_adm_complete(app: AppHandle, query: &HashMap<String, String>) ->
         let mut active = st.active_transfer_sessions.lock().await;
         active.remove(&sid);
     }
+    // Final summary before marking complete.
+    let summary = receive_session_summary(&sess);
     emit_receive_progress(&app, &sess, "completed", None, None);
     let _ = app.emit("transfer-files-received", saved);
     (
         200,
-        serde_json::json!({ "destinationPath": dest_display, "savedFiles": saved }),
+        serde_json::json!({ "destinationPath": dest_display, "savedFiles": saved, "summary": summary }),
     )
 }
 
@@ -9772,7 +9820,8 @@ pub fn run() {
             }
 
             let initial_shields = adblock_cfg.shields_enabled;
-            let handoff_token = uuid::Uuid::new_v4().simple().to_string();
+            // Generate a zero-padded 6-digit numeric PIN (000000-999999)
+            let handoff_token = std::sync::Mutex::new(format!("{:06}", rand::random::<u32>() % 1_000_000));
             app.manage(AppState {
                 engine,
                 torrents,
@@ -9859,6 +9908,7 @@ pub fn run() {
             record_data_usage,
             get_handoff_status,
             set_handoff_enabled,
+            set_handoff_token,
             send_to_pc_handoff,
             send_files_to_pc,
             transfer_ping,
