@@ -3753,6 +3753,65 @@ class MainActivity : TauriActivity() {
         ""
       }
     }
+
+    @JavascriptInterface
+    fun importTransferTree(treeUri: String, stagingDir: String): String {
+      if (!trusted("importTransferTree")) return "error: blocked"
+      return try {
+        val tree = DocumentFile.fromTreeUri(this@MainActivity, Uri.parse(treeUri))
+          ?: return "error: cannot open destination folder"
+        if (!tree.exists() || !tree.isDirectory) return "error: destination folder is not accessible"
+        if (!tree.canWrite()) return "error: destination folder is read-only"
+        val root = File(stagingDir)
+        if (!root.exists() || !root.isDirectory) return "error: staging folder is missing"
+        var copied = 0
+        fun uniqueName(dir: DocumentFile, name: String): String {
+          if (dir.findFile(name) == null) return name
+          val dot = name.lastIndexOf('.')
+          val stem = if (dot > 0) name.substring(0, dot) else name
+          val ext = if (dot > 0) name.substring(dot) else ""
+          var idx = 1
+          while (idx < 5000) {
+            val candidate = "$stem ($idx)$ext"
+            if (dir.findFile(candidate) == null) return candidate
+            idx++
+          }
+          return "$stem (${System.currentTimeMillis()})$ext"
+        }
+        fun copyDir(src: File, dst: DocumentFile) {
+          val children = src.listFiles() ?: return
+          for (f in children) {
+            if (f.isDirectory) {
+              val existing = dst.findFile(f.name)
+              val sub = if (existing != null && existing.isDirectory) existing else dst.createDirectory(f.name)
+              if (sub == null) throw RuntimeException("cannot create folder ${f.name}")
+              copyDir(f, sub)
+            } else if (f.isFile) {
+              val targetName = uniqueName(dst, f.name)
+              val ext = f.extension.lowercase()
+              val mime = if (ext.isEmpty()) "application/octet-stream" else (MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream")
+              val doc = dst.createFile(mime, targetName) ?: throw RuntimeException("cannot create file $targetName")
+              try {
+                if (doc.name != targetName) {
+                  try { DocumentsContract.renameDocument(contentResolver, doc.uri, targetName) } catch (_: Exception) {}
+                }
+                val out = contentResolver.openOutputStream(doc.uri, "w") ?: throw RuntimeException("cannot open $targetName for writing")
+                out.use { o -> f.inputStream().use { i -> i.copyTo(o) } }
+              } catch (t: Throwable) {
+                try { doc.delete() } catch (_: Exception) {}
+                throw t
+              }
+              copied++
+            }
+          }
+        }
+        copyDir(root, tree)
+        "ok:$copied"
+      } catch (t: Throwable) {
+        Log.w(tag, "[transfer] importTransferTree failed: ${t.javaClass.simpleName}: ${t.message}")
+        "error: ${t.message ?: "could not save files"}"
+      }
+    }
   }
 
   private fun openCompletedFile(pathOrUri: String): Boolean {
@@ -4440,7 +4499,17 @@ class MainActivity : TauriActivity() {
       if (orig != null) orig.onReceivedTitle(view, title) else super.onReceivedTitle(view, title)
       if (!currentPageIsLocalUi && !title.isNullOrBlank()) {
         currentTitle = title
+        // Send page title to React land so "Use webpage title as file name" uses the real tab title
         mainHandler.post {
+          try {
+            val wv = activeWebView ?: findWebView(window.decorView)
+            if (wv == null) {
+              // Window is not available, skip sending title
+            } else {
+              val js = "(function(){try{if(window.__admSetPageTitle){window.__admSetPageTitle('$title');}}catch(e){}})()"
+              wv.evaluateJavascript(js, null)
+            }
+          } catch (_: Exception) {}
           if (drawerOpen) drawerSubtitle?.text = if (currentPageHost.isNotEmpty()) currentPageHost else "Fast private browsing"
         }
       }

@@ -29,6 +29,76 @@ interface StorageStats {
   tempFilesCount: number;
 }
 
+interface TransferFileInfo {
+  relativePath: string;
+  sizeBytes: number;
+  isEmptyDir?: boolean;
+}
+
+interface TransferOffer {
+  sessionId: string;
+  senderName: string;
+  files: TransferFileInfo[];
+  emptyDirs: string[];
+  totalBytes: number;
+  mode: string;
+  receiverName?: string;
+  receiverDefaultDestination?: string;
+}
+
+interface TransferPingResult {
+  online: boolean;
+  authorized: boolean;
+  deviceName: string | null;
+  error: string | null;
+  port: number;
+}
+
+interface TransferUiProgress {
+  direction: string;
+  sessionId: string;
+  peerName: string;
+  mode: string;
+  status: string;
+  error: string | null;
+  destination: string | null;
+  filesTotal: number;
+  foldersTotal: number;
+  totalBytes: number;
+  bytesDone: number;
+  fileIndex: number;
+  fileCount: number;
+  fileName: string;
+  fileBytesDone: number;
+  fileSize: number;
+  speedBps: number;
+}
+
+interface NativePickManifest {
+  mode: string;
+  rootName: string;
+  files: { relativePath: string; sizeBytes: number; localPath: string }[];
+  emptyDirs: string[];
+  totalBytes: number;
+}
+
+interface PendingSendPreview {
+  source: 'native' | 'web';
+  mode: string;
+  rootName: string;
+  totalBytes: number;
+  files: { relativePath: string; sizeBytes: number; file?: File; localPath?: string }[];
+  emptyDirs: string[];
+}
+
+interface TransferOfferReply {
+  sessionId: string | null;
+  accepted: boolean;
+  destinationPath: string | null;
+  receiverName: string | null;
+  error: string | null;
+}
+
 interface MediaQuality {
   id: string;
   label: string;
@@ -109,6 +179,17 @@ interface AdblockState {
   customDomains: string[];
   allowlistedSites: string[];
   blockedCount: number;
+}
+
+interface TransferPartInfo {
+  part: number;
+  offset: number;
+  length: number;
+}
+
+interface TransferUploadBegin {
+  source: "js" | "local";
+  parts: TransferPartInfo[];
 }
 
 function formatTabTitle(rawUrl: string): string {
@@ -538,6 +619,65 @@ function formatBytes(bytes?: number): string {
   return `${(bytes / Math.pow(1024, idx)).toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`;
 }
 
+function formatSpeedBps(bps?: number): string {
+  if (!bps || bps <= 0) return '0 MB/s';
+  const mb = bps / (1024 * 1024);
+  if (mb >= 1) return `${mb.toFixed(mb >= 100 ? 0 : 1)} MB/s`;
+  return `${(bps / 1024).toFixed(0)} KB/s`;
+}
+
+function transferModeLabel(mode: string, files: number, folders: number): string {
+  if (mode === 'single') return 'Single File';
+  if (mode === 'folder') {
+    return `Folder (${files} file${files === 1 ? '' : 's'}, ${folders} folder${folders === 1 ? '' : 's'})`;
+  }
+  return `Multiple Files (${files})`;
+}
+
+function transferModeShort(mode: string): string {
+  if (mode === 'single') return 'Single File';
+  if (mode === 'folder') return 'Folder';
+  return 'Multiple Files';
+}
+
+function transferStatusLabel(status: string): string {
+  switch (status) {
+    case 'waiting':
+      return 'Waiting for acceptance';
+    case 'transferring':
+      return 'Transferring';
+    case 'importing':
+      return 'Saving to folder';
+    case 'completed':
+      return 'Completed';
+    case 'declined':
+      return 'Declined';
+    case 'failed':
+      return 'Failed';
+    default:
+      return status;
+  }
+}
+
+function computeFoldersFromOffer(files: { relativePath: string }[], emptyDirs: string[]): number {
+  const dirs = new Set<string>();
+  const addAncestors = (p: string) => {
+    let cur = p;
+    for (;;) {
+      const idx = cur.lastIndexOf('/');
+      if (idx <= 0) break;
+      cur = cur.slice(0, idx);
+      dirs.add(cur);
+    }
+  };
+  for (const f of files) addAncestors(f.relativePath);
+  for (const d of emptyDirs) {
+    dirs.add(d);
+    addAncestors(d);
+  }
+  return dirs.size;
+}
+
 function formatEta(sec?: number): string {
   if (sec === undefined || sec === null || !Number.isFinite(sec) || sec < 0) return '∞';
   if (sec < 60) return `${sec}s`;
@@ -680,9 +820,31 @@ export default function App() {
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
   const applyPickedFolderRef = useRef<(path: string) => void>(() => {});
+  const applyPickedTransferFolderRef = useRef<(path: string) => void>(() => {});
+  const folderPickPurposeRef = useRef<'download' | 'transfer'>('download');
   const sendFileInputRef = useRef<HTMLInputElement | null>(null);
   const sendFolderInputRef = useRef<HTMLInputElement | null>(null);
   const [sendingLocalFiles, setSendingLocalFiles] = useState(false);
+  // Device Transfer (Phone <-> PC) state
+  const [transferDestination, setTransferDestination] = useState('');
+  const [pcTargetName, setPcTargetName] = useState(() => {
+    try { return localStorage.getItem('adm_pc_handoff_name') || ''; } catch { return ''; }
+  });
+  const [transferPing, setTransferPing] = useState<TransferPingResult | null>(null);
+  const [transferPingBusy, setTransferPingBusy] = useState(false);
+  const [sendPreview, setSendPreview] = useState<PendingSendPreview | null>(null);
+  const [sendProgress, setSendProgress] = useState<TransferUiProgress | null>(null);
+  const [receiveOffers, setReceiveOffers] = useState<TransferOffer[]>([]);
+  const [receiveProgress, setReceiveProgress] = useState<TransferUiProgress | null>(null);
+  const [receiveDestinationDraft, setReceiveDestinationDraft] = useState('');
+  const [transferPicking, setTransferPicking] = useState(false);
+  const [receiveAccepting, setReceiveAccepting] = useState(false);
+  const transferCancelRef = useRef<{ sessionId: string | null; cancelled: boolean }>({
+    sessionId: null,
+    cancelled: false,
+  });
+  const sendPreviewRef = useRef<PendingSendPreview | null>(null);
+  sendPreviewRef.current = sendPreview;
 
   const [destError, setDestError] = useState<string | null>(null);
   const [urlInput, setUrlInput] = useState('');
@@ -808,6 +970,8 @@ export default function App() {
     port: number;
     token: string;
     localIps: string[];
+    deviceName?: string;
+    transferDestination?: string;
   } | null>(null);
   const [pcTargetHost, setPcTargetHost] = useState(() => {
     try { return localStorage.getItem('adm_pc_handoff_target') || ''; } catch { return ''; }
@@ -815,6 +979,10 @@ export default function App() {
   const [pcTargetToken, setPcTargetToken] = useState(() => {
     try { return localStorage.getItem('adm_pc_handoff_token') || ''; } catch { return ''; }
   });
+  const pcTargetHostRef = useRef(pcTargetHost);
+  pcTargetHostRef.current = pcTargetHost;
+  const pcTargetTokenRef = useRef(pcTargetToken);
+  pcTargetTokenRef.current = pcTargetToken;
   const [dataUsage, setDataUsage] = useState<{
     wifiBytesToday: number;
     cellularBytesToday: number;
@@ -862,6 +1030,70 @@ export default function App() {
 
   const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
   const lastTorrentSigRef = useRef('');
+
+  // Keep the dedicated transfer destination in sync with saved settings / receiver status.
+  useEffect(() => {
+    const td = (settings.transferDestination || '').trim();
+    if (td) setTransferDestination(td);
+  }, [settings.transferDestination]);
+  useEffect(() => {
+    const td = (handoffStatus?.transferDestination || '').trim();
+    if (td) setTransferDestination((prev) => prev || td);
+  }, [handoffStatus?.transferDestination]);
+
+  const runTransferPing = useCallback(
+    async (hostArg?: string, tokenArg?: string) => {
+      if (!isTauri) return;
+      const host = (hostArg ?? pcTargetHostRef.current).trim();
+      const token = (tokenArg ?? pcTargetTokenRef.current).trim();
+      if (!host || !token) {
+        setTransferPing(null);
+        return;
+      }
+      setTransferPingBusy(true);
+      try {
+        const res = await invoke<TransferPingResult>('transfer_ping', { host, token, port: null });
+        setTransferPing(res);
+        if (res.online && res.authorized && res.deviceName) {
+          const foundName = res.deviceName;
+          setPcTargetName((prev) => {
+            if (prev.trim()) return prev;
+            try {
+              localStorage.setItem('adm_pc_handoff_name', foundName);
+            } catch {
+              // ignore
+            }
+            return foundName;
+          });
+        }
+      } catch (err) {
+        setTransferPing({
+          online: false,
+          authorized: false,
+          deviceName: null,
+          error: err instanceof Error ? err.message : String(err),
+          port: 47832,
+        });
+      } finally {
+        setTransferPingBusy(false);
+      }
+    },
+    [isTauri]
+  );
+
+  // Live Online / Reachable indicator for the paired target device.
+  useEffect(() => {
+    if (!isTauri || view !== 'settings') return;
+    if (!pcTargetHost.trim() || !pcTargetToken.trim()) {
+      setTransferPing(null);
+      return;
+    }
+    void runTransferPing();
+    const iv = window.setInterval(() => {
+      void runTransferPing();
+    }, 5000);
+    return () => window.clearInterval(iv);
+  }, [isTauri, view, pcTargetHost, pcTargetToken, runTransferPing]);
 
   useEffect(() => {
     try {
@@ -982,21 +1214,36 @@ export default function App() {
       );
     });
 
-    const unlistenBrowserDl = listen<ScannedLink>('browser-download-requested', (event) => {
-      const item = event.payload;
-      let host = '';
-      try {
-        host = new URL(item.url).hostname;
-      } catch {
-        host = '';
+    const unlistenBrowserDl = listen<CapturedMediaItem>('browser-download-requested', (event) => {
+      const raw = event.payload;
+      if (!raw || typeof raw.url !== 'string' || !raw.url.trim()) return;
+      const isTorrentItem =
+        raw.kind === 'torrent' ||
+        /^magnet:/i.test(raw.url) ||
+        /\.torrent(\?|#|$)/i.test(raw.url);
+      let host = raw.host || '';
+      if (!host) {
+        try {
+          host = new URL(raw.url).hostname;
+        } catch {
+          host = '';
+        }
       }
-      void openAddSheetFromCapture({
-        url: item.url,
-        filename: item.url.split('/').pop()?.split('?')[0] || 'download',
-        kind: item.kind,
-        headers: {},
+      const item: CapturedMediaItem = {
+        ...raw,
+        kind: isTorrentItem ? 'torrent' : raw.kind,
         host,
-      }).catch((err) => setErrorMsg(String(err)));
+        filename: cleanMetaText(raw.filename) || guessFilenameFromUrl(raw.url) || 'download',
+        headers: raw.headers || {},
+      };
+      setShowCapturedDrawer(false);
+      setAddSheetData(null);
+      setQualityPickerItem(null);
+      setQualityPickerAnalysis(null);
+      setView('transfers');
+      void openAddSheetFromCaptureRef
+        .current(item)
+        .catch((err) => setErrorMsg(err instanceof Error ? err.message : String(err)));
     });
 
     const unlistenMagnet = listen<string>('browser-magnet-captured', (event) => {
@@ -1054,6 +1301,112 @@ export default function App() {
       }
     );
 
+    const unlistenTransferOffer = listen<TransferOffer>('transfer-offer-received', (event) => {
+      const offer = event.payload;
+      if (!offer || !offer.sessionId) return;
+      setReceiveOffers((prev) => [offer, ...prev.filter((o) => o.sessionId !== offer.sessionId)]);
+      setReceiveDestinationDraft((prev) => prev || offer.receiverDefaultDestination || '');
+      showToast(`Incoming transfer from ${offer.senderName || 'another device'}`);
+    });
+
+    const unlistenReceiveProgress = listen<TransferUiProgress>('transfer-receive-progress', (event) => {
+      const p = event.payload;
+      if (!p || !p.sessionId) return;
+      setReceiveProgress((prev) => {
+        if (
+          prev &&
+          prev.sessionId !== p.sessionId &&
+          (prev.status === 'transferring' || prev.status === 'importing')
+        ) {
+          return prev;
+        }
+        if (
+          prev &&
+          prev.sessionId === p.sessionId &&
+          p.status === 'failed' &&
+          p.bytesDone < prev.bytesDone
+        ) {
+          return {
+            ...p,
+            bytesDone: prev.bytesDone,
+            fileIndex: prev.fileIndex,
+            fileName: prev.fileName,
+            fileBytesDone: prev.fileBytesDone,
+            fileSize: prev.fileSize,
+          };
+        }
+        return p;
+      });
+      if (p.status === 'completed') {
+        showToast('Transfer completed');
+        setReceiveOffers((prev) => prev.filter((o) => o.sessionId !== p.sessionId));
+      } else if (p.status === 'failed' || p.status === 'declined') {
+        setReceiveOffers((prev) => prev.filter((o) => o.sessionId !== p.sessionId));
+      }
+    });
+
+    const unlistenSendProgress = listen<TransferUiProgress>('transfer-send-progress', (event) => {
+      const p = event.payload;
+      if (!p || !p.sessionId) return;
+      setSendProgress((prev) => {
+        if (
+          prev &&
+          prev.sessionId === p.sessionId &&
+          p.status === 'failed' &&
+          p.bytesDone < prev.bytesDone
+        ) {
+          return {
+            ...p,
+            bytesDone: prev.bytesDone,
+            fileIndex: prev.fileIndex,
+            fileName: prev.fileName,
+            fileBytesDone: prev.fileBytesDone,
+            fileSize: prev.fileSize,
+            peerName: prev.peerName || p.peerName,
+          };
+        }
+        return p;
+      });
+      if (p.status === 'completed' || p.status === 'declined' || p.status === 'failed') {
+        setSendingLocalFiles(false);
+      }
+    });
+
+    const unlistenSafImport = listen<{ sessionId: string; treeUri: string; stageRoot: string }>(
+      'transfer-saf-import-request',
+      (event) => {
+        const payload = event.payload;
+        if (!payload || !payload.sessionId) return;
+        const bridge = (
+          window as unknown as {
+            AdmBridge?: { importTransferTree?: (t: string, s: string) => string };
+          }
+        ).AdmBridge;
+        let ok = false;
+        let count = 0;
+        let err: string | null = null;
+        try {
+          const res = bridge?.importTransferTree
+            ? bridge.importTransferTree(payload.treeUri, payload.stageRoot)
+            : 'error: native bridge unavailable';
+          if (typeof res === 'string' && res.startsWith('ok')) {
+            ok = true;
+            count = parseInt(res.split(':')[1] || '0', 10) || 0;
+          } else {
+            err = typeof res === 'string' ? res.replace(/^error:\s*/i, '') : 'Could not save files to the selected folder';
+          }
+        } catch (e) {
+          err = e instanceof Error ? e.message : String(e);
+        }
+        invoke('transfer_saf_import_done', {
+          sessionId: payload.sessionId,
+          ok,
+          count,
+          error: err,
+        }).catch(() => {});
+      }
+    );
+
     const torrentPoll = setInterval(() => {
       refreshTorrents().catch(() => {});
     }, 2000);
@@ -1067,6 +1420,10 @@ export default function App() {
       unlistenShield.then((u) => u());
       unlistenTorrentErr.then((u) => u());
       unlistenHandoff.then((u) => u());
+      unlistenTransferOffer.then((u) => u());
+      unlistenReceiveProgress.then((u) => u());
+      unlistenSendProgress.then((u) => u());
+      unlistenSafImport.then((u) => u());
     };
   }, [isTauri, refreshDownloads, refreshTorrents, showToast]);
 
@@ -1459,10 +1816,10 @@ export default function App() {
     }
   }
 
-  function readFileAsBase64(file: File): Promise<string> {
+  function readFileAsBase64(file: Blob): Promise<string> {
     return new Promise((resolve, reject) => {
       const reader = new FileReader();
-      reader.onerror = () => reject(new Error(`Could not read ${file.name}`));
+      reader.onerror = () => reject(new Error('Could not read file data'));
       reader.onload = () => {
         const result = String(reader.result || '');
         const idx = result.indexOf(',');
@@ -1472,9 +1829,112 @@ export default function App() {
     });
   }
 
-  async function handleSendLocalFiles(fileList: FileList | null) {
-    const files = fileList ? Array.from(fileList) : [];
-    if (files.length === 0) return;
+  function makeTransferSessionId(): string {
+    try {
+      if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+        return crypto.randomUUID().replace(/-/g, '');
+      }
+    } catch {
+      // ignore
+    }
+    return `s${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}`;
+  }
+
+  function manifestToPreview(manifest: NativePickManifest): PendingSendPreview {
+    const files = (manifest.files || []).map((f) => ({
+      relativePath: f.relativePath,
+      sizeBytes: f.sizeBytes,
+      localPath: f.localPath,
+    }));
+    const totalBytes = manifest.totalBytes || files.reduce((sum, f) => sum + f.sizeBytes, 0);
+    const mode = manifest.mode === 'single' || manifest.mode === 'folder' ? manifest.mode : files.length === 1 ? 'single' : 'multiple';
+    return {
+      source: 'native',
+      mode,
+      rootName: manifest.rootName || '',
+      totalBytes,
+      files,
+      emptyDirs: manifest.emptyDirs || [],
+    };
+  }
+
+  async function handlePickTransferFiles() {
+    if (!isTauri || sendingLocalFiles) return;
+    const isWindows = typeof navigator !== 'undefined' && /windows/i.test(navigator.userAgent);
+    if (!isWindows) {
+      sendFileInputRef.current?.click();
+      return;
+    }
+    setTransferPicking(true);
+    try {
+      const manifest = await invoke<NativePickManifest>('pick_transfer_send_files');
+      setSendPreview(manifestToPreview(manifest));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!/no files selected/i.test(msg)) showToast(msg);
+    } finally {
+      setTransferPicking(false);
+    }
+  }
+
+  async function handlePickTransferFolder() {
+    if (!isTauri || sendingLocalFiles) return;
+    const isWindows = typeof navigator !== 'undefined' && /windows/i.test(navigator.userAgent);
+    if (!isWindows) {
+      sendFolderInputRef.current?.click();
+      return;
+    }
+    setTransferPicking(true);
+    try {
+      const manifest = await invoke<NativePickManifest>('pick_transfer_send_folder');
+      setSendPreview(manifestToPreview(manifest));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!/no folder selected/i.test(msg)) showToast(msg);
+    } finally {
+      setTransferPicking(false);
+    }
+  }
+
+  function handleWebFilesPicked(fileList: FileList | null, folder: boolean) {
+    const picked = fileList ? Array.from(fileList) : [];
+    if (picked.length === 0) return;
+    const used = new Map<string, number>();
+    let rootName = '';
+    const files = picked.map((f) => {
+      const relRaw = folder
+        ? (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name
+        : f.name;
+      let rel = relRaw.replace(/\\/g, '/');
+      if (folder && !rootName) {
+        rootName = rel.split('/')[0] || '';
+      }
+      if (!folder) {
+        const key = rel.toLowerCase();
+        const count = (used.get(key) || 0) + 1;
+        used.set(key, count);
+        if (count > 1) {
+          const dot = rel.lastIndexOf('.');
+          rel = dot > 0 ? `${rel.slice(0, dot)} (${count})${rel.slice(dot)}` : `${rel} (${count})`;
+        }
+      }
+      return { relativePath: rel, sizeBytes: f.size, file: f };
+    });
+    const totalBytes = files.reduce((sum, f) => sum + f.sizeBytes, 0);
+    const mode = folder ? 'folder' : files.length === 1 ? 'single' : 'multiple';
+    setSendPreview({
+      source: 'web',
+      mode,
+      rootName,
+      totalBytes,
+      files,
+      emptyDirs: [],
+    });
+  }
+
+  async function handleConfirmSend() {
+    const preview = sendPreview;
+    if (!preview || preview.files.length === 0) return;
     const host = pcTargetHost.trim();
     const token = pcTargetToken.trim();
     if (!host || !token) {
@@ -1482,26 +1942,321 @@ export default function App() {
       return;
     }
     if (!isTauri || sendingLocalFiles) return;
+    if (!transferPing || !transferPing.online || !transferPing.authorized) {
+      showToast('Target device is not reachable — check IP and pairing code');
+      return;
+    }
+    // Before-send check: show paired target device info and transfer details
+    const modeLabels: { [key: string]: string } = { single: 'Single File', multiple: 'Multiple Files', folder: 'Folder' };
+    const modeLabel = modeLabels[preview.mode] || 'Multiple Files';
+    const filesCount = preview.files.length;
+    const totalSize = preview.totalBytes > 0 ? formatBytes(preview.totalBytes) : '0 B';
+    // Build file list string for expandable preview
+    const fileListItems = preview.files
+      .slice(0, 8)
+      .map((f, i) => `${i + 1}. ${f.relativePath.split('/').pop() || f.relativePath}`)
+      .join('\n');
+    const hasMoreFiles = preview.files.length > 8 ? `\n... + ${preview.files.length - 8} more` : '';
+    const transferType = preview.source === 'native' ? 'Native Pick' : 'Web Files';
+    const ok = window.confirm(
+      `Device Transfer — Send ${filesCount} file${filesCount !== 1 ? 's' : ''} (${modeLabel})\n\n` +
+        `Target: ${(handoffStatus?.deviceName || '').trim() || (isAndroid ? 'Android Device' : 'ADM Device')}\n` +
+        `IP: ${transferPing.online ? 'Connected' : 'Offline'} (port 47832)\n` +
+        `Total size: ${totalSize}\n` +
+        `Transfer type: ${transferType}\n\n` +
+        `Files:\n${fileListItems}${hasMoreFiles}\n\n` +
+        `Health check: probing port 47832 on ${host} …\n\n` +
+        `This will stream raw binary over Wi-Fi. Continue?`
+    );
+    if (!ok) {
+      setSendingLocalFiles(false);
+      return;
+    }
+    const foldersTotal = computeFoldersFromOffer(
+      preview.files.map((f) => ({ relativePath: f.relativePath })),
+      preview.emptyDirs
+    );
     setSendingLocalFiles(true);
-    try {
-      const payload = [];
-      for (const f of files) {
-        const rel =
-          (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name;
-        payload.push({ relativePath: rel, dataBase64: await readFileAsBase64(f) });
-      }
-      const sent = await invoke<number>('send_files_to_pc', {
-        targetHost: host,
-        token,
-        files: payload,
+    if (preview.source === 'native') {
+      const manifest: NativePickManifest = {
+        mode: preview.mode,
+        rootName: preview.rootName,
+        files: preview.files.map((f) => ({
+          relativePath: f.relativePath,
+          sizeBytes: f.sizeBytes,
+          localPath: f.localPath || '',
+        })),
+        emptyDirs: preview.emptyDirs,
+        totalBytes: preview.totalBytes,
+      };
+      setSendProgress({
+        direction: 'send',
+        sessionId: 'starting',
+        peerName: pcTargetName.trim() || host,
+        mode: preview.mode,
+        status: 'waiting',
+        error: null,
+        destination: null,
+        filesTotal: preview.files.length,
+        foldersTotal,
+        totalBytes: preview.totalBytes,
+        bytesDone: 0,
+        fileIndex: 0,
+        fileCount: preview.files.length,
+        fileName: '',
+        fileBytesDone: 0,
+        fileSize: 0,
+        speedBps: 0,
       });
-      showToast(`Sent ${sent || files.length} file${files.length === 1 ? '' : 's'} to ${host}`);
+      setSendPreview(null);
+      try {
+        const sessionId = await invoke<string>('transfer_start_send', {
+          host,
+          token,
+          port: null,
+          manifest,
+        });
+        transferCancelRef.current = { sessionId, cancelled: false };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setSendingLocalFiles(false);
+        setSendProgress((prev) => (prev ? { ...prev, status: 'failed', error: msg } : prev));
+        showToast('Could not start transfer');
+      }
+      return;
+    }
+    // JS-driven chunk pump (Android WebView + non-Windows desktop fallback).
+    const sessionId = makeTransferSessionId();
+    transferCancelRef.current = { sessionId, cancelled: false };
+    const offer: TransferOffer = {
+      sessionId,
+      senderName: (handoffStatus?.deviceName || '').trim() || (isAndroid ? 'Android Device' : 'ADM Device'),
+      files: preview.files.map((f) => ({ relativePath: f.relativePath, sizeBytes: f.sizeBytes })),
+      emptyDirs: preview.emptyDirs,
+      totalBytes: preview.totalBytes,
+      mode: preview.mode,
+    };
+    const peerHint = pcTargetName.trim() || host;
+    const baseProgress: TransferUiProgress = {
+      direction: 'send',
+      sessionId,
+      peerName: peerHint,
+      mode: preview.mode,
+      status: 'waiting',
+      error: null,
+      destination: null,
+      filesTotal: preview.files.length,
+      foldersTotal,
+      totalBytes: preview.totalBytes,
+      bytesDone: 0,
+      fileIndex: 0,
+      fileCount: preview.files.length,
+      fileName: '',
+      fileBytesDone: 0,
+      fileSize: 0,
+      speedBps: 0,
+    };
+    setSendProgress(baseProgress);
+    let baseDone = 0;
+    let lastT = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    let lastBytes = 0;
+    let speed = 0;
+    try {
+      const reply = await invoke<TransferOfferReply>('transfer_offer_request', {
+        host,
+        token,
+        port: null,
+        offer,
+        foldersTotal,
+      });
+      if (!reply.accepted) {
+        const err = reply.error || 'Transfer was declined';
+        const declined = /declin/i.test(err);
+        setSendProgress((prev) => ({
+          ...(prev || baseProgress),
+          status: declined ? 'declined' : 'failed',
+          error: err,
+          peerName: reply.receiverName || prev?.peerName || peerHint,
+        }));
+        setSendingLocalFiles(false);
+        return;
+      }
+      if (transferCancelRef.current.cancelled) {
+        throw new Error('Cancelled by you');
+      }
+      const peerName = reply.receiverName || peerHint;
+      const destination = reply.destinationPath || null;
+      const chunkSize = 512 * 1024;
+      for (let i = 0; i < preview.files.length; i++) {
+        if (transferCancelRef.current.cancelled) throw new Error('Cancelled by you');
+        const entry = preview.files[i];
+        const file = entry.file;
+        if (!file) throw new Error('Selected file is no longer available');
+        const begin = await invoke<TransferUploadBegin>('transfer_upload_begin', {
+          sessionId,
+          fileIndex: i,
+          relativePath: entry.relativePath,
+          fileSize: entry.sizeBytes,
+        });
+        let fileDone = 0;
+        const displayName = entry.relativePath.split('/').pop() || entry.relativePath;
+        const pushProgress = () => {
+          const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+          const done = baseDone + fileDone;
+          const dt = (now - lastT) / 1000;
+          if (dt >= 0.25) {
+            const inst = done >= lastBytes ? (done - lastBytes) / dt : 0;
+            speed = speed === 0 ? inst : (speed * 2 + inst) / 3;
+            lastT = now;
+            lastBytes = done;
+          }
+          setSendProgress({
+            direction: 'send',
+            sessionId,
+            peerName,
+            mode: preview.mode,
+            status: 'transferring',
+            error: null,
+            destination,
+            filesTotal: preview.files.length,
+            foldersTotal,
+            totalBytes: preview.totalBytes,
+            bytesDone: done,
+            fileIndex: i + 1,
+            fileCount: preview.files.length,
+            fileName: displayName,
+            fileBytesDone: fileDone,
+            fileSize: entry.sizeBytes,
+            speedBps: Math.round(speed),
+          });
+        };
+        const uploadPart = async (part: { part: number; offset: number; length: number }) => {
+          let off = part.offset;
+          const end = part.offset + part.length;
+          while (off < end) {
+            if (transferCancelRef.current.cancelled) throw new Error('Cancelled by you');
+            const sliceEnd = Math.min(end, off + chunkSize);
+            const blob = file.slice(off, sliceEnd);
+            const b64 = await readFileAsBase64(blob);
+            if (transferCancelRef.current.cancelled) throw new Error('Cancelled by you');
+            await invoke('transfer_upload_chunk', {
+              sessionId,
+              part: part.part,
+              dataB64: b64,
+            });
+            const n = sliceEnd - off;
+            off = sliceEnd;
+            fileDone += n;
+            pushProgress();
+          }
+        };
+        if (entry.sizeBytes === 0) {
+          pushProgress();
+        }
+        await Promise.all(begin.parts.map((p: TransferPartInfo) => uploadPart(p)));
+        await invoke('transfer_upload_file_done', {
+          sessionId,
+          fileIndex: i,
+          relativePath: entry.relativePath,
+          bytesDone: baseDone + entry.sizeBytes,
+        });
+        baseDone += entry.sizeBytes;
+      }
+      const fin = await invoke<{ destinationPath: string | null; savedFiles: number }>(
+        'transfer_finish',
+        { sessionId }
+      );
+      setSendProgress({
+        direction: 'send',
+        sessionId,
+        peerName,
+        mode: preview.mode,
+        status: 'completed',
+        error: null,
+        destination: fin.destinationPath || destination,
+        filesTotal: preview.files.length,
+        foldersTotal,
+        totalBytes: preview.totalBytes,
+        bytesDone: preview.totalBytes,
+        fileIndex: preview.files.length,
+        fileCount: preview.files.length,
+        fileName: '',
+        fileBytesDone: 0,
+        fileSize: 0,
+        speedBps: 0,
+      });
+      setSendPreview(null);
+      showToast(`Sent ${fin.savedFiles || preview.files.length} file${preview.files.length === 1 ? '' : 's'} to ${peerName}`);
     } catch (err) {
-      setErrorMsg(String(err));
-      showToast('Could not send files');
+      const msg = err instanceof Error ? err.message : String(err);
+      try {
+        await invoke('transfer_abort', { sessionId });
+      } catch {
+        // ignore abort errors
+      }
+      setSendProgress((prev) => ({
+        ...(prev || baseProgress),
+        status: 'failed',
+        error: msg,
+        speedBps: 0,
+      }));
+      showToast('Transfer failed');
     } finally {
       setSendingLocalFiles(false);
     }
+  }
+
+  async function handleCancelSend() {
+    const sid = sendProgress?.sessionId;
+    transferCancelRef.current.cancelled = true;
+    setSendingLocalFiles(false);
+    if (sid && sid !== 'starting' && isTauri) {
+      try {
+        await invoke('transfer_abort', { sessionId: sid });
+      } catch {
+        // ignore
+      }
+    }
+    setSendProgress((prev) =>
+      prev && (prev.status === 'waiting' || prev.status === 'transferring')
+        ? { ...prev, status: 'failed', error: 'Cancelled by you', speedBps: 0 }
+        : prev
+    );
+  }
+
+  async function handleRespondOffer(offer: TransferOffer, accept: boolean) {
+    if (!isTauri) return;
+    if (accept) {
+      const dest = (receiveDestinationDraft || transferDestination || '').trim();
+      if (!dest) {
+        showToast('Choose a folder to save the incoming files');
+        return;
+      }
+      setReceiveAccepting(true);
+      try {
+        await invoke('respond_transfer_offer', {
+          sessionId: offer.sessionId,
+          accept: true,
+          destination: dest,
+        });
+        setReceiveOffers((prev) => prev.filter((o) => o.sessionId !== offer.sessionId));
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err));
+      } finally {
+        setReceiveAccepting(false);
+      }
+      return;
+    }
+    try {
+      await invoke('respond_transfer_offer', {
+        sessionId: offer.sessionId,
+        accept: false,
+        destination: null,
+      });
+    } catch {
+      // ignore
+    }
+    setReceiveOffers((prev) => prev.filter((o) => o.sessionId !== offer.sessionId));
   }
 
   async function refreshDataUsage(notify = false) {
@@ -1679,17 +2434,27 @@ export default function App() {
       return;
     }
     const activeTabTitle = tabs.find((t) => t.id === activeTabId)?.title;
+    const admPageTitle = (window as any).__admPageTitle;
     const resolvedPageTitle =
-      activeTabTitle && activeTabTitle !== 'New Tab'
-        ? activeTabTitle
-        : browseResult?.title || undefined;
+      admPageTitle && admPageTitle !== 'New Tab'
+        ? admPageTitle
+        : activeTabTitle && activeTabTitle !== 'New Tab'
+          ? activeTabTitle
+          : browseResult?.title || undefined;
+    const captureName = cleanMetaText(item.filename) || guessFilenameFromUrl(chosenUrl) || 'download';
+    const cleanedCaptureName = /\.(m3u8|mpd)$/i.test(captureName)
+      ? captureName.replace(/\.(m3u8|mpd)$/i, '.mp4')
+      : captureName;
+    const captureHeaders = item.headers || {};
+    const headerSourcePage =
+      captureHeaders.Referer || captureHeaders.referer || captureHeaders.Origin || captureHeaders.origin;
     setAddSheetData({
       url: chosenUrl,
-      filename: item.filename || guessFilenameFromUrl(chosenUrl),
+      filename: cleanedCaptureName,
       destination: settings.defaultDestination,
-      sourcePage: browserUrl || undefined,
+      sourcePage: browserUrl || headerSourcePage || undefined,
       pageTitle: resolvedPageTitle,
-      headers: item.headers,
+      headers: captureHeaders,
       mediaType,
       estimatedSizeBytes,
       partsTotal,
@@ -1750,9 +2515,13 @@ export default function App() {
       activeTabTitle && activeTabTitle !== 'New Tab'
         ? activeTabTitle
         : browseResult?.title || undefined;
+    const pickedName = cleanMetaText(item.filename) || guessFilenameFromUrl(chosenUrl) || 'download';
+    const cleanedPickedName = /\.(m3u8|mpd)$/i.test(pickedName)
+      ? pickedName.replace(/\.(m3u8|mpd)$/i, '.mp4')
+      : pickedName;
     setAddSheetData({
       url: chosenUrl,
-      filename: item.filename || guessFilenameFromUrl(chosenUrl),
+      filename: cleanedPickedName,
       destination: settings.defaultDestination,
       sourcePage: browserUrl || undefined,
       pageTitle: resolvedPageTitle,
@@ -1781,6 +2550,7 @@ export default function App() {
     const nativeWindow = window as unknown as {
       __admOpenCapturedItem?: (item: CapturedMediaItem) => void;
       __admSetView?: (view: string) => void;
+      __admPageTitle?: string;
     };
     nativeWindow.__admOpenCapturedItem = (item: CapturedMediaItem) => {
       if (!item || typeof item.url !== 'string') return;
@@ -1789,19 +2559,21 @@ export default function App() {
         /^magnet:/i.test(item.url) ||
         /\.torrent(\?|#|$)/i.test(item.url);
       const normalized = isTorrentItem ? { ...item, kind: 'torrent' } : item;
+      setShowCapturedDrawer(false);
+      setView('transfers');
       if (isTorrentItem) {
-        setView('transfers');
         setEngineFilter('torrent');
-      } else {
-        setView('browser');
       }
-      void openAddSheetFromCaptureRef.current(normalized).catch((err) => setErrorMsg(String(err)));
+      void openAddSheetFromCaptureRef
+        .current(normalized)
+        .catch((err) => setErrorMsg(err instanceof Error ? err.message : String(err)));
     };
     nativeWindow.__admSetView = (nextView: string) => {
       if (nextView === 'transfers' || nextView === 'media' || nextView === 'browser' || nextView === 'settings') {
         setView(nextView);
       }
     };
+    nativeWindow.__admPageTitle = '';
     return () => {
       delete nativeWindow.__admOpenCapturedItem;
       delete nativeWindow.__admSetView;
@@ -1830,10 +2602,31 @@ export default function App() {
   }
   applyPickedFolderRef.current = applyPickedFolder;
 
+  // Dedicated receive destination for Device Transfer (separate from default_destination).
+  function applyPickedTransferFolder(rawPath: string) {
+    const clean = (rawPath || '').trim();
+    if (!clean || clean === 'pending' || clean === 'null') return;
+    folderPickPurposeRef.current = 'download';
+    const next = { ...settingsRef.current, transferDestination: clean };
+    settingsRef.current = next;
+    setTransferDestination(clean);
+    setReceiveDestinationDraft(clean);
+    setSettings(next);
+    if (isTauri) {
+      invoke('save_settings', { settings: next }).catch((err) => setErrorMsg(String(err)));
+    }
+    showToast('Transfer folder updated');
+  }
+  applyPickedTransferFolderRef.current = applyPickedTransferFolder;
+
   useEffect(() => {
     const w = window as unknown as { __admOnFolderPicked?: (path: string) => void };
     w.__admOnFolderPicked = (path: string) => {
-      applyPickedFolderRef.current(path);
+      if (folderPickPurposeRef.current === 'transfer') {
+        applyPickedTransferFolderRef.current(path);
+      } else {
+        applyPickedFolderRef.current(path);
+      }
     };
     return () => {
       try {
@@ -1849,6 +2642,7 @@ export default function App() {
       showToast('Folder picker is available in the app');
       return;
     }
+    folderPickPurposeRef.current = 'download';
     try {
       const res = await invoke<string>('pick_folder');
       if (res === 'pending' || res === 'android_saf') {
@@ -1859,6 +2653,26 @@ export default function App() {
     } catch (e) {
       setDestError(String(e));
       showToast('Could not pick folder');
+    }
+  }
+
+  async function handlePickTransferDestination() {
+    if (!isTauri) {
+      showToast('Folder picker is available in the app');
+      return;
+    }
+    folderPickPurposeRef.current = 'transfer';
+    try {
+      const res = await invoke<string>('pick_folder');
+      if (res === 'pending' || res === 'android_saf') {
+        showToast('Choose a folder in the system picker');
+        return;
+      }
+      if (res) applyPickedTransferFolder(res);
+    } catch (e) {
+      folderPickPurposeRef.current = 'download';
+      setErrorMsg(String(e));
+      showToast('Could not pick transfer folder');
     }
   }
 
@@ -4363,6 +5177,9 @@ export default function App() {
                                 return;
                               }
                               if (picked.length === 1) {
+                                setShowCapturedDrawer(false);
+                                setAddSheetData(null);
+                                setView('transfers');
                                 await openAddSheetFromCapture(picked[0]).catch((err) => setErrorMsg(String(err)));
                               } else {
                                 let queued = 0;
@@ -4549,7 +5366,15 @@ export default function App() {
                                 <button
                                   type="button"
                                   onClick={() => {
-                                    void openAddSheetFromCapture(l).catch((err) => setErrorMsg(String(err)));
+                                    setShowCapturedDrawer(false);
+                                    setAddSheetData(null);
+                                    setQualityPickerItem(null);
+                                    setQualityPickerAnalysis(null);
+                                    setView('transfers');
+                                    if (l.kind === 'torrent') setEngineFilter('torrent');
+                                    void openAddSheetFromCapture(l).catch((err) =>
+                                      setErrorMsg(err instanceof Error ? err.message : String(err))
+                                    );
                                   }}
                                   className={`rounded px-2.5 py-1 text-[11px] font-semibold text-white ${
                                     l.kind === 'torrent' ? 'bg-purple-600 hover:bg-purple-500' : 'bg-emerald-600 hover:bg-emerald-500'
@@ -4567,154 +5392,7 @@ export default function App() {
                 );
               })()}
 
-              {/* Quality Picker Modal for HLS/DASH streams */}
-              {qualityPickerItem && qualityPickerAnalysis && (
-                <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
-                  <div className="w-full max-w-2xl rounded-2xl border border-emerald-500/30 bg-[#12181A] p-4 shadow-2xl overflow-hidden">
-                    <div className="mb-3 flex items-center justify-between border-b border-[#1E292B] pb-2">
-                      <span className="text-sm font-semibold text-neutral-100">Select Quality</span>
-                      <button
-                        type="button"
-                        onClick={cancelQualityPicker}
-                        className="rounded-lg p-1.5 text-neutral-400 hover:bg-[#1E292B] hover:text-neutral-200"
-                      >
-                        <Icon name="x" className="h-5 w-5" />
-                      </button>
-                    </div>
-                    <div className="mb-3 text-xs text-neutral-400">
-                      <div className="truncate font-medium text-neutral-200">
-                        {qualityPickerItem.filename || qualityPickerItem.url.split('/').pop() || 'stream'}
-                      </div>
-                      <div className="text-[10px]">{qualityPickerItem.url}</div>
-                    </div>
-                    <div className="max-h-64 overflow-y-auto space-y-2">
-                      {qualityPickerAnalysis.qualities.map((q, idx) => (
-                        <button
-                          key={q.id}
-                          type="button"
-                          onClick={() => setQpSelectedQualityIdx(idx)}
-                          className={`w-full text-left rounded-lg border p-2 transition-colors ${
-                            qpSelectedQualityIdx === idx
-                              ? 'border-emerald-500 bg-emerald-500/10'
-                              : 'border-[#1E292B] bg-[#0B0F10] hover:border-emerald-500/30'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between">
-                            <span className="font-medium text-neutral-100">{q.label}</span>
-                            {qpSelectedQualityIdx === idx && (
-                              <span className="text-emerald-400">✓</span>
-                            )}
-                          </div>
-                          <div className="mt-0.5 flex flex-wrap gap-1.5 text-[10px] text-neutral-400">
-                            {q.width && q.height && (
-                              <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-semibold text-emerald-300">
-                                {q.width}x{q.height}
-                              </span>
-                            )}
-                            {q.bandwidth && (
-                              <span className="rounded bg-blue-500/15 px-1.5 py-0.5 font-semibold text-blue-300">
-                                {(q.bandwidth / 1_000_000).toFixed(1)} Mbps
-                              </span>
-                            )}
-                            {q.codecs && (
-                              <span className="rounded bg-purple-500/15 px-1.5 py-0.5 font-semibold text-purple-300 truncate max-w-[120px]">
-                                {q.codecs}
-                              </span>
-                            )}
-                            {q.segmentsCount && (
-                              <span className="rounded bg-neutral-500/15 px-1.5 py-0.5 font-semibold text-neutral-300">
-                                {q.segmentsCount} segments
-                              </span>
-                            )}
-                            {q.estimatedSizeBytes && (
-                              <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-semibold text-amber-300">
-                                ~{(q.estimatedSizeBytes / 1_048_576).toFixed(1)} MB
-                              </span>
-                            )}
-                          </div>
-                        </button>
-                      ))}
-                    </div>
-                    {qualityPickerAnalysis.audioTracks.length > 0 && (
-                      <div className="mt-3 space-y-1.5 border-t border-[#1E292B] pt-3">
-                        <div className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-emerald-400">
-                          <Icon name="music" className="h-3.5 w-3.5" />
-                          Audio Tracks
-                        </div>
-                        <div className="grid gap-1 sm:grid-cols-2">
-                          {qualityPickerAnalysis.audioTracks.map((a, idx) => (
-                            <label
-                              key={a.id}
-                              className={`flex items-center gap-1.5 rounded-lg border p-1.5 cursor-pointer ${
-                                qpSelectedAudioIdx === idx
-                                  ? 'border-emerald-500 bg-emerald-500/10'
-                                  : 'border-[#1E292B] bg-[#0B0F10] hover:border-emerald-500/30'
-                              }`}
-                            >
-                              <input
-                                type="radio"
-                                name="quality-audio"
-                                checked={qpSelectedAudioIdx === idx}
-                                onChange={() => setQpSelectedAudioIdx(idx)}
-                                className="accent-emerald-500"
-                              />
-                              <span className="text-xs text-neutral-200 truncate">{a.name} — {a.language}</span>
-                            </label>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-                    {qualityPickerAnalysis.subtitleTracks.length > 0 && (
-                      <div className="mt-3 space-y-1.5 border-t border-[#1E292B] pt-3">
-                        <div className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-amber-400">
-                          <Icon name="file" className="h-3.5 w-3.5" />
-                          Subtitles (multi-select)
-                        </div>
-                        <div className="grid gap-1 sm:grid-cols-2">
-                          {qualityPickerAnalysis.subtitleTracks.map((s, idx) => (
-                            <label
-                              key={s.id}
-                              className={`flex items-center gap-1.5 rounded-lg border p-1.5 cursor-pointer ${
-                                qpSelectedSubtitleIdxs.includes(idx)
-                                  ? 'border-amber-500 bg-amber-500/10'
-                                  : 'border-[#1E292B] bg-[#0B0F10] hover:border-amber-500/30'
-                              }`}
-                            >
-                              <input
-                                type="checkbox"
-                                checked={qpSelectedSubtitleIdxs.includes(idx)}
-                                onChange={(e) =>
-                                  setQpSelectedSubtitleIdxs((prev) =>
-                                    e.target.checked ? [...prev, idx] : prev.filter((i) => i !== idx)
-                                  )
-                                }
-                                className="accent-amber-500"
-                              />
-                              <span className="text-xs text-neutral-200 truncate">{s.name} — {s.language}</span>
-                            </label>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-                    <div className="mt-4 flex gap-2 border-t border-[#1E292B] pt-3">
-                      <button
-                        type="button"
-                        onClick={cancelQualityPicker}
-                        className="flex-1 rounded-lg border border-neutral-700 bg-[#0B0F10] py-2 font-semibold text-neutral-300 hover:bg-neutral-800"
-                      >
-                        Cancel
-                      </button>
-                      <button
-                        type="button"
-                        onClick={confirmQualityPicker}
-                        className="flex-1 rounded-lg bg-emerald-600 py-2 font-semibold text-white hover:bg-emerald-500"
-                      >
-                        Confirm & Download
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              )}
+
 
               {/* Main Browser Content: Start Page (2nd Search Bar) OR Live Results/Page */}
               {!browseResult ? (
@@ -5265,7 +5943,7 @@ export default function App() {
                 )}
               </SettingsCard>
 
-              {/* Device Transfer (Phone <-> PC Handoff) */}
+              {/* Device Transfer (Phone <-> PC) */}
               <SettingsCard
                 icon="route"
                 title="Device Transfer"
@@ -5284,6 +5962,16 @@ export default function App() {
                       try {
                         const res = await invoke<typeof handoffStatus>('set_handoff_enabled', { enabled: next });
                         setHandoffStatus(res);
+                        if (next) {
+                          const port = res?.port || 47832;
+                          try {
+                            await fetch(`http://127.0.0.1:${port}/adm/ping`, {
+                              method: 'OPTIONS',
+                            }).catch(() => {});
+                          } catch {
+                            // ignore
+                          }
+                        }
                         showToast(next ? 'Receive enabled' : 'Receive turned off');
                       } catch (err) {
                         setErrorMsg(String(err));
@@ -5308,34 +5996,113 @@ export default function App() {
                 }
               >
                 {handoffStatus?.enabled && (
-                  <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-500/25 bg-[#0B0F10]/60 p-3">
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-500/25 bg-[#0B0F10]/60 p-3">
+                      <div className="min-w-0 space-y-1">
+                        <div className="text-[10px] font-semibold uppercase tracking-wide text-neutral-500">
+                          LAN IP &amp; Pairing Code
+                        </div>
+                        <div className="break-all font-mono text-xs text-emerald-300 tabular-nums">
+                          {(handoffStatus.localIps && handoffStatus.localIps[0]) || '0.0.0.0'}:{handoffStatus.port}
+                        </div>
+                        <div className="break-all font-mono text-[11px] text-neutral-200">{handoffStatus.token}</div>
+                        <div className="text-[10px] text-neutral-500">
+                          This device: {handoffStatus.deviceName || (isAndroid ? 'Android Device' : 'ADM Device')}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const ip = (handoffStatus.localIps && handoffStatus.localIps[0]) || '0.0.0.0';
+                          const ok = await copyToClipboard(`${ip}:${handoffStatus.port}\n${handoffStatus.token}`);
+                          showToast(ok ? 'IP and pairing code copied' : 'Could not copy');
+                        }}
+                        className="flex min-h-[36px] shrink-0 items-center gap-1 rounded-lg border border-[#1E292B] bg-[#12181A] px-3 py-1.5 text-[11px] font-medium text-neutral-200 hover:bg-[#1E292B] active:scale-95"
+                      >
+                        <Icon name="copy" className="h-3.5 w-3.5" /> Copy
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Dedicated receive folder (separate from download destination) */}
+                <div className="rounded-xl border border-[#1E292B] bg-[#0B0F10]/60 p-3">
+                  <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0 space-y-1">
                       <div className="text-[10px] font-semibold uppercase tracking-wide text-neutral-500">
-                        LAN IP &amp; Pairing Code
+                        Transfer Destination
                       </div>
-                      <div className="break-all font-mono text-xs text-emerald-300 tabular-nums">
-                        {(handoffStatus.localIps && handoffStatus.localIps[0]) || '0.0.0.0'}:{handoffStatus.port}
+                      <div className="break-all text-[11px] text-neutral-200">
+                        {transferDestination || 'No folder chosen yet'}
                       </div>
-                      <div className="break-all font-mono text-[11px] text-neutral-200">{handoffStatus.token}</div>
+                      <div className="text-[10px] text-neutral-500">
+                        Incoming files are saved here. Kept separate from your download folder.
+                      </div>
                     </div>
                     <button
                       type="button"
-                      onClick={async () => {
-                        const ip = (handoffStatus.localIps && handoffStatus.localIps[0]) || '0.0.0.0';
-                        const ok = await copyToClipboard(`${ip}:${handoffStatus.port}\n${handoffStatus.token}`);
-                        showToast(ok ? 'IP and pairing code copied' : 'Could not copy');
-                      }}
+                      onClick={() => void handlePickTransferDestination()}
                       className="flex min-h-[36px] shrink-0 items-center gap-1 rounded-lg border border-[#1E292B] bg-[#12181A] px-3 py-1.5 text-[11px] font-medium text-neutral-200 hover:bg-[#1E292B] active:scale-95"
                     >
-                      <Icon name="copy" className="h-3.5 w-3.5" /> Copy
+                      <Icon name="folder" className="h-3.5 w-3.5" /> {transferDestination ? 'Change' : 'Choose Folder'}
                     </button>
                   </div>
-                )}
+                </div>
+
                 <div className="space-y-2">
-                  <div className="text-[11px] font-medium uppercase tracking-wide text-neutral-500">
-                    Send to paired PC
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-[11px] font-medium uppercase tracking-wide text-neutral-500">
+                      Send to paired device
+                    </div>
+                    {(() => {
+                      const host = pcTargetHost.trim();
+                      const token = pcTargetToken.trim();
+                      const reachable = !!(transferPing && transferPing.online && transferPing.authorized);
+                      let dotCls = 'bg-neutral-600';
+                      let label = 'Not paired';
+                      let textCls = 'text-neutral-500';
+                      if (host && token) {
+                        if (reachable) {
+                          dotCls = 'bg-emerald-500';
+                          textCls = 'text-emerald-300';
+                          label = `Online • ${transferPing?.deviceName || pcTargetName.trim() || host}`;
+                        } else if (transferPingBusy && !transferPing) {
+                          dotCls = 'bg-amber-400';
+                          textCls = 'text-amber-300';
+                          label = 'Checking…';
+                        } else if (transferPing?.online && !transferPing.authorized) {
+                          dotCls = 'bg-amber-400';
+                          textCls = 'text-amber-300';
+                          label = 'Reachable — pairing code mismatch';
+                        } else {
+                          dotCls = 'bg-rose-500';
+                          textCls = 'text-rose-300';
+                          label = 'Offline / unreachable';
+                        }
+                      }
+                      return (
+                        <div className={`flex min-w-0 items-center gap-1.5 text-[11px] font-medium ${textCls}`}>
+                          <span className={`inline-block h-2 w-2 shrink-0 rounded-full ${dotCls} ${transferPingBusy ? 'animate-pulse' : ''}`} />
+                          <span className="truncate">{label}</span>
+                        </div>
+                      );
+                    })()}
                   </div>
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                    <input
+                      type="text"
+                      value={pcTargetName}
+                      onChange={(e) => {
+                        setPcTargetName(e.target.value);
+                        try {
+                          localStorage.setItem('adm_pc_handoff_name', e.target.value);
+                        } catch {
+                          // ignore storage errors
+                        }
+                      }}
+                      placeholder="Device name"
+                      className="min-w-0 rounded-xl border border-[#1E292B] bg-[#0B0F10] px-3 py-2.5 text-xs outline-none placeholder:text-neutral-500 focus:border-emerald-500/60"
+                    />
                     <input
                       type="text"
                       value={pcTargetHost}
@@ -5347,7 +6114,7 @@ export default function App() {
                           // ignore storage errors
                         }
                       }}
-                      placeholder="PC IP:47832"
+                      placeholder="IP (e.g. 192.168.1.20)"
                       className="min-w-0 rounded-xl border border-[#1E292B] bg-[#0B0F10] px-3 py-2.5 text-xs outline-none placeholder:text-neutral-500 focus:border-emerald-500/60"
                     />
                     <input
@@ -5368,19 +6135,19 @@ export default function App() {
                   <div className="grid grid-cols-2 gap-2">
                     <button
                       type="button"
-                      disabled={sendingLocalFiles}
-                      onClick={() => sendFileInputRef.current?.click()}
+                      disabled={sendingLocalFiles || transferPicking}
+                      onClick={() => void handlePickTransferFiles()}
                       className="flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs font-semibold text-sky-300 hover:bg-sky-500/20 disabled:opacity-50 active:scale-95"
                     >
-                      <Icon name="file" className="h-3.5 w-3.5" /> {sendingLocalFiles ? 'Sending…' : 'Send File'}
+                      <Icon name="file" className="h-3.5 w-3.5" /> {transferPicking ? 'Choosing…' : 'Choose Files'}
                     </button>
                     <button
                       type="button"
-                      disabled={sendingLocalFiles}
-                      onClick={() => sendFolderInputRef.current?.click()}
+                      disabled={sendingLocalFiles || transferPicking}
+                      onClick={() => void handlePickTransferFolder()}
                       className="flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50 active:scale-95"
                     >
-                      <Icon name="folder" className="h-3.5 w-3.5" /> Send Folder
+                      <Icon name="folder" className="h-3.5 w-3.5" /> Choose Folder
                     </button>
                   </div>
                   <input
@@ -5390,7 +6157,7 @@ export default function App() {
                     className="hidden"
                     onChange={(e) => {
                       const picked = e.target.files;
-                      void handleSendLocalFiles(picked);
+                      handleWebFilesPicked(picked, false);
                       e.target.value = '';
                     }}
                   />
@@ -5402,13 +6169,259 @@ export default function App() {
                     {...({ webkitdirectory: 'true', directory: 'true' } as Record<string, string>)}
                     onChange={(e) => {
                       const picked = e.target.files;
-                      void handleSendLocalFiles(picked);
+                      handleWebFilesPicked(picked, true);
                       e.target.value = '';
                     }}
                   />
+
+                  {/* Pre-send preview: exact payload before anything is sent */}
+                  {sendPreview && (
+                    <div className="space-y-2 rounded-xl border border-sky-500/25 bg-[#0B0F10]/70 p-3">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="rounded-full border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-sky-300">
+                          {transferModeLabel(
+                            sendPreview.mode,
+                            sendPreview.files.length,
+                            computeFoldersFromOffer(sendPreview.files, sendPreview.emptyDirs)
+                          )}
+                        </span>
+                        <span className="text-[11px] text-neutral-300">
+                          {sendPreview.files.length} item{sendPreview.files.length === 1 ? '' : 's'}
+                        </span>
+                        <span className="text-[11px] text-neutral-300">• {formatBytes(sendPreview.totalBytes)}</span>
+                        {sendPreview.rootName && (
+                          <span className="truncate text-[11px] text-neutral-500">• {sendPreview.rootName}</span>
+                        )}
+                      </div>
+                      <details className="group rounded-lg border border-[#1E292B] bg-[#0B0F10] px-2.5 py-2">
+                        <summary className="cursor-pointer select-none text-[11px] font-medium text-neutral-300">
+                          Preview files ({sendPreview.files.length + sendPreview.emptyDirs.length})
+                        </summary>
+                        <div className="mt-2 max-h-40 space-y-1 overflow-y-auto pr-1">
+                          {sendPreview.emptyDirs.map((d) => (
+                            <div key={`dir:${d}`} className="flex items-center justify-between gap-2 text-[11px] text-neutral-500">
+                              <span className="min-w-0 truncate font-mono">{d}/</span>
+                              <span className="shrink-0 text-[10px] uppercase">empty folder</span>
+                            </div>
+                          ))}
+                          {sendPreview.files.map((f, idx) => (
+                            <div key={`${f.relativePath}:${idx}`} className="flex items-center justify-between gap-2 text-[11px] text-neutral-200">
+                              <span className="min-w-0 truncate font-mono">{f.relativePath}</span>
+                              <span className="shrink-0 text-neutral-500 tabular-nums">{formatBytes(f.sizeBytes)}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </details>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={sendingLocalFiles || !(transferPing && transferPing.online && transferPing.authorized)}
+                          onClick={() => void handleConfirmSend()}
+                          className="flex min-h-[38px] flex-1 items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-40 active:scale-95"
+                        >
+                          <Icon name="send" className="h-3.5 w-3.5" /> {sendingLocalFiles ? 'Sending…' : 'Send'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={sendingLocalFiles}
+                          onClick={() => setSendPreview(null)}
+                          className="min-h-[38px] rounded-xl border border-[#1E292B] bg-[#12181A] px-3 py-2 text-xs font-semibold text-neutral-300 hover:bg-[#1E292B] disabled:opacity-40"
+                        >
+                          Clear
+                        </button>
+                      </div>
+                      {!(transferPing && transferPing.online && transferPing.authorized) && (
+                        <div className="text-[11px] text-amber-300">
+                          Target device must be online with a matching pairing code before sending.
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Sender live progress */}
+                  {sendProgress && (
+                    <div className="space-y-2 rounded-xl border border-[#1E292B] bg-[#0B0F10]/70 p-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="truncate text-xs font-semibold text-neutral-100">
+                            Sending to {sendProgress.peerName || pcTargetName.trim() || pcTargetHost.trim()}
+                          </div>
+                          <div className="text-[10px] uppercase tracking-wide text-neutral-500">
+                            {transferModeLabel(sendProgress.mode, sendProgress.filesTotal, sendProgress.foldersTotal)}
+                          </div>
+                        </div>
+                        <span
+                          className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                            sendProgress.status === 'completed'
+                              ? 'bg-emerald-500/15 text-emerald-300'
+                              : sendProgress.status === 'failed' || sendProgress.status === 'declined'
+                                ? 'bg-rose-500/15 text-rose-300'
+                                : 'bg-sky-500/15 text-sky-300'
+                          }`}
+                        >
+                          {transferStatusLabel(sendProgress.status)}
+                        </span>
+                      </div>
+                      {sendProgress.status === 'waiting' && (
+                        <div className="text-[11px] text-neutral-400">
+                          Waiting for {sendProgress.peerName || 'the other device'} to accept…
+                        </div>
+                      )}
+                      {(sendProgress.status === 'transferring' || sendProgress.status === 'completed') && (
+                        <>
+                          {sendProgress.fileName && (
+                            <div className="flex items-center justify-between gap-2 text-[11px] text-neutral-300">
+                              <span className="min-w-0 truncate font-mono">
+                                {sendProgress.fileIndex}/{sendProgress.fileCount} {sendProgress.fileName}
+                              </span>
+                              {sendProgress.fileSize > 0 && (
+                                <span className="shrink-0 text-neutral-500 tabular-nums">
+                                  {Math.min(100, Math.round((sendProgress.fileBytesDone / sendProgress.fileSize) * 100))}%
+                                </span>
+                              )}
+                            </div>
+                          )}
+                          <div className="h-1.5 w-full overflow-hidden rounded-full bg-neutral-800">
+                            <div
+                              className="h-full rounded-full bg-emerald-500 transition-all"
+                              style={{
+                                width: `${sendProgress.totalBytes > 0 ? Math.min(100, (sendProgress.bytesDone / sendProgress.totalBytes) * 100) : sendProgress.status === 'completed' ? 100 : 0}%`,
+                              }}
+                            />
+                          </div>
+                          <div className="flex items-center justify-between gap-2 text-[10px] text-neutral-400 tabular-nums">
+                            <span>
+                              {sendProgress.totalBytes > 0
+                                ? Math.round((sendProgress.bytesDone / sendProgress.totalBytes) * 100)
+                                : 0}
+                              % • {formatBytes(sendProgress.bytesDone)} / {formatBytes(sendProgress.totalBytes)}
+                            </span>
+                            <span>{formatSpeedBps(sendProgress.speedBps)}</span>
+                          </div>
+                        </>
+                      )}
+                      {sendProgress.status === 'completed' && sendProgress.destination && (
+                        <div className="break-all text-[11px] text-neutral-400">
+                          Saved to {sendProgress.destination}
+                        </div>
+                      )}
+                      {(sendProgress.status === 'failed' || sendProgress.status === 'declined') && (
+                        <div className="break-words text-[11px] text-rose-300">
+                          {sendProgress.error || (sendProgress.status === 'declined' ? 'Declined by the other device' : 'Transfer failed')}
+                        </div>
+                      )}
+                      <div className="flex gap-2">
+                        {(sendProgress.status === 'waiting' || sendProgress.status === 'transferring') && (
+                          <button
+                            type="button"
+                            onClick={() => void handleCancelSend()}
+                            className="min-h-[34px] flex-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-[11px] font-semibold text-rose-300 hover:bg-rose-500/20 active:scale-95"
+                          >
+                            Cancel
+                          </button>
+                        )}
+                        {(sendProgress.status === 'completed' || sendProgress.status === 'failed' || sendProgress.status === 'declined') && (
+                          <button
+                            type="button"
+                            onClick={() => setSendProgress(null)}
+                            className="min-h-[34px] flex-1 rounded-lg border border-[#1E292B] bg-[#12181A] px-3 py-1.5 text-[11px] font-semibold text-neutral-300 hover:bg-[#1E292B] active:scale-95"
+                          >
+                            Dismiss
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Receiver live progress */}
+                  {receiveProgress && (
+                    <div className="space-y-2 rounded-xl border border-[#1E292B] bg-[#0B0F10]/70 p-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="truncate text-xs font-semibold text-neutral-100">
+                            Receiving from {receiveProgress.peerName || 'paired device'}
+                          </div>
+                          <div className="text-[10px] uppercase tracking-wide text-neutral-500">
+                            {transferModeLabel(receiveProgress.mode, receiveProgress.filesTotal, receiveProgress.foldersTotal)}
+                          </div>
+                        </div>
+                        <span
+                          className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                            receiveProgress.status === 'completed'
+                              ? 'bg-emerald-500/15 text-emerald-300'
+                              : receiveProgress.status === 'failed' || receiveProgress.status === 'declined'
+                                ? 'bg-rose-500/15 text-rose-300'
+                                : 'bg-sky-500/15 text-sky-300'
+                          }`}
+                        >
+                          {transferStatusLabel(receiveProgress.status)}
+                        </span>
+                      </div>
+                      {receiveProgress.status === 'importing' && (
+                        <div className="text-[11px] text-neutral-400">Saving files to the selected folder…</div>
+                      )}
+                      {(receiveProgress.status === 'transferring' || receiveProgress.status === 'importing' || receiveProgress.status === 'completed') && (
+                        <>
+                          {receiveProgress.fileName && (
+                            <div className="flex items-center justify-between gap-2 text-[11px] text-neutral-300">
+                              <span className="min-w-0 truncate font-mono">
+                                {receiveProgress.fileIndex}/{receiveProgress.fileCount} {receiveProgress.fileName}
+                              </span>
+                              {receiveProgress.fileSize > 0 && (
+                                <span className="shrink-0 text-neutral-500 tabular-nums">
+                                  {Math.min(100, Math.round((receiveProgress.fileBytesDone / receiveProgress.fileSize) * 100))}%
+                                </span>
+                              )}
+                            </div>
+                          )}
+                          <div className="h-1.5 w-full overflow-hidden rounded-full bg-neutral-800">
+                            <div
+                              className="h-full rounded-full bg-sky-500 transition-all"
+                              style={{
+                                width: `${receiveProgress.totalBytes > 0 ? Math.min(100, (receiveProgress.bytesDone / receiveProgress.totalBytes) * 100) : receiveProgress.status === 'completed' ? 100 : 0}%`,
+                              }}
+                            />
+                          </div>
+                          <div className="flex items-center justify-between gap-2 text-[10px] text-neutral-400 tabular-nums">
+                            <span>
+                              {receiveProgress.totalBytes > 0
+                                ? Math.round((receiveProgress.bytesDone / receiveProgress.totalBytes) * 100)
+                                : 0}
+                              % • {formatBytes(receiveProgress.bytesDone)} / {formatBytes(receiveProgress.totalBytes)}
+                            </span>
+                            <span>{formatSpeedBps(receiveProgress.speedBps)}</span>
+                          </div>
+                        </>
+                      )}
+                      {receiveProgress.status === 'completed' && receiveProgress.destination && (
+                        <div className="break-all text-[11px] text-neutral-400">
+                          Saved to {receiveProgress.destination}
+                        </div>
+                      )}
+                      {(receiveProgress.status === 'failed' || receiveProgress.status === 'declined') && (
+                        <div className="break-words text-[11px] text-rose-300">
+                          {receiveProgress.error || (receiveProgress.status === 'declined' ? 'Declined' : 'Transfer failed')}
+                        </div>
+                      )}
+                      {(receiveProgress.status === 'completed' || receiveProgress.status === 'failed' || receiveProgress.status === 'declined') && (
+                        <button
+                          type="button"
+                          onClick={() => setReceiveProgress(null)}
+                          className="min-h-[34px] w-full rounded-lg border border-[#1E292B] bg-[#12181A] px-3 py-1.5 text-[11px] font-semibold text-neutral-300 hover:bg-[#1E292B] active:scale-95"
+                        >
+                          Dismiss
+                        </button>
+                      )}
+                    </div>
+                  )}
+
                   <p className="text-[11px] text-neutral-500">
                     {pcTargetHost.trim() && pcTargetToken.trim()
-                      ? `Ready to send to ${pcTargetHost.trim()}`
+                      ? transferPing && transferPing.online && transferPing.authorized
+                        ? `Ready to send to ${transferPing.deviceName || pcTargetName.trim() || pcTargetHost.trim()}`
+                        : transferPing && transferPing.online
+                          ? 'Device reachable but the pairing code does not match.'
+                          : 'Target unreachable. Check that Receive is ON on the other device and both are on the same Wi-Fi.'
                       : 'Enter the LAN IP and pairing code shown on the receiving device.'}
                   </p>
                 </div>
@@ -5788,6 +6801,155 @@ export default function App() {
         </div>
       )}
 
+              {/* Quality Picker Modal for HLS/DASH streams */}
+              {qualityPickerItem && qualityPickerAnalysis && (
+                <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+                  <div className="w-full max-w-2xl rounded-2xl border border-emerald-500/30 bg-[#12181A] p-4 shadow-2xl overflow-hidden">
+                    <div className="mb-3 flex items-center justify-between border-b border-[#1E292B] pb-2">
+                      <span className="text-sm font-semibold text-neutral-100">Select Quality</span>
+                      <button
+                        type="button"
+                        onClick={cancelQualityPicker}
+                        className="rounded-lg p-1.5 text-neutral-400 hover:bg-[#1E292B] hover:text-neutral-200"
+                      >
+                        <Icon name="x" className="h-5 w-5" />
+                      </button>
+                    </div>
+                    <div className="mb-3 text-xs text-neutral-400">
+                      <div className="truncate font-medium text-neutral-200">
+                        {qualityPickerItem.filename || qualityPickerItem.url.split('/').pop() || 'stream'}
+                      </div>
+                      <div className="text-[10px]">{qualityPickerItem.url}</div>
+                    </div>
+                    <div className="max-h-64 overflow-y-auto space-y-2">
+                      {qualityPickerAnalysis.qualities.map((q, idx) => (
+                        <button
+                          key={q.id}
+                          type="button"
+                          onClick={() => setQpSelectedQualityIdx(idx)}
+                          className={`w-full text-left rounded-lg border p-2 transition-colors ${
+                            qpSelectedQualityIdx === idx
+                              ? 'border-emerald-500 bg-emerald-500/10'
+                              : 'border-[#1E292B] bg-[#0B0F10] hover:border-emerald-500/30'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between">
+                            <span className="font-medium text-neutral-100">{q.label}</span>
+                            {qpSelectedQualityIdx === idx && (
+                              <span className="text-emerald-400">✓</span>
+                            )}
+                          </div>
+                          <div className="mt-0.5 flex flex-wrap gap-1.5 text-[10px] text-neutral-400">
+                            {q.width && q.height && (
+                              <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-semibold text-emerald-300">
+                                {q.width}x{q.height}
+                              </span>
+                            )}
+                            {q.bandwidth && (
+                              <span className="rounded bg-blue-500/15 px-1.5 py-0.5 font-semibold text-blue-300">
+                                {(q.bandwidth / 1_000_000).toFixed(1)} Mbps
+                              </span>
+                            )}
+                            {q.codecs && (
+                              <span className="rounded bg-purple-500/15 px-1.5 py-0.5 font-semibold text-purple-300 truncate max-w-[120px]">
+                                {q.codecs}
+                              </span>
+                            )}
+                            {q.segmentsCount && (
+                              <span className="rounded bg-neutral-500/15 px-1.5 py-0.5 font-semibold text-neutral-300">
+                                {q.segmentsCount} segments
+                              </span>
+                            )}
+                            {q.estimatedSizeBytes && (
+                              <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-semibold text-amber-300">
+                                ~{(q.estimatedSizeBytes / 1_048_576).toFixed(1)} MB
+                              </span>
+                            )}
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                    {qualityPickerAnalysis.audioTracks.length > 0 && (
+                      <div className="mt-3 space-y-1.5 border-t border-[#1E292B] pt-3">
+                        <div className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-emerald-400">
+                          <Icon name="music" className="h-3.5 w-3.5" />
+                          Audio Tracks
+                        </div>
+                        <div className="grid gap-1 sm:grid-cols-2">
+                          {qualityPickerAnalysis.audioTracks.map((a, idx) => (
+                            <label
+                              key={a.id}
+                              className={`flex items-center gap-1.5 rounded-lg border p-1.5 cursor-pointer ${
+                                qpSelectedAudioIdx === idx
+                                  ? 'border-emerald-500 bg-emerald-500/10'
+                                  : 'border-[#1E292B] bg-[#0B0F10] hover:border-emerald-500/30'
+                              }`}
+                            >
+                              <input
+                                type="radio"
+                                name="quality-audio"
+                                checked={qpSelectedAudioIdx === idx}
+                                onChange={() => setQpSelectedAudioIdx(idx)}
+                                className="accent-emerald-500"
+                              />
+                              <span className="text-xs text-neutral-200 truncate">{a.name} — {a.language}</span>
+                            </label>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                    {qualityPickerAnalysis.subtitleTracks.length > 0 && (
+                      <div className="mt-3 space-y-1.5 border-t border-[#1E292B] pt-3">
+                        <div className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-amber-400">
+                          <Icon name="file" className="h-3.5 w-3.5" />
+                          Subtitles (multi-select)
+                        </div>
+                        <div className="grid gap-1 sm:grid-cols-2">
+                          {qualityPickerAnalysis.subtitleTracks.map((s, idx) => (
+                            <label
+                              key={s.id}
+                              className={`flex items-center gap-1.5 rounded-lg border p-1.5 cursor-pointer ${
+                                qpSelectedSubtitleIdxs.includes(idx)
+                                  ? 'border-amber-500 bg-amber-500/10'
+                                  : 'border-[#1E292B] bg-[#0B0F10] hover:border-amber-500/30'
+                              }`}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={qpSelectedSubtitleIdxs.includes(idx)}
+                                onChange={(e) =>
+                                  setQpSelectedSubtitleIdxs((prev) =>
+                                    e.target.checked ? [...prev, idx] : prev.filter((i) => i !== idx)
+                                  )
+                                }
+                                className="accent-amber-500"
+                              />
+                              <span className="text-xs text-neutral-200 truncate">{s.name} — {s.language}</span>
+                            </label>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                    <div className="mt-4 flex gap-2 border-t border-[#1E292B] pt-3">
+                      <button
+                        type="button"
+                        onClick={cancelQualityPicker}
+                        className="flex-1 rounded-lg border border-neutral-700 bg-[#0B0F10] py-2 font-semibold text-neutral-300 hover:bg-neutral-800"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        onClick={confirmQualityPicker}
+                        className="flex-1 rounded-lg bg-emerald-600 py-2 font-semibold text-white hover:bg-emerald-500"
+                      >
+                        Confirm & Download
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
       <AddDownloadModal
         open={!!addSheetData}
         data={addSheetData}
@@ -5796,6 +6958,7 @@ export default function App() {
         onClose={() => setAddSheetData(null)}
         onPickFolder={async () => {
           if (!isTauri) return null;
+          folderPickPurposeRef.current = 'download';
           const res = await invoke<string>('pick_folder');
           if (!res || res === 'pending' || res === 'android_saf') return null;
           applyPickedFolder(res);
@@ -5831,7 +6994,7 @@ export default function App() {
                 url: payload.url,
                 filename: payload.filename,
                 destination: payload.destination,
-                start_immediately: payload.startImmediately,
+                startImmediately: payload.startImmediately,
                 wifi_only: payload.wifiOnly,
                 source_page: payload.sourcePage ?? null,
                 headers: payload.headers ?? null,

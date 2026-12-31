@@ -1000,12 +1000,14 @@ dependencies = [
 name = "desktop-app"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "download-engine",
  "futures-util",
  "jni 0.22.5",
  "md-5",
  "media-engine",
  "ndk-context",
+ "network-interface",
  "reqwest 0.12.28",
  "rustls-platform-verifier",
  "security",
@@ -1020,6 +1022,8 @@ dependencies = [
  "torrent-engine",
  "url",
  "uuid",
+ "webview2-com",
+ "windows",
 ]
 
 [[package]]

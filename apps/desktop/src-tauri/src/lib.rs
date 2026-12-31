@@ -366,6 +366,8 @@ struct HandoffStatus {
     port: u16,
     token: String,
     local_ips: Vec<String>,
+    device_name: String,
+    transfer_destination: String,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -465,7 +467,12 @@ async fn send_files_to_pc(
 struct TransferFileInfo {
     relative_path: String,
     size_bytes: u64,
+    #[serde(default)]
     is_empty_dir: bool,
+}
+
+fn default_transfer_mode() -> String {
+    "multiple".to_string()
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -474,8 +481,12 @@ struct TransferOffer {
     session_id: String,
     sender_name: String,
     files: Vec<TransferFileInfo>,
+    #[serde(default)]
     empty_dirs: Vec<String>,
+    #[serde(default)]
     total_bytes: u64,
+    #[serde(default = "default_transfer_mode")]
+    mode: String,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -484,6 +495,10 @@ struct TransferResponse {
     session_id: String,
     accepted: bool,
     destination_path: Option<String>,
+    #[serde(default)]
+    receiver_name: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -492,21 +507,183 @@ struct TransferProgressUpdate {
     session_id: String,
     bytes_transferred: u64,
     speed_bps: u64,
-    status: String, // "transferring", "completed", "failed", "cancelled"
+    status: String,
     error: Option<String>,
 }
 
-// Pending transfer session on receiver side
 #[derive(Clone)]
+struct TransferDecision {
+    accepted: bool,
+    destination_path: Option<String>,
+    error: Option<String>,
+}
+
+struct TransferActiveGuard(&'static std::sync::atomic::AtomicUsize);
+
+impl TransferActiveGuard {
+    fn new(counter: &'static std::sync::atomic::AtomicUsize) -> Self {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for TransferActiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+// Pending transfer session on receiver side (waiting for Accept / Decline).
 struct PendingTransferSession {
     session_id: String,
     sender_name: String,
+    mode: String,
     files: Vec<TransferFileInfo>,
     empty_dirs: Vec<String>,
     total_bytes: u64,
-    destination_path: Option<String>,
     started_at: std::time::Instant,
+    decision: Option<tokio::sync::oneshot::Sender<TransferDecision>>,
 }
+
+// Accepted, active receive session on this device.
+struct ActiveReceiveSession {
+    session_id: String,
+    sender_name: String,
+    mode: String,
+    dest_display: String,
+    stage_root: PathBuf,
+    export_tree_uri: Option<String>,
+    files: Vec<TransferFileInfo>,
+    folders_total: usize,
+    total_bytes: u64,
+    file_sizes: HashMap<String, u64>,
+    targets: std::sync::Mutex<HashMap<String, PathBuf>>,
+    created_files: std::sync::Mutex<Vec<PathBuf>>,
+    bytes_by_file: std::sync::Mutex<HashMap<String, u64>>,
+    uploaded_files: std::sync::Mutex<std::collections::HashSet<String>>,
+    started_at: std::time::Instant,
+    last_emit: std::sync::Mutex<std::time::Instant>,
+    speed_state: std::sync::Mutex<(std::time::Instant, u64, u64)>,
+    completed: std::sync::atomic::AtomicBool,
+    saf_import: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Result<usize, String>>>>,
+    _guard: TransferActiveGuard,
+}
+
+// Sender session metadata shared between JS-driven commands.
+struct SendSessionMeta {
+    offer: TransferOffer,
+    target_host: String,
+    token: String,
+    folders_total: usize,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+struct SendPartSlot {
+    sender: Option<tokio::sync::mpsc::Sender<Result<bytes::Bytes, std::io::Error>>>,
+    task: Option<tauri::async_runtime::JoinHandle<Result<(), String>>>,
+    producer: Option<tauri::async_runtime::JoinHandle<Result<(), String>>>,
+}
+
+struct ActiveSendUpload {
+    parts: Vec<SendPartSlot>,
+    source: String, // "js" | "local"
+    file_index: usize,
+    relative_path: String,
+    file_size: u64,
+    base_bytes_done: u64,
+    bytes_sent: Arc<std::sync::atomic::AtomicU64>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TransferUiProgress {
+    direction: String,
+    session_id: String,
+    peer_name: String,
+    mode: String,
+    status: String,
+    error: Option<String>,
+    destination: Option<String>,
+    files_total: usize,
+    folders_total: usize,
+    total_bytes: u64,
+    bytes_done: u64,
+    file_index: usize,
+    file_count: usize,
+    file_name: String,
+    file_bytes_done: u64,
+    file_size: u64,
+    speed_bps: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TransferPingResult {
+    online: bool,
+    authorized: bool,
+    device_name: Option<String>,
+    error: Option<String>,
+    port: u16,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TransferOfferReply {
+    session_id: Option<String>,
+    accepted: bool,
+    destination_path: Option<String>,
+    receiver_name: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TransferPartInfo {
+    part: usize,
+    offset: u64,
+    length: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TransferUploadBegin {
+    source: String, // "js" | "local"
+    parts: Vec<TransferPartInfo>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TransferFinishInfo {
+    destination_path: Option<String>,
+    saved_files: usize,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NativeSendEntry {
+    relative_path: String,
+    size_bytes: u64,
+    local_path: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NativePickManifest {
+    mode: String,
+    root_name: String,
+    files: Vec<NativeSendEntry>,
+    empty_dirs: Vec<String>,
+    total_bytes: u64,
+}
+
+static ACTIVE_SEND_TRANSFERS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static ACTIVE_RECEIVE_TRANSFERS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+const TRANSFER_PARALLEL_THRESHOLD: u64 = 32 * 1024 * 1024;
+const TRANSFER_PARALLEL_PARTS: usize = 4;
+const TRANSFER_MAX_OFFER_FILES: usize = 50_000;
 
 #[derive(Clone)]
 struct PendingTorrent {
@@ -538,6 +715,9 @@ struct AppState {
     handoff_port: u16,
     handoff_task: Arc<tokio::sync::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>>,
     pending_transfer_sessions: Arc<tokio::sync::Mutex<HashMap<String, PendingTransferSession>>>,
+    active_transfer_sessions: Arc<tokio::sync::Mutex<HashMap<String, Arc<ActiveReceiveSession>>>>,
+    send_sessions: Arc<tokio::sync::Mutex<HashMap<String, SendSessionMeta>>>,
+    send_uploads: Arc<tokio::sync::Mutex<HashMap<String, ActiveSendUpload>>>,
     data_usage: Arc<tokio::sync::RwLock<DataUsageStats>>,
 }
 
@@ -1737,11 +1917,23 @@ fn is_usable_lan_ip(ip: &std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
             let o = v4.octets();
-            if v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast() {
+            if v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || o[0] == 0
+                || o[0] >= 240
+            {
                 return false;
             }
-            // 192.0.0.0/24 is IETF protocol assignment (not a LAN address).
+            // 192.0.0.0/24 is IETF protocol assignment (e.g. 192.0.0.2 on dummy
+            // adapters), 198.18.0.0/15 is benchmarking, 100.64.0.0/10 is CGNAT /
+            // carrier-grade NAT / VPN overlays (not reachable on the local LAN).
             if o[0] == 192 && o[1] == 0 && o[2] == 0 {
+                return false;
+            }
+            if o[0] == 198 && (o[1] == 18 || o[1] == 19) {
                 return false;
             }
             true
@@ -1771,62 +1963,152 @@ fn lan_ip_preference(ip: &std::net::IpAddr) -> u8 {
     }
 }
 
+/// Interfaces that are virtual / offline / cellular and must never be advertised
+/// as the LAN address (dummy adapters, VPN tunnels, WSL/Hyper-V switches, mobile data).
+fn is_virtual_iface_name(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    const BAD: &[&str] = &[
+        "loopback",
+        "dummy",
+        "rmnet",
+        "ccmni",
+        "p2p",
+        "veth",
+        "docker",
+        "br-",
+        "virbr",
+        "vmnet",
+        "vmware",
+        "virtualbox",
+        "vbox",
+        "hyper-v",
+        "vethernet",
+        "wsl",
+        "tun",
+        "tap",
+        "tailscale",
+        "zerotier",
+        "wireguard",
+        "utun",
+        "ipsec",
+        "bluetooth",
+        "bnep",
+        "sit",
+        "ip6tnl",
+        "erspan",
+        "ifb",
+        "vnic",
+        "teredo",
+        "isatap",
+        "npcap",
+        "wintun",
+    ];
+    BAD.iter().any(|b| n.contains(b))
+}
+
+fn lan_iface_score(name: &str) -> i32 {
+    let n = name.to_ascii_lowercase();
+    let mut s = 0;
+    if n.contains("wi-fi")
+        || n.contains("wifi")
+        || n.contains("wlan")
+        || n.contains("wireless")
+        || n.starts_with("swlan")
+        || n.starts_with("ap")
+    {
+        s -= 30;
+    }
+    if n.contains("ethernet")
+        || n.contains("eth")
+        || n.starts_with("en")
+        || n.contains("rndis")
+        || n.contains("usb")
+    {
+        s -= 20;
+    }
+    s
+}
+
 fn detect_local_ips() -> Vec<String> {
-    let mut out: Vec<std::net::IpAddr> = Vec::new();
-    // Primary egress route (Wi-Fi on phones, LAN on PCs).
+    let mut scored: Vec<(i32, std::net::IpAddr)> = Vec::new();
+    let mut push = |score: i32, ip: std::net::IpAddr| {
+        if !is_usable_lan_ip(&ip) {
+            return;
+        }
+        if let Some(entry) = scored.iter_mut().find(|(_, existing)| *existing == ip) {
+            if score < entry.0 {
+                entry.0 = score;
+            }
+        } else {
+            scored.push((score, ip));
+        }
+    };
+
+    use network_interface::NetworkInterfaceConfig as _;
+    let ifaces = network_interface::NetworkInterface::show().unwrap_or_default();
+
+    // Primary egress route (Wi-Fi on phones, LAN on PCs). Only trust it when the
+    // owning interface is not a virtual / tunnel adapter.
     if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
         if sock.connect("8.8.8.8:80").is_ok() {
             if let Ok(addr) = sock.local_addr() {
                 let ip = addr.ip();
-                if is_usable_lan_ip(&ip) {
-                    out.push(ip);
+                let virtual_owner = ifaces
+                    .iter()
+                    .find(|iface| iface.addr.iter().any(|a| a.ip() == ip))
+                    .map(|iface| iface.internal || is_virtual_iface_name(&iface.name))
+                    .unwrap_or(false);
+                if is_usable_lan_ip(&ip) && !virtual_owner {
+                    push(-40 + i32::from(lan_ip_preference(&ip)), ip);
                 }
             }
         }
     }
-    // On Android, also ask the OS for non-cellular interfaces (wlan0 etc.), skipping
-    // rmnet (mobile data) and other virtual interfaces.
+
+    // Enumerate real interfaces; skip internal / offline / virtual / dummy adapters
+    // and link-local / protocol-assignment addresses.
+    for iface in &ifaces {
+        if iface.internal || is_virtual_iface_name(&iface.name) {
+            continue;
+        }
+        let iface_score = lan_iface_score(&iface.name);
+        for a in &iface.addr {
+            let ip = a.ip();
+            if !is_usable_lan_ip(&ip) {
+                continue;
+            }
+            let family_score = match ip {
+                std::net::IpAddr::V4(_) => 0,
+                std::net::IpAddr::V6(_) => 30,
+            };
+            push(
+                iface_score + family_score + i32::from(lan_ip_preference(&ip)),
+                ip,
+            );
+        }
+    }
+
+    scored.sort_by_key(|(score, ip)| (*score, lan_ip_preference(ip)));
+    scored.into_iter().map(|(_, ip)| ip.to_string()).collect()
+}
+
+fn device_display_name() -> String {
     #[cfg(target_os = "android")]
     {
-        if let Ok(ifaces) = std::fs::read_to_string("/proc/net/if_inet6") {
-            for line in ifaces.lines() {
-                let cols: Vec<&str> = line.split_whitespace().collect();
-                if cols.len() < 6 {
-                    continue;
-                }
-                let name = cols[5];
-                if name.starts_with("rmnet") || name == "lo" || name.starts_with("dummy") {
-                    continue;
-                }
-                let hex = cols[0];
-                if hex.len() == 32 {
-                    let mut segs = [0u16; 8];
-                    let mut ok = true;
-                    for i in 0..8 {
-                        match u16::from_str_radix(&hex[i * 4..i * 4 + 4], 16) {
-                            Ok(v) => segs[i] = v,
-                            Err(_) => {
-                                ok = false;
-                                break;
-                            }
-                        }
-                    }
-                    if ok {
-                        let ip = std::net::IpAddr::V6(std::net::Ipv6Addr::new(
-                            segs[0], segs[1], segs[2], segs[3], segs[4], segs[5], segs[6],
-                            segs[7],
-                        ));
-                        if is_usable_lan_ip(&ip) && !out.contains(&ip) {
-                            out.push(ip);
-                        }
-                    }
+        "Android Device".to_string()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        for key in ["COMPUTERNAME", "HOSTNAME"] {
+            if let Ok(v) = std::env::var(key) {
+                let v = v.trim().to_string();
+                if !v.is_empty() {
+                    return v;
                 }
             }
         }
+        "ADM Device".to_string()
     }
-    out.sort_by_key(lan_ip_preference);
-    out.dedup();
-    out.into_iter().map(|ip| ip.to_string()).collect()
 }
 
 #[tauri::command]
@@ -1902,6 +2184,13 @@ async fn record_data_usage(state: State<'_, AppState>, bytes_delta: u64) -> Resu
 
 #[tauri::command]
 async fn get_handoff_status(state: State<'_, AppState>) -> Result<HandoffStatus, String> {
+    let transfer_destination = state
+        .engine
+        .storage
+        .get_settings(&state.default_dest)
+        .await
+        .map(|s| s.transfer_destination)
+        .unwrap_or_default();
     Ok(HandoffStatus {
         enabled: state
             .handoff_enabled
@@ -1909,6 +2198,8 @@ async fn get_handoff_status(state: State<'_, AppState>) -> Result<HandoffStatus,
         port: state.handoff_port,
         token: state.handoff_token.clone(),
         local_ips: detect_local_ips(),
+        device_name: device_display_name(),
+        transfer_destination,
     })
 }
 
@@ -1941,16 +2232,16 @@ async fn set_handoff_enabled(
             .await
             .map_err(|e| {
                 flag.store(false, std::sync::atomic::Ordering::SeqCst);
-                format!("Failed to start handoff listener on port {port}: {e}")
+                format!("Failed to start Device Transfer listener on port {port}: {e}")
             })?;
         let handle = tauri::async_runtime::spawn(async move {
-            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-            let conn_sem = Arc::new(tokio::sync::Semaphore::new(4));
+            let conn_sem = Arc::new(tokio::sync::Semaphore::new(64));
             while flag.load(std::sync::atomic::Ordering::Relaxed) {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
                 let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                    use tokio::io::AsyncWriteExt as _;
                     let _ = stream
                         .write_all(
                             b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
@@ -1962,227 +2253,296 @@ async fn set_handoff_enabled(
                 let app_req = app_clone.clone();
                 tauri::async_runtime::spawn(async move {
                     let _permit = permit;
-                    let mut buf = Vec::<u8>::with_capacity(8192);
-                    let mut tmp = [0u8; 8192];
-                    let max_body: usize = 128 * 1024 * 1024;
-                    let max_header: usize = 16 * 1024;
-
-                    // Phase 1: read only through the end of headers with a short
-                    // deadline. Nothing past the header block is buffered before
-                    // the request token has been verified.
-                    let header_deadline =
-                        tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-                    let mut header_end: Option<usize> = None;
-                    loop {
-                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                            header_end = Some(pos + 4);
-                            break;
-                        }
-                        let rem = header_deadline
-                            .saturating_duration_since(tokio::time::Instant::now());
-                        if rem.is_zero() || buf.len() >= max_header {
-                            break;
-                        }
-                        let Ok(Ok(n)) = tokio::time::timeout(rem, stream.read(&mut tmp)).await
-                        else {
-                            break;
-                        };
-                        if n == 0 {
-                            break;
-                        }
-                        buf.extend_from_slice(&tmp[..n]);
-                    }
-                    let Some(end) = header_end else {
-                        return;
-                    };
-                    let head = String::from_utf8_lossy(&buf[..end - 4]).to_string();
-                    let mut content_len: usize = 0;
-                    let mut hdr_token = String::new();
-                    for line in head.lines().skip(1) {
-                        if let Some((k, v)) = line.split_once(':') {
-                            let key = k.trim();
-                            if key.eq_ignore_ascii_case("content-length") {
-                                content_len = v.trim().parse().unwrap_or(0);
-                            } else if key.eq_ignore_ascii_case("x-adm-token") {
-                                hdr_token = v.trim().to_string();
-                            }
-                        }
-                    }
-                    // Authenticate BEFORE buffering the request body.
-                    if hdr_token.is_empty() || hdr_token != expected_token {
-                        let _ = stream
-                            .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
-                            .await;
-                        return;
-                    }
-                    if content_len > max_body {
-                        let _ = stream
-                            .write_all(
-                                b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\n\r\n",
-                            )
-                            .await;
-                        return;
-                    }
-                    let is_file_transfer = head_is_file_transfer_hint(&buf[..end]);
-                    let body_secs = if is_file_transfer || content_len > 131_072 {
-                        120
-                    } else {
-                        10
-                    };
-                    let body_deadline =
-                        tokio::time::Instant::now() + std::time::Duration::from_secs(body_secs);
-                    let target_len = end + content_len;
-                    while buf.len() < target_len {
-                        let rem = body_deadline
-                            .saturating_duration_since(tokio::time::Instant::now());
-                        if rem.is_zero() {
-                            break;
-                        }
-                        let Ok(Ok(n)) = tokio::time::timeout(rem, stream.read(&mut tmp)).await
-                        else {
-                            break;
-                        };
-                        if n == 0 {
-                            break;
-                        }
-                        let allow = target_len.saturating_sub(buf.len());
-                        buf.extend_from_slice(&tmp[..n.min(allow)]);
-                    }
-                    if buf.len() < target_len {
-                        let _ = stream
-                            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
-                            .await;
-                        return;
-                    }
-                    let body = String::from_utf8_lossy(&buf[end..target_len]).to_string();
-                    // Direct file / folder transfer from another ADM device.
-                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(body.trim()) {
-                        if val.get("kind").and_then(|v| v.as_str()) == Some("files") {
-                            let st = app_req.state::<AppState>();
-                            let settings =
-                                st.engine.storage.get_settings(&st.default_dest).await.ok();
-                            let dest_root = std::path::PathBuf::from(
-                                settings
-                                    .map(|s| s.default_destination)
-                                    .unwrap_or_else(|| st.default_dest.clone()),
-                            );
-                            let mut saved = 0usize;
-                            if let Some(arr) = val.get("files").and_then(|v| v.as_array()) {
-                                for f in arr {
-                                    let rel = f
-                                        .get("relativePath")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("")
-                                        .replace('\\', "/");
-                                    let safe_rel: std::path::PathBuf = rel
-                                        .split('/')
-                                        .filter(|seg| {
-                                            !seg.is_empty() && *seg != "." && *seg != ".."
-                                        })
-                                        .collect();
-                                    if safe_rel.as_os_str().is_empty() {
-                                        continue;
-                                    }
-                                    let parent_rel = safe_rel
-                                        .parent()
-                                        .map(|p| p.to_path_buf())
-                                        .unwrap_or_default();
-                                    let target_dir = if parent_rel.as_os_str().is_empty() {
-                                        dest_root.clone()
-                                    } else {
-                                        dest_root.join(&parent_rel)
-                                    };
-                                    if let Some(b64) =
-                                        f.get("dataBase64").and_then(|v| v.as_str())
-                                    {
-                                        if let Some(bytes) = base64_decode(b64) {
-                                            if tokio::fs::create_dir_all(&target_dir).await.is_ok()
-                                            {
-                                                let file_name = safe_rel
-                                                    .file_name()
-                                                    .and_then(|n| n.to_str())
-                                                    .unwrap_or("file");
-                                                if let Ok(target) =
-                                                    unique_destination_path(&target_dir, file_name)
-                                                {
-                                                    if tokio::fs::write(&target, &bytes).await.is_ok()
-                                                    {
-                                                        saved += 1;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    } else if f
-                                        .get("isDir")
-                                        .and_then(|v| v.as_bool())
-                                        .unwrap_or(false)
-                                    {
-                                        let _ = tokio::fs::create_dir_all(&target_dir).await;
-                                    }
-                                }
-                            }
-                            let _ = app_req.emit("transfer-files-received", saved);
-                            let _ = stream
-                                .write_all(
-                                    format!(
-                                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
-                                        saved.to_string().len(),
-                                        saved
-                                    )
-                                    .as_bytes(),
-                                )
-                                .await;
-                            return;
-                        }
-                    }
-                    if let Ok(payload) = serde_json::from_str::<HandoffPayload>(body.trim()) {
-                        let _ = app_req.emit("handoff-received", payload.clone());
-                        if payload.is_torrent.unwrap_or(false)
-                            || payload
-                                .url
-                                .trim_start()
-                                .to_lowercase()
-                                .starts_with("magnet:")
-                        {
-                            let st = app_req.state::<AppState>();
-                            let _ = add_torrent(app_req.clone(), st, payload.url, None).await;
-                        } else {
-                            let st = app_req.state::<AppState>();
-                            let settings =
-                                st.engine.storage.get_settings(&st.default_dest).await.ok();
-                            let dest = settings
-                                .map(|s| s.default_destination)
-                                .unwrap_or_else(|| st.default_dest.clone());
-                            let _ = create_download(
-                                app_req.clone(),
-                                st,
-                                DownloadRequest {
-                                    url: payload.url,
-                                    filename: payload.filename,
-                                    destination: Some(dest),
-                                    connections: None,
-                                    priority: None,
-                                    headers: payload.headers,
-                                    wifi_only: false,
-                                    source_page: None,
-                                },
-                            )
-                            .await;
-                        }
-                        let _ = stream
-                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-                            .await;
-                    } else {
-                        let _ = stream
-                            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
-                            .await;
-                    }
+                    handle_handoff_connection(app_req, stream, expected_token).await;
                 });
             }
         });
         *state.handoff_task.lock().await = Some(handle);
     }
     get_handoff_status(state).await
+}
+
+async fn handle_handoff_connection(
+    app_req: AppHandle,
+    mut stream: tokio::net::TcpStream,
+    expected_token: String,
+) {
+    use tokio::io::AsyncReadExt as _;
+    let mut buf = Vec::<u8>::with_capacity(8192);
+    let mut tmp = [0u8; 8192];
+    let max_header: usize = 16 * 1024;
+
+    // Phase 1: read only through the end of headers with a short deadline.
+    // Nothing past the header block is buffered before the token is verified.
+    let header_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut header_end: Option<usize> = None;
+    loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = Some(pos + 4);
+            break;
+        }
+        let rem = header_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() || buf.len() >= max_header {
+            break;
+        }
+        let Ok(Ok(n)) = tokio::time::timeout(rem, stream.read(&mut tmp)).await else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    let Some(end) = header_end else {
+        return;
+    };
+    let head = String::from_utf8_lossy(&buf[..end - 4]).to_string();
+    let mut req_line = head.lines().next().unwrap_or("").split_whitespace();
+    let method = req_line.next().unwrap_or("").to_ascii_uppercase();
+    let target = req_line.next().unwrap_or("/").to_string();
+    let (path, query_str) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (target.clone(), String::new()),
+    };
+    if method == "OPTIONS" {
+        http_respond_cors_preflight(&mut stream).await;
+        return;
+    }
+    let mut content_len: usize = 0;
+    let mut hdr_token = String::new();
+    for line in head.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            if key.eq_ignore_ascii_case("content-length") {
+                content_len = v.trim().parse().unwrap_or(0);
+            } else if key.eq_ignore_ascii_case("x-adm-token") {
+                hdr_token = v.trim().to_string();
+            }
+        }
+    }
+    // Authenticate BEFORE buffering or streaming any request body.
+    if hdr_token.is_empty() || hdr_token != expected_token {
+        http_respond(
+            &mut stream,
+            401,
+            "application/json",
+            br#"{"ok":false,"error":"Unauthorized: pairing code mismatch"}"#,
+        )
+        .await;
+        return;
+    }
+    let query = parse_query(&query_str);
+
+    if path == "/adm/ping" {
+        let val = serde_json::json!({
+            "ok": true,
+            "name": device_display_name(),
+            "port": 47832,
+            "version": 2
+        });
+        http_respond_json(&mut stream, 200, &val).await;
+        return;
+    }
+
+    if path == "/adm/upload" {
+        let max_part: u64 = 8 * 1024 * 1024 * 1024;
+        let size = query
+            .get("size")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(content_len as u64);
+        if content_len as u64 > max_part || size > max_part {
+            http_respond_json(
+                &mut stream,
+                413,
+                &serde_json::json!({ "error": "Upload part too large" }),
+            )
+            .await;
+            return;
+        }
+        let leftover = &buf[end..buf.len()];
+        let (status, val) =
+            handle_adm_upload(app_req.clone(), &query, &mut stream, leftover, size).await;
+        http_respond_json(&mut stream, status, &val).await;
+        return;
+    }
+
+    // Buffer JSON bodies (offers, completion, abort, legacy handoff).
+    let max_body: usize = if path == "/handoff" {
+        128 * 1024 * 1024
+    } else if path == "/adm/offer" {
+        32 * 1024 * 1024
+    } else {
+        64 * 1024
+    };
+    if content_len > max_body {
+        http_respond_json(
+            &mut stream,
+            413,
+            &serde_json::json!({ "error": "Request body too large" }),
+        )
+        .await;
+        return;
+    }
+    let body_secs = if path == "/handoff" && content_len > 131_072 {
+        120
+    } else {
+        15
+    };
+    let body_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(body_secs);
+    let target_len = end + content_len;
+    while buf.len() < target_len {
+        let rem = body_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        let Ok(Ok(n)) = tokio::time::timeout(rem, stream.read(&mut tmp)).await else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        let allow = target_len.saturating_sub(buf.len());
+        buf.extend_from_slice(&tmp[..n.min(allow)]);
+    }
+    if buf.len() < target_len {
+        http_respond_json(
+            &mut stream,
+            400,
+            &serde_json::json!({ "error": "Incomplete request body" }),
+        )
+        .await;
+        return;
+    }
+    let body_bytes = &buf[end..target_len];
+
+    if path == "/adm/offer" {
+        let (status, val) = handle_adm_offer(app_req.clone(), body_bytes).await;
+        http_respond_json(&mut stream, status, &val).await;
+        return;
+    }
+    if path == "/adm/complete" {
+        let (status, val) = handle_adm_complete(app_req.clone(), &query).await;
+        http_respond_json(&mut stream, status, &val).await;
+        return;
+    }
+    if path == "/adm/abort" {
+        let (status, val) = handle_adm_abort(app_req.clone(), &query).await;
+        http_respond_json(&mut stream, status, &val).await;
+        return;
+    }
+
+    if path == "/handoff" {
+        let body = String::from_utf8_lossy(body_bytes).to_string();
+        // Legacy base64 JSON file transfer (older ADM builds). New builds use
+        // the streamed /adm/* protocol; kept only for backwards compatibility.
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(body.trim()) {
+            if val.get("kind").and_then(|v| v.as_str()) == Some("files") {
+                let st = app_req.state::<AppState>();
+                let dest_root = PathBuf::from(current_transfer_destination(&st).await);
+                let mut saved = 0usize;
+                if let Some(arr) = val.get("files").and_then(|v| v.as_array()) {
+                    for f in arr {
+                        let rel = f
+                            .get("relativePath")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let Some(safe_rel) = sanitize_transfer_rel_path(rel) else {
+                            continue;
+                        };
+                        let parent_rel = safe_rel
+                            .rsplit_once('/')
+                            .map(|(p, _)| p.to_string())
+                            .unwrap_or_default();
+                        let target_dir = if parent_rel.is_empty() {
+                            dest_root.clone()
+                        } else {
+                            dest_root.join(&parent_rel)
+                        };
+                        if let Some(b64) = f.get("dataBase64").and_then(|v| v.as_str()) {
+                            if let Some(bytes) = base64_decode(b64) {
+                                if tokio::fs::create_dir_all(&target_dir).await.is_ok() {
+                                    let file_name = safe_rel
+                                        .rsplit('/')
+                                        .next()
+                                        .unwrap_or("file")
+                                        .to_string();
+                                    if let Ok(target) =
+                                        create_unique_receive_file(&target_dir, &file_name).await
+                                    {
+                                        if tokio::fs::write(&target, &bytes).await.is_ok() {
+                                            saved += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        } else if f
+                            .get("isDir")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                        {
+                            let _ = tokio::fs::create_dir_all(&target_dir).await;
+                        }
+                    }
+                }
+                let _ = app_req.emit("transfer-files-received", saved);
+                http_respond(
+                    &mut stream,
+                    200,
+                    "text/plain",
+                    saved.to_string().as_bytes(),
+                )
+                .await;
+                return;
+            }
+        }
+        if let Ok(payload) = serde_json::from_str::<HandoffPayload>(body.trim()) {
+            let _ = app_req.emit("handoff-received", payload.clone());
+            if payload.is_torrent.unwrap_or(false)
+                || payload
+                    .url
+                    .trim_start()
+                    .to_lowercase()
+                    .starts_with("magnet:")
+            {
+                let st = app_req.state::<AppState>();
+                let _ = add_torrent(app_req.clone(), st, payload.url, None).await;
+            } else {
+                let st = app_req.state::<AppState>();
+                let dest = current_transfer_destination(&st).await;
+                let _ = create_download(
+                    app_req.clone(),
+                    st,
+                    DownloadRequest {
+                        url: payload.url,
+                        filename: payload.filename,
+                        destination: Some(dest),
+                        connections: None,
+                        priority: None,
+                        headers: payload.headers,
+                        wifi_only: false,
+                        source_page: None,
+                    },
+                )
+                .await;
+            }
+            http_respond(&mut stream, 200, "text/plain", b"ok").await;
+        } else {
+            http_respond_json(
+                &mut stream,
+                400,
+                &serde_json::json!({ "error": "Invalid handoff payload" }),
+            )
+            .await;
+        }
+        return;
+    }
+
+    http_respond_json(
+        &mut stream,
+        404,
+        &serde_json::json!({ "error": "Not found" }),
+    )
+    .await;
 }
 
 #[tauri::command]
@@ -2222,35 +2582,1161 @@ async fn send_to_pc_handoff(
     Ok(())
 }
 
-#[tauri::command]
-async fn transfer_send_offer(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    session_id: String,
-    sender_name: String,
-    files: Vec<TransferFileInfo>,
-    empty_dirs: Vec<String>,
-    total_bytes: u64,
-) -> Result<TransferOffer, String> {
-    let offer = TransferOffer {
-        session_id: session_id.clone(),
-        sender_name: sender_name.clone(),
-        files: files.clone(),
-        empty_dirs: empty_dirs.clone(),
-        total_bytes,
+fn http_reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        204 => "No Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "OK",
+    }
+}
+
+async fn http_respond(
+    stream: &mut tokio::net::TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+) {
+    use tokio::io::AsyncWriteExt as _;
+    let head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: X-ADM-Token, Content-Type\r\n\r\n",
+        status,
+        http_reason(status),
+        content_type,
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes()).await;
+    let _ = stream.write_all(body).await;
+    let _ = stream.shutdown().await;
+}
+
+async fn http_respond_json(
+    stream: &mut tokio::net::TcpStream,
+    status: u16,
+    value: &serde_json::Value,
+) {
+    let body = value.to_string();
+    http_respond(stream, status, "application/json", body.as_bytes()).await;
+}
+
+async fn http_respond_cors_preflight(stream: &mut tokio::net::TcpStream) {
+    use tokio::io::AsyncWriteExt as _;
+    let _ = stream
+        .write_all(
+            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: X-ADM-Token, Content-Type\r\n\r\n",
+        )
+        .await;
+    let _ = stream.shutdown().await;
+}
+
+fn pct_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let h = (bytes[i + 1] as char).to_digit(16);
+                let l = (bytes[i + 2] as char).to_digit(16);
+                if let (Some(h), Some(l)) = (h, l) {
+                    out.push(((h << 4) | l) as u8);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn pct_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.as_bytes() {
+        let c = *b;
+        if c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'~') {
+            out.push(c as char);
+        } else {
+            out.push_str(&format!("%{:02X}", c));
+        }
+    }
+    out
+}
+
+fn parse_query(q: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for pair in q.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        map.insert(pct_decode(k), pct_decode(v));
+    }
+    map
+}
+
+/// Normalizes an untrusted relative path from a transfer offer. Returns a
+/// forward-slash separated path with no `.`/`..`/empty segments, no drive
+/// letters, no NUL bytes. Used by both receiver path lookup and staging.
+fn sanitize_transfer_rel_path(raw: &str) -> Option<String> {
+    let replaced = raw.replace('\\', "/");
+    if replaced.is_empty() || replaced.len() > 1024 || replaced.contains('\0') {
+        return None;
+    }
+    if replaced.starts_with('/') {
+        return None;
+    }
+    let mut segs: Vec<String> = Vec::new();
+    for seg in replaced.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return None;
+        }
+        if seg.contains(':') || seg.contains('*') || seg.contains('?') || seg.contains('"') || seg.contains('<') || seg.contains('>') || seg.contains('|') {
+            return None;
+        }
+        // Windows trims trailing dots/spaces; reject to avoid alias tricks.
+        if seg.ends_with('.') || seg.ends_with(' ') || seg.starts_with(' ') {
+            return None;
+        }
+        if seg.len() > 200 {
+            return None;
+        }
+        segs.push(seg.to_string());
+    }
+    if segs.is_empty() {
+        return None;
+    }
+    Some(segs.join("/"))
+}
+
+fn split_transfer_ranges(total: u64, parts: usize) -> Vec<(u64, u64)> {
+    let n = parts.max(1) as u64;
+    if total == 0 {
+        return vec![(0, 0)];
+    }
+    let n = n.min(total);
+    let base = total / n;
+    let rem = total % n;
+    let mut out = Vec::with_capacity(n as usize);
+    let mut offset = 0u64;
+    for i in 0..n {
+        let len = base + if i < rem { 1 } else { 0 };
+        out.push((offset, len));
+        offset += len;
+    }
+    out
+}
+
+async fn current_transfer_destination(state: &AppState) -> String {
+    let settings = state
+        .engine
+        .storage
+        .get_settings(&state.default_dest)
+        .await
+        .ok();
+    let preferred = settings
+        .as_ref()
+        .map(|s| s.transfer_destination.trim().to_string())
+        .unwrap_or_default();
+    if !preferred.is_empty() {
+        return preferred;
+    }
+    settings
+        .map(|s| s.default_destination)
+        .unwrap_or_else(|| state.default_dest.clone())
+}
+
+fn compute_folders_total(files: &[TransferFileInfo], empty_dirs: &[String]) -> usize {
+    let mut dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for f in files {
+        let mut cur = f.relative_path.as_str();
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            if !dirs.insert(parent.to_string()) {
+                break;
+            }
+            cur = parent;
+        }
+    }
+    for d in empty_dirs {
+        let mut cur = d.as_str();
+        loop {
+            dirs.insert(cur.to_string());
+            match cur.rsplit_once('/') {
+                Some((parent, _)) => cur = parent,
+                None => break,
+            }
+        }
+    }
+    dirs.len()
+}
+
+async fn create_unique_receive_file(dir: &Path, filename: &str) -> Result<PathBuf, String> {
+    let safe_name: String = filename
+        .chars()
+        .map(|c| if matches!(c, '/' | '\\' | ':' | '\0') { '_' } else { c })
+        .collect();
+    let base = safe_destination_path(dir, &safe_name).map_err(|e| e.to_string())?;
+    let stem = base
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file")
+        .to_string();
+    let ext = base
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|e| format!(".{e}"))
+        .unwrap_or_default();
+    for idx in 0..5000u32 {
+        let candidate = if idx == 0 {
+            base.clone()
+        } else {
+            dir.join(format!("{stem} ({idx}){ext}"))
+        };
+        match tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+            .await
+        {
+            Ok(_) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "Cannot create '{}': {e}",
+                    candidate.file_name().and_then(|n| n.to_str()).unwrap_or("file")
+                ))
+            }
+        }
+    }
+    Err("Could not allocate a unique filename at destination".into())
+}
+
+async fn prepare_receive_session(
+    state: &AppState,
+    offer: &TransferOffer,
+    dest: &str,
+) -> Result<ActiveReceiveSession, String> {
+    let is_saf = dest.starts_with("content://");
+    let (stage_root, export_tree_uri, direct_root) = if is_saf {
+        let stage = state.data_dir.join("transfer_stage").join(&offer.session_id);
+        let _ = tokio::fs::remove_dir_all(&stage).await;
+        tokio::fs::create_dir_all(&stage)
+            .await
+            .map_err(|e| format!("Cannot prepare staging folder: {e}"))?;
+        (stage, Some(dest.to_string()), None)
+    } else {
+        let root = PathBuf::from(dest);
+        if !root.exists() {
+            tokio::fs::create_dir_all(&root)
+                .await
+                .map_err(|e| format!("Cannot create destination folder: {e}"))?;
+        }
+        if !root.is_dir() {
+            return Err("Destination is not a folder".into());
+        }
+        let stage = state.data_dir.join("transfer_stage").join(&offer.session_id);
+        (stage, None, Some(root))
     };
-    let mut sessions = state.pending_transfer_sessions.lock().await;
-    sessions.insert(session_id.clone(), PendingTransferSession {
-        session_id: session_id.clone(),
-        sender_name: sender_name.clone(),
+
+    let mut targets: HashMap<String, PathBuf> = HashMap::new();
+    let mut created_files: Vec<PathBuf> = Vec::new();
+    let mut file_sizes: HashMap<String, u64> = HashMap::new();
+    let mut bytes_by_file: HashMap<String, u64> = HashMap::new();
+
+    let prepare_result: Result<(), String> = async {
+        for f in &offer.files {
+            let rel = sanitize_transfer_rel_path(&f.relative_path)
+                .ok_or_else(|| format!("Unsafe path in transfer: {}", f.relative_path))?;
+            let (parent_rel, file_name) = match rel.rsplit_once('/') {
+                Some((p, n)) => (Some(p.to_string()), n.to_string()),
+                None => (None, rel.clone()),
+            };
+            let target = if let Some(root) = &direct_root {
+                let dir = match &parent_rel {
+                    Some(p) => root.join(p),
+                    None => root.clone(),
+                };
+                tokio::fs::create_dir_all(&dir)
+                    .await
+                    .map_err(|e| format!("Cannot create folder '{p}': {e}", p = parent_rel.as_deref().unwrap_or("")))?;
+                create_unique_receive_file(&dir, &file_name).await?
+            } else {
+                let staged = match &parent_rel {
+                    Some(p) => stage_root.join(p).join(&file_name),
+                    None => stage_root.join(&file_name),
+                };
+                if let Some(parent) = staged.parent() {
+                    tokio::fs::create_dir_all(parent)
+                        .await
+                        .map_err(|e| format!("Cannot create staging folder: {e}"))?;
+                }
+                tokio::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&staged)
+                    .await
+                    .map_err(|e| format!("Cannot create staging file: {e}"))?;
+                staged
+            };
+            targets.insert(rel.clone(), target.clone());
+            created_files.push(target);
+            file_sizes.insert(rel.clone(), f.size_bytes);
+            bytes_by_file.insert(rel, 0);
+        }
+        for d in &offer.empty_dirs {
+            let rel = sanitize_transfer_rel_path(d)
+                .ok_or_else(|| format!("Unsafe folder in transfer: {d}"))?;
+            let dir = if let Some(root) = &direct_root {
+                root.join(&rel)
+            } else {
+                stage_root.join(&rel)
+            };
+            tokio::fs::create_dir_all(&dir)
+                .await
+                .map_err(|e| format!("Cannot create folder: {e}"))?;
+        }
+        Ok(())
+    }
+    .await;
+
+    if let Err(e) = prepare_result {
+        if is_saf {
+            let _ = tokio::fs::remove_dir_all(&stage_root).await;
+        } else {
+            for p in &created_files {
+                let _ = tokio::fs::remove_file(p).await;
+            }
+        }
+        return Err(e);
+    }
+
+    let folders_total = compute_folders_total(&offer.files, &offer.empty_dirs);
+    let total_bytes = offer.files.iter().map(|f| f.size_bytes).sum();
+    let now = std::time::Instant::now();
+    Ok(ActiveReceiveSession {
+        session_id: offer.session_id.clone(),
+        sender_name: offer.sender_name.clone(),
+        mode: offer.mode.clone(),
+        dest_display: dest.to_string(),
+        stage_root,
+        export_tree_uri,
+        files: offer.files.clone(),
+        folders_total,
+        total_bytes,
+        file_sizes,
+        targets: std::sync::Mutex::new(targets),
+        created_files: std::sync::Mutex::new(created_files),
+        bytes_by_file: std::sync::Mutex::new(bytes_by_file),
+        uploaded_files: std::sync::Mutex::new(std::collections::HashSet::new()),
+        started_at: now,
+        last_emit: std::sync::Mutex::new(now - std::time::Duration::from_secs(1)),
+        speed_state: std::sync::Mutex::new((now, 0, 0)),
+        completed: std::sync::atomic::AtomicBool::new(false),
+        saf_import: std::sync::Mutex::new(None),
+        _guard: TransferActiveGuard::new(&ACTIVE_RECEIVE_TRANSFERS),
+    })
+}
+
+fn build_receive_progress(
+    sess: &ActiveReceiveSession,
+    status: &str,
+    error: Option<String>,
+    current_path: Option<&str>,
+) -> TransferUiProgress {
+    let bytes_done: u64 = {
+        let map = sess.bytes_by_file.lock().unwrap();
+        map.values().copied().sum()
+    };
+    let now = std::time::Instant::now();
+    let mut speed = 0u64;
+    if status == "transferring" {
+        let mut guard = sess.speed_state.lock().unwrap();
+        let (last_t, last_bytes, last_speed) = *guard;
+        speed = last_speed;
+        if now.duration_since(last_t).as_secs_f64() >= 0.4 {
+            let dt = now.duration_since(last_t).as_secs_f64().max(0.001);
+            let inst = if bytes_done >= last_bytes {
+                ((bytes_done - last_bytes) as f64 / dt) as u64
+            } else {
+                0
+            };
+            speed = if last_speed == 0 {
+                inst
+            } else {
+                (last_speed * 2 + inst) / 3
+            };
+            *guard = (now, bytes_done, speed);
+        }
+    }
+    let files_total = sess.files.len();
+    let (file_index, file_name, file_bytes_done, file_size) = if let Some(p) = current_path {
+        let idx = sess
+            .files
+            .iter()
+            .position(|f| f.relative_path == p)
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let done = sess
+            .bytes_by_file
+            .lock()
+            .unwrap()
+            .get(p)
+            .copied()
+            .unwrap_or(0);
+        let size = sess.file_sizes.get(p).copied().unwrap_or(0);
+        let name = p.rsplit('/').next().unwrap_or(p).to_string();
+        (idx, name, done, size)
+    } else if status == "completed" {
+        (files_total, String::new(), 0, 0)
+    } else {
+        (0, String::new(), 0, 0)
+    };
+    TransferUiProgress {
+        direction: "receive".to_string(),
+        session_id: sess.session_id.clone(),
+        peer_name: sess.sender_name.clone(),
+        mode: sess.mode.clone(),
+        status: status.to_string(),
+        error,
+        destination: Some(sess.dest_display.clone()),
+        files_total,
+        folders_total: sess.folders_total,
+        total_bytes: sess.total_bytes.max(bytes_done),
+        bytes_done,
+        file_index,
+        file_count: files_total,
+        file_name,
+        file_bytes_done,
+        file_size,
+        speed_bps: speed,
+    }
+}
+
+fn emit_receive_progress(
+    app: &AppHandle,
+    sess: &ActiveReceiveSession,
+    status: &str,
+    error: Option<String>,
+    current_path: Option<&str>,
+) {
+    let progress = build_receive_progress(sess, status, error, current_path);
+    let _ = app.emit("transfer-receive-progress", progress);
+}
+
+fn bump_receive_bytes(sess: &ActiveReceiveSession, path: &str, n: u64) {
+    if n == 0 {
+        return;
+    }
+    let mut map = sess.bytes_by_file.lock().unwrap();
+    let entry = map.entry(path.to_string()).or_insert(0);
+    *entry = entry.saturating_add(n);
+}
+
+fn maybe_emit_receive_progress(app: &AppHandle, sess: &ActiveReceiveSession, path: &str) {
+    let should_emit = {
+        let mut last = sess.last_emit.lock().unwrap();
+        let now = std::time::Instant::now();
+        if now.duration_since(*last).as_millis() >= 120 {
+            *last = now;
+            true
+        } else {
+            false
+        }
+    };
+    if should_emit {
+        emit_receive_progress(app, sess, "transferring", None, Some(path));
+    }
+}
+
+async fn handle_adm_offer(app: AppHandle, body: &[u8]) -> (u16, serde_json::Value) {
+    let parsed: TransferOffer = match serde_json::from_slice(body) {
+        Ok(o) => o,
+        Err(e) => {
+            return (
+                400,
+                serde_json::json!({ "accepted": false, "error": format!("Invalid transfer offer: {e}") }),
+            )
+        }
+    };
+    if parsed.session_id.is_empty()
+        || parsed.session_id.len() > 80
+        || !parsed
+            .session_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return (
+            400,
+            serde_json::json!({ "accepted": false, "error": "Invalid transfer session id" }),
+        );
+    }
+    if parsed.files.is_empty() {
+        return (
+            400,
+            serde_json::json!({ "accepted": false, "error": "Transfer contains no files" }),
+        );
+    }
+    if parsed.files.len() > TRANSFER_MAX_OFFER_FILES {
+        return (
+            413,
+            serde_json::json!({ "accepted": false, "error": format!("Too many files (limit {TRANSFER_MAX_OFFER_FILES})") }),
+        );
+    }
+    let mut files: Vec<TransferFileInfo> = Vec::with_capacity(parsed.files.len());
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for f in &parsed.files {
+        let Some(rel) = sanitize_transfer_rel_path(&f.relative_path) else {
+            return (
+                400,
+                serde_json::json!({ "accepted": false, "error": format!("Unsafe file path in transfer: {}", f.relative_path) }),
+            );
+        };
+        if !seen.insert(rel.clone()) {
+            continue;
+        }
+        files.push(TransferFileInfo {
+            relative_path: rel,
+            size_bytes: f.size_bytes,
+            is_empty_dir: false,
+        });
+    }
+    let mut empty_dirs: Vec<String> = Vec::new();
+    for d in &parsed.empty_dirs {
+        if let Some(rel) = sanitize_transfer_rel_path(d) {
+            if !empty_dirs.contains(&rel) {
+                empty_dirs.push(rel);
+            }
+        }
+    }
+    let mode = match parsed.mode.as_str() {
+        "single" | "multiple" | "folder" => parsed.mode.clone(),
+        _ => "multiple".to_string(),
+    };
+    let total_bytes: u64 = files.iter().map(|f| f.size_bytes).sum();
+    let sender_name = {
+        let t = parsed.sender_name.trim();
+        if t.is_empty() {
+            "ADM Device".to_string()
+        } else {
+            t.chars().take(64).collect()
+        }
+    };
+    let offer = TransferOffer {
+        session_id: parsed.session_id.clone(),
+        sender_name,
         files,
         empty_dirs,
         total_bytes,
-        destination_path: None,
-        started_at: std::time::Instant::now(),
-    });
-    let _ = app.emit("transfer-offer-sent", &offer);
-    Ok(offer)
+        mode,
+    };
+    let st = app.state::<AppState>();
+    let receiver_name = device_display_name();
+    let (tx, rx) = tokio::sync::oneshot::channel::<TransferDecision>();
+    {
+        let mut pending = st.pending_transfer_sessions.lock().await;
+        // Only one pending offer at a time: decline older ones so the UI is not flooded.
+        let old_ids: Vec<String> = pending.keys().cloned().collect();
+        for id in old_ids {
+            if id != offer.session_id {
+                if let Some(mut old) = pending.remove(&id) {
+                    if let Some(tx_old) = old.decision.take() {
+                        let _ = tx_old.send(TransferDecision {
+                            accepted: false,
+                            destination_path: None,
+                            error: Some("Superseded by another incoming transfer".into()),
+                        });
+                    }
+                }
+            }
+        }
+        pending.insert(
+            offer.session_id.clone(),
+            PendingTransferSession {
+                session_id: offer.session_id.clone(),
+                sender_name: offer.sender_name.clone(),
+                mode: offer.mode.clone(),
+                files: offer.files.clone(),
+                empty_dirs: offer.empty_dirs.clone(),
+                total_bytes: offer.total_bytes,
+                started_at: std::time::Instant::now(),
+                decision: Some(tx),
+            },
+        );
+    }
+    let mut payload = serde_json::to_value(&offer).unwrap_or_default();
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("receiverName".into(), serde_json::json!(receiver_name));
+        obj.insert(
+            "receiverDefaultDestination".into(),
+            serde_json::json!(current_transfer_destination(&st).await),
+        );
+    }
+    let _ = app.emit("transfer-offer-received", payload);
+
+    let decision = tokio::time::timeout(std::time::Duration::from_secs(120), rx).await;
+    match decision {
+        Ok(Ok(d)) if d.accepted => {
+            let dest = d.destination_path.unwrap_or_default();
+            match prepare_receive_session(&st, &offer, &dest).await {
+                Ok(session) => {
+                    let sid = offer.session_id.clone();
+                    let dest_display = session.dest_display.clone();
+                    {
+                        let mut active = st.active_transfer_sessions.lock().await;
+                        active.insert(sid.clone(), Arc::new(session));
+                    }
+                    #[cfg(target_os = "android")]
+                    start_android_foreground_service();
+                    let active = st.active_transfer_sessions.lock().await;
+                    if let Some(sess) = active.get(&sid) {
+                        emit_receive_progress(&app, sess, "transferring", None, None);
+                    }
+                    (
+                        200,
+                        serde_json::json!({
+                            "sessionId": sid,
+                            "accepted": true,
+                            "destinationPath": dest_display,
+                            "receiverName": receiver_name
+                        }),
+                    )
+                }
+                Err(e) => (
+                    200,
+                    serde_json::json!({
+                        "sessionId": offer.session_id,
+                        "accepted": false,
+                        "receiverName": receiver_name,
+                        "error": format!("Receiver could not prepare destination: {e}")
+                    }),
+                ),
+            }
+        }
+        Ok(Ok(d)) => {
+            st.pending_transfer_sessions
+                .lock()
+                .await
+                .remove(&offer.session_id);
+            (
+                200,
+                serde_json::json!({
+                    "sessionId": offer.session_id,
+                    "accepted": false,
+                    "receiverName": receiver_name,
+                    "error": d.error.unwrap_or_else(|| "Declined by receiver".to_string())
+                }),
+            )
+        }
+        _ => {
+            st.pending_transfer_sessions
+                .lock()
+                .await
+                .remove(&offer.session_id);
+            (
+                200,
+                serde_json::json!({
+                    "sessionId": offer.session_id,
+                    "accepted": false,
+                    "receiverName": receiver_name,
+                    "error": "No response from receiver (timed out after 2 minutes)"
+                }),
+            )
+        }
+    }
+}
+
+async fn handle_adm_upload(
+    app: AppHandle,
+    query: &HashMap<String, String>,
+    stream: &mut tokio::net::TcpStream,
+    leftover: &[u8],
+    size: u64,
+) -> (u16, serde_json::Value) {
+    use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _, AsyncWriteExt as _};
+    let sid = query.get("session").cloned().unwrap_or_default();
+    let rel = query.get("path").cloned().unwrap_or_default();
+    let offset: u64 = query
+        .get("offset")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let st = app.state::<AppState>();
+    let sess = {
+        let active = st.active_transfer_sessions.lock().await;
+        active.get(&sid).cloned()
+    };
+    let Some(sess) = sess else {
+        return (
+            404,
+            serde_json::json!({ "error": "Transfer session not found or already finished" }),
+        );
+    };
+    let target = {
+        let targets = sess.targets.lock().unwrap();
+        targets.get(&rel).cloned()
+    };
+    let Some(target) = target else {
+        return (
+            400,
+            serde_json::json!({ "error": "File was not part of the accepted transfer" }),
+        );
+    };
+    let mut file = match tokio::fs::OpenOptions::new().write(true).open(&target).await {
+        Ok(f) => f,
+        Err(e) => {
+            return (
+                500,
+                serde_json::json!({ "error": format!("Cannot open destination file: {e}") }),
+            )
+        }
+    };
+    if let Err(e) = file.seek(std::io::SeekFrom::Start(offset)).await {
+        return (
+            500,
+            serde_json::json!({ "error": format!("Cannot seek destination file: {e}") }),
+        );
+    }
+    let mut remaining = size;
+    let mut buf = vec![0u8; 64 * 1024];
+    if !leftover.is_empty() && remaining > 0 {
+        let take = (leftover.len() as u64).min(remaining) as usize;
+        if let Err(e) = file.write_all(&leftover[..take]).await {
+            return (
+                500,
+                serde_json::json!({ "error": format!("Write failed: {e}") }),
+            );
+        }
+        bump_receive_bytes(&sess, &rel, take as u64);
+        maybe_emit_receive_progress(&app, &sess, &rel);
+        remaining -= take as u64;
+    }
+    while remaining > 0 {
+        let want = remaining.min(buf.len() as u64) as usize;
+        let n = match stream.read(&mut buf[..want]).await {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => {
+                return (
+                    400,
+                    serde_json::json!({ "error": format!("Upload stream error: {e}") }),
+                )
+            }
+        };
+        if let Err(e) = file.write_all(&buf[..n]).await {
+            return (
+                500,
+                serde_json::json!({ "error": format!("Write failed: {e}") }),
+            );
+        }
+        bump_receive_bytes(&sess, &rel, n as u64);
+        maybe_emit_receive_progress(&app, &sess, &rel);
+        remaining -= n as u64;
+    }
+    if remaining > 0 {
+        return (
+            400,
+            serde_json::json!({ "error": format!("Upload interrupted: {remaining} bytes missing") }),
+        );
+    }
+    if let Err(e) = file.flush().await {
+        return (
+            500,
+            serde_json::json!({ "error": format!("Flush failed: {e}") }),
+        );
+    }
+    let expected = sess.file_sizes.get(&rel).copied().unwrap_or(0);
+    let received = sess
+        .bytes_by_file
+        .lock()
+        .unwrap()
+        .get(&rel)
+        .copied()
+        .unwrap_or(0);
+    if received >= expected {
+        sess.uploaded_files.lock().unwrap().insert(rel.clone());
+    }
+    emit_receive_progress(&app, &sess, "transferring", None, Some(&rel));
+    (200, serde_json::json!({ "ok": true }))
+}
+
+async fn cleanup_receive_session(sess: &ActiveReceiveSession) {
+    if sess.export_tree_uri.is_some() {
+        let _ = tokio::fs::remove_dir_all(&sess.stage_root).await;
+    } else {
+        let files: Vec<PathBuf> = sess.created_files.lock().unwrap().clone();
+        for p in files {
+            let _ = tokio::fs::remove_file(p).await;
+        }
+    }
+}
+
+async fn handle_adm_complete(app: AppHandle, query: &HashMap<String, String>) -> (u16, serde_json::Value) {
+    let sid = query.get("session").cloned().unwrap_or_default();
+    let st = app.state::<AppState>();
+    let sess = {
+        let active = st.active_transfer_sessions.lock().await;
+        active.get(&sid).cloned()
+    };
+    let Some(sess) = sess else {
+        return (
+            404,
+            serde_json::json!({ "error": "Transfer session not found or already finished" }),
+        );
+    };
+    let uploaded = sess.uploaded_files.lock().unwrap().len();
+    if uploaded < sess.files.len() {
+        return (
+            409,
+            serde_json::json!({ "error": format!("Transfer incomplete: {uploaded} of {} files received", sess.files.len()) }),
+        );
+    }
+    if let Some(tree_uri) = sess.export_tree_uri.clone() {
+        emit_receive_progress(&app, &sess, "importing", None, None);
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<usize, String>>();
+        *sess.saf_import.lock().unwrap() = Some(tx);
+        let _ = app.emit(
+            "transfer-saf-import-request",
+            serde_json::json!({
+                "sessionId": sid,
+                "treeUri": tree_uri,
+                "stageRoot": sess.stage_root.to_string_lossy(),
+            }),
+        );
+        let import_result = tokio::time::timeout(std::time::Duration::from_secs(1800), rx).await;
+        match import_result {
+            Ok(Ok(Ok(count))) => {
+                let _ = tokio::fs::remove_dir_all(&sess.stage_root).await;
+                let saved = count.max(sess.files.len());
+                let dest_display = sess.dest_display.clone();
+                sess.completed.store(true, std::sync::atomic::Ordering::SeqCst);
+                {
+                    let mut active = st.active_transfer_sessions.lock().await;
+                    active.remove(&sid);
+                }
+                emit_receive_progress(&app, &sess, "completed", None, None);
+                let _ = app.emit("transfer-files-received", saved);
+                return (
+                    200,
+                    serde_json::json!({ "destinationPath": dest_display, "savedFiles": saved }),
+                );
+            }
+            Ok(Ok(Err(e))) => {
+                cleanup_receive_session(&sess).await;
+                {
+                    let mut active = st.active_transfer_sessions.lock().await;
+                    active.remove(&sid);
+                }
+                emit_receive_progress(&app, &sess, "failed", Some(e.clone()), None);
+                return (500, serde_json::json!({ "error": e }));
+            }
+            _ => {
+                cleanup_receive_session(&sess).await;
+                {
+                    let mut active = st.active_transfer_sessions.lock().await;
+                    active.remove(&sid);
+                }
+                let e = "Timed out saving files to the selected folder".to_string();
+                emit_receive_progress(&app, &sess, "failed", Some(e.clone()), None);
+                return (500, serde_json::json!({ "error": e }));
+            }
+        }
+    }
+    let saved = sess.files.len();
+    let dest_display = sess.dest_display.clone();
+    sess.completed.store(true, std::sync::atomic::Ordering::SeqCst);
+    {
+        let mut active = st.active_transfer_sessions.lock().await;
+        active.remove(&sid);
+    }
+    emit_receive_progress(&app, &sess, "completed", None, None);
+    let _ = app.emit("transfer-files-received", saved);
+    (
+        200,
+        serde_json::json!({ "destinationPath": dest_display, "savedFiles": saved }),
+    )
+}
+
+async fn handle_adm_abort(app: AppHandle, query: &HashMap<String, String>) -> (u16, serde_json::Value) {
+    let sid = query.get("session").cloned().unwrap_or_default();
+    let reason = query
+        .get("reason")
+        .cloned()
+        .unwrap_or_else(|| "Transfer cancelled by sender".to_string());
+    let st = app.state::<AppState>();
+    // Cancel a pending (not yet accepted) offer too.
+    if let Some(mut pending) = st.pending_transfer_sessions.lock().await.remove(&sid) {
+        if let Some(tx) = pending.decision.take() {
+            let _ = tx.send(TransferDecision {
+                accepted: false,
+                destination_path: None,
+                error: Some(reason.clone()),
+            });
+        }
+    }
+    let sess = {
+        let mut active = st.active_transfer_sessions.lock().await;
+        active.remove(&sid)
+    };
+    if let Some(sess) = sess {
+        cleanup_receive_session(&sess).await;
+        emit_receive_progress(&app, &sess, "failed", Some(reason), None);
+    }
+    (200, serde_json::json!({ "ok": true }))
+}
+
+async fn await_cancel_or<F: std::future::Future>(
+    cancel: &Arc<std::sync::atomic::AtomicBool>,
+    fut: F,
+) -> Result<F::Output, String> {
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            out = &mut fut => return Ok(out),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err("Transfer cancelled".into());
+                }
+            }
+        }
+    }
+}
+
+fn spawn_stream_upload(
+    client: reqwest::Client,
+    url: String,
+    token: String,
+    content_len: u64,
+    rx: tokio::sync::mpsc::Receiver<Result<bytes::Bytes, std::io::Error>>,
+) -> tauri::async_runtime::JoinHandle<Result<(), String>> {
+    tauri::async_runtime::spawn(async move {
+        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        let body = reqwest::Body::wrap_stream(stream);
+        let resp = client
+            .post(&url)
+            .header("X-ADM-Token", token)
+            .header("Content-Type", "application/octet-stream")
+            .header("Content-Length", content_len.to_string())
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| format!("Upload failed: {e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            let short: String = text.chars().take(200).collect();
+            return Err(format!(
+                "Receiver rejected upload (HTTP {}): {}",
+                status.as_u16(),
+                short
+            ));
+        }
+        Ok(())
+    })
+}
+
+fn normalize_transfer_target(host: &str, port: Option<u16>) -> Result<(String, u16), String> {
+    let mut h = host.trim().trim_end_matches('/').to_string();
+    for prefix in ["http://", "https://"] {
+        if let Some(rest) = h.strip_prefix(prefix) {
+            h = rest.to_string();
+        }
+    }
+    if let Some((before, _)) = h.split_once('/') {
+        h = before.to_string();
+    }
+    if h.is_empty() {
+        return Err("Enter the other device's IP address first".into());
+    }
+    let mut p = port.unwrap_or(47832);
+    if let Some(rest) = h.strip_prefix('[') {
+        if let Some((inner, after)) = rest.split_once(']') {
+            if let Some(port_str) = after.strip_prefix(':') {
+                if let Ok(v) = port_str.parse::<u16>() {
+                    p = v;
+                }
+            }
+            h = inner.to_string();
+        }
+    } else if h.matches(':').count() == 1 {
+        if let Some((ip, port_str)) = h.rsplit_once(':') {
+            if let Ok(v) = port_str.parse::<u16>() {
+                p = v;
+                h = ip.to_string();
+            }
+        }
+    }
+    if p == 0 {
+        p = 47832;
+    }
+    Ok((h, p))
+}
+
+fn transfer_base_url(host: &str, port: Option<u16>) -> Result<(String, String, u16), String> {
+    let (h, p) = normalize_transfer_target(host, port)?;
+    let url_host = if h.contains(':') && !h.starts_with('[') {
+        format!("[{h}]")
+    } else {
+        h.clone()
+    };
+    Ok((format!("http://{url_host}:{p}"), h, p))
+}
+
+#[tauri::command]
+async fn transfer_ping(host: String, token: String, port: Option<u16>) -> Result<TransferPingResult, String> {
+    let (base, _, p) = match transfer_base_url(&host, port) {
+        Ok(v) => v,
+        Err(e) => {
+            return Ok(TransferPingResult {
+                online: false,
+                authorized: false,
+                device_name: None,
+                error: Some(e),
+                port: port.unwrap_or(47832),
+            })
+        }
+    };
+    let client = match reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_millis(1800))
+        .timeout(std::time::Duration::from_millis(2600))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return Ok(TransferPingResult {
+                online: false,
+                authorized: false,
+                device_name: None,
+                error: Some(e.to_string()),
+                port: p,
+            })
+        }
+    };
+    match client
+        .get(format!("{base}/adm/ping"))
+        .header("X-ADM-Token", token.trim())
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let status = resp.status();
+            if status.as_u16() == 401 {
+                return Ok(TransferPingResult {
+                    online: true,
+                    authorized: false,
+                    device_name: None,
+                    error: Some("Online, but the pairing code does not match".into()),
+                    port: p,
+                });
+            }
+            if !status.is_success() {
+                return Ok(TransferPingResult {
+                    online: true,
+                    authorized: false,
+                    device_name: None,
+                    error: Some(format!("Unexpected reply (HTTP {})", status.as_u16())),
+                    port: p,
+                });
+            }
+            let text = resp.text().await.unwrap_or_default();
+            let val: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+            let name = val
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            Ok(TransferPingResult {
+                online: true,
+                authorized: true,
+                device_name: name,
+                error: None,
+                port: p,
+            })
+        }
+        Err(e) => {
+            let msg = if e.is_timeout() {
+                "Device did not respond (offline or wrong IP)".to_string()
+            } else if e.is_connect() {
+                "No Device Transfer receiver reachable at this address".to_string()
+            } else {
+                format!("Connection failed: {e}")
+            };
+            Ok(TransferPingResult {
+                online: false,
+                authorized: false,
+                device_name: None,
+                error: Some(msg),
+                port: p,
+            })
+        }
+    }
+}
+
+#[tauri::command]
+async fn respond_transfer_offer(
+    state: State<'_, AppState>,
+    session_id: String,
+    accept: bool,
+    destination: Option<String>,
+) -> Result<(), String> {
+    let pending = state.pending_transfer_sessions.lock().await.remove(&session_id);
+    let Some(mut session) = pending else {
+        return Err("Transfer request is no longer pending".into());
+    };
+    if !accept {
+        if let Some(tx) = session.decision.take() {
+            let _ = tx.send(TransferDecision {
+                accepted: false,
+                destination_path: None,
+                error: Some("Declined by receiver".into()),
+            });
+        }
+        return Ok(());
+    }
+    let mut dest = destination.unwrap_or_default().trim().to_string();
+    if dest.is_empty() {
+        dest = current_transfer_destination(&state).await;
+    }
+    if dest.is_empty() {
+        return Err("Choose a destination folder before accepting".into());
+    }
+    if !dest.starts_with("content://") {
+        let p = PathBuf::from(&dest);
+        if !p.exists() {
+            if let Err(e) = tokio::fs::create_dir_all(&p).await {
+                return Err(format!("Cannot create destination folder '{dest}': {e}"));
+            }
+        }
+        if !p.is_dir() {
+            return Err(format!("Destination '{dest}' is not a folder"));
+        }
+    }
+    if let Some(tx) = session.decision.take() {
+        let _ = tx.send(TransferDecision {
+            accepted: true,
+            destination_path: Some(dest),
+            error: None,
+        });
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -2259,42 +3745,103 @@ async fn transfer_accept(
     session_id: String,
     destination_path: String,
 ) -> Result<TransferResponse, String> {
-    let mut sessions = state.pending_transfer_sessions.lock().await;
-    if let Some(session) = sessions.get_mut(&session_id) {
-        session.destination_path = Some(destination_path.clone());
-        let response = TransferResponse {
-            session_id: session_id.clone(),
-            accepted: true,
-            destination_path: Some(destination_path),
-        };
-        Ok(response)
-    } else {
-        Err("Transfer session not found".to_string())
-    }
-}
-
-#[tauri::command]
-async fn transfer_decline(
-    state: State<'_, AppState>,
-    session_id: String,
-) -> Result<TransferResponse, String> {
-    let mut sessions = state.pending_transfer_sessions.lock().await;
-    sessions.remove(&session_id);
+    respond_transfer_offer(state, session_id.clone(), true, Some(destination_path.clone())).await?;
     Ok(TransferResponse {
         session_id,
-        accepted: false,
-        destination_path: None,
+        accepted: true,
+        destination_path: Some(destination_path),
+        receiver_name: Some(device_display_name()),
+        error: None,
     })
 }
 
 #[tauri::command]
-async fn transfer_cancel(
+async fn transfer_decline(state: State<'_, AppState>, session_id: String) -> Result<TransferResponse, String> {
+    respond_transfer_offer(state, session_id.clone(), false, None).await?;
+    Ok(TransferResponse {
+        session_id,
+        accepted: false,
+        destination_path: None,
+        receiver_name: Some(device_display_name()),
+        error: None,
+    })
+}
+
+#[tauri::command]
+async fn transfer_saf_import_done(
     state: State<'_, AppState>,
     session_id: String,
+    ok: bool,
+    count: Option<usize>,
+    error: Option<String>,
 ) -> Result<(), String> {
-    let mut sessions = state.pending_transfer_sessions.lock().await;
-    sessions.remove(&session_id);
+    let sess = {
+        let active = state.active_transfer_sessions.lock().await;
+        active.get(&session_id).cloned()
+    };
+    let Some(sess) = sess else {
+        return Ok(());
+    };
+    let tx = sess.saf_import.lock().unwrap().take();
+    if let Some(tx) = tx {
+        if ok {
+            let _ = tx.send(Ok(count.unwrap_or(0)));
+        } else {
+            let _ = tx.send(Err(error.unwrap_or_else(|| "Could not save files to the selected folder".into())));
+        }
+    }
     Ok(())
+}
+
+fn emit_send_progress(app: &AppHandle, progress: &TransferUiProgress) {
+    let _ = app.emit("transfer-send-progress", progress);
+}
+
+async fn abort_send_session(app: &AppHandle, state: &AppState, session_id: &str) -> Result<(), String> {
+    let meta = state.send_sessions.lock().await.remove(session_id);
+    let upload = state.send_uploads.lock().await.remove(session_id);
+    if let Some(mut upload) = upload {
+        upload.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        for mut slot in upload.parts.drain(..) {
+            slot.sender.take();
+            if let Some(t) = slot.producer.take() {
+                t.abort();
+            }
+            if let Some(t) = slot.task.take() {
+                t.abort();
+            }
+        }
+    }
+    let _ = app;
+    if let Some(meta) = meta {
+        meta.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(client) = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_millis(1500))
+            .timeout(std::time::Duration::from_secs(3))
+            .build()
+        {
+            let _ = client
+                .post(format!(
+                    "{}/adm/abort?session={}",
+                    meta.target_host,
+                    pct_encode(session_id)
+                ))
+                .header("X-ADM-Token", meta.token)
+                .send()
+                .await;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn transfer_cancel(app: AppHandle, state: State<'_, AppState>, session_id: String) -> Result<(), String> {
+    abort_send_session(&app, &state, &session_id).await
+}
+
+#[tauri::command]
+async fn transfer_abort(app: AppHandle, state: State<'_, AppState>, session_id: String) -> Result<(), String> {
+    abort_send_session(&app, &state, &session_id).await
 }
 
 #[tauri::command]
@@ -2302,18 +3849,982 @@ async fn transfer_status(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<TransferProgressUpdate, String> {
-    let sessions = state.pending_transfer_sessions.lock().await;
-    if let Some(session) = sessions.get(&session_id) {
-        Ok(TransferProgressUpdate {
-            session_id: session.session_id.clone(),
+    if let Some(meta) = state.send_sessions.lock().await.get(&session_id) {
+        return Ok(TransferProgressUpdate {
+            session_id: meta.offer.session_id.clone(),
             bytes_transferred: 0,
             speed_bps: 0,
-            status: if session.destination_path.is_some() { "accepted" } else { "pending" }.to_string(),
+            status: "sending".to_string(),
             error: None,
-        })
-    } else {
-        Err("Transfer session not found".to_string())
+        });
     }
+    if let Some(sess) = state.active_transfer_sessions.lock().await.get(&session_id).cloned() {
+        let p = build_receive_progress(&sess, "transferring", None, None);
+        return Ok(TransferProgressUpdate {
+            session_id,
+            bytes_transferred: p.bytes_done,
+            speed_bps: p.speed_bps,
+            status: "transferring".to_string(),
+            error: None,
+        });
+    }
+    if state.pending_transfer_sessions.lock().await.contains_key(&session_id) {
+        return Ok(TransferProgressUpdate {
+            session_id,
+            bytes_transferred: 0,
+            speed_bps: 0,
+            status: "pending".to_string(),
+            error: None,
+        });
+    }
+    Err("Transfer session not found".to_string())
+}
+
+#[tauri::command]
+async fn transfer_offer_request(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host: String,
+    token: String,
+    port: Option<u16>,
+    offer: TransferOffer,
+    folders_total: usize,
+) -> Result<TransferOfferReply, String> {
+    let (base_url, _, _) = transfer_base_url(&host, port)?;
+    let token = token.trim().to_string();
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let session_id = offer.session_id.clone();
+    let peer_hint = host.trim().to_string();
+    {
+        let mut sessions = state.send_sessions.lock().await;
+        sessions.insert(
+            session_id.clone(),
+            SendSessionMeta {
+                offer: offer.clone(),
+                target_host: base_url.clone(),
+                token: token.clone(),
+                folders_total,
+                cancel: cancel.clone(),
+            },
+        );
+    }
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(4))
+        .timeout(std::time::Duration::from_secs(150))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let body = serde_json::to_string(&offer).map_err(|e| e.to_string())?;
+    let result = client
+        .post(format!("{base_url}/adm/offer"))
+        .header("X-ADM-Token", &token)
+        .header("Content-Type", "application/json")
+        .body(body)
+        .send()
+        .await;
+    let resp = match result {
+        Ok(r) => r,
+        Err(e) => {
+            state.send_sessions.lock().await.remove(&session_id);
+            let msg = if e.is_timeout() {
+                "The other device did not respond".to_string()
+            } else if e.is_connect() {
+                format!("Could not connect to {peer_hint}. Check that Device Transfer is enabled on the other device and both are on the same Wi-Fi.")
+            } else {
+                format!("Could not reach {peer_hint}: {e}")
+            };
+            return Ok(TransferOfferReply {
+                session_id: Some(session_id),
+                accepted: false,
+                destination_path: None,
+                receiver_name: None,
+                error: Some(msg),
+            });
+        }
+    };
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    let parsed: TransferResponse = match serde_json::from_str(&text) {
+        Ok(p) => p,
+        Err(_) => TransferResponse {
+            session_id: session_id.clone(),
+            accepted: false,
+            destination_path: None,
+            receiver_name: None,
+            error: Some(format!(
+                "Unexpected reply from receiver (HTTP {}): {}",
+                status.as_u16(),
+                text.chars().take(160).collect::<String>()
+            )),
+        },
+    };
+    if !parsed.accepted {
+        state.send_sessions.lock().await.remove(&session_id);
+        return Ok(TransferOfferReply {
+            session_id: Some(session_id),
+            accepted: false,
+            destination_path: None,
+            receiver_name: parsed.receiver_name,
+            error: Some(parsed.error.unwrap_or_else(|| "Declined by receiver".into())),
+        });
+    }
+    let cancelled = cancel.load(std::sync::atomic::Ordering::SeqCst)
+        || !state.send_sessions.lock().await.contains_key(&session_id);
+    if cancelled {
+        let _ = client
+            .post(format!("{base_url}/adm/abort?session={}", pct_encode(&session_id)))
+            .header("X-ADM-Token", &token)
+            .send()
+            .await;
+        state.send_sessions.lock().await.remove(&session_id);
+        return Ok(TransferOfferReply {
+            session_id: Some(session_id),
+            accepted: false,
+            destination_path: None,
+            receiver_name: parsed.receiver_name,
+            error: Some("Transfer cancelled".into()),
+        });
+    }
+    let peer_name = parsed
+        .receiver_name
+        .clone()
+        .unwrap_or_else(|| "Remote device".to_string());
+    let progress = TransferUiProgress {
+        direction: "send".to_string(),
+        session_id: session_id.clone(),
+        peer_name,
+        mode: offer.mode.clone(),
+        status: "transferring".to_string(),
+        error: None,
+        destination: parsed.destination_path.clone(),
+        files_total: offer.files.len(),
+        folders_total,
+        total_bytes: offer.total_bytes,
+        bytes_done: 0,
+        file_index: 0,
+        file_count: offer.files.len(),
+        file_name: String::new(),
+        file_bytes_done: 0,
+        file_size: 0,
+        speed_bps: 0,
+    };
+    emit_send_progress(&app, &progress);
+    Ok(TransferOfferReply {
+        session_id: Some(session_id),
+        accepted: true,
+        destination_path: parsed.destination_path,
+        receiver_name: parsed.receiver_name,
+        error: None,
+    })
+}
+
+#[tauri::command]
+async fn transfer_upload_begin(
+    state: State<'_, AppState>,
+    session_id: String,
+    file_index: usize,
+    relative_path: String,
+    file_size: u64,
+) -> Result<TransferUploadBegin, String> {
+    let (base_url, token, cancel, base_bytes_done) = {
+        let sessions = state.send_sessions.lock().await;
+        let meta = sessions
+            .get(&session_id)
+            .ok_or_else(|| "Send session not found".to_string())?;
+        (meta.target_host.clone(), meta.token.clone(), meta.cancel.clone(), 0u64)
+    };
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err("Transfer cancelled".into());
+    }
+    let ranges = split_transfer_ranges(
+        file_size,
+        if file_size >= TRANSFER_PARALLEL_THRESHOLD {
+            TRANSFER_PARALLEL_PARTS
+        } else {
+            1
+        },
+    );
+    let parts_count = ranges.len();
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(3600))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let bytes_sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut slots: Vec<SendPartSlot> = Vec::with_capacity(parts_count);
+    let mut part_infos: Vec<TransferPartInfo> = Vec::with_capacity(parts_count);
+    for (part_idx, (offset, length)) in ranges.iter().enumerate() {
+        let url = format!(
+            "{base_url}/adm/upload?session={}&path={}&part={}&parts={}&offset={}&size={}",
+            pct_encode(&session_id),
+            pct_encode(&relative_path),
+            part_idx,
+            parts_count,
+            offset,
+            length
+        );
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(8);
+        let task = spawn_stream_upload(client.clone(), url, token.clone(), *length, rx);
+        slots.push(SendPartSlot {
+            sender: Some(tx),
+            task: Some(task),
+            producer: None,
+        });
+        part_infos.push(TransferPartInfo {
+            part: part_idx,
+            offset: *offset,
+            length: *length,
+        });
+    }
+    let mut uploads = state.send_uploads.lock().await;
+    uploads.insert(
+        session_id,
+        ActiveSendUpload {
+            parts: slots,
+            source: "js".to_string(),
+            file_index,
+            relative_path,
+            file_size,
+            base_bytes_done,
+            bytes_sent,
+            cancel,
+        },
+    );
+    Ok(TransferUploadBegin {
+        source: "js".to_string(),
+        parts: part_infos,
+    })
+}
+
+#[tauri::command]
+async fn transfer_upload_chunk(
+    state: State<'_, AppState>,
+    session_id: String,
+    part: usize,
+    data_b64: String,
+) -> Result<usize, String> {
+    let bytes = base64_decode(&data_b64).ok_or_else(|| "Invalid chunk encoding".to_string())?;
+    let len = bytes.len();
+    let sender = {
+        let uploads = state.send_uploads.lock().await;
+        let upload = uploads
+            .get(&session_id)
+            .ok_or_else(|| "Upload session is no longer active".to_string())?;
+        if upload.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("Transfer cancelled".into());
+        }
+        upload
+            .parts
+            .get(part)
+            .and_then(|s| s.sender.clone())
+            .ok_or_else(|| "Upload part is no longer active".to_string())?
+    };
+    sender
+        .send(Ok(bytes::Bytes::from(bytes)))
+        .await
+        .map_err(|_| "Receiver connection closed while sending".to_string())?;
+    Ok(len)
+}
+
+#[tauri::command]
+async fn transfer_upload_file_done(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    file_index: usize,
+    relative_path: String,
+    bytes_done: u64,
+) -> Result<(), String> {
+    let upload = state.send_uploads.lock().await.remove(&session_id);
+    if let Some(mut upload) = upload {
+        let upload_file_size = upload.file_size;
+        let mut first_err: Option<String> = None;
+        for mut slot in upload.parts.drain(..) {
+            slot.sender.take();
+            if let Some(t) = slot.producer.take() {
+                if let Ok(Err(e)) = t.await {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+            if let Some(t) = slot.task.take() {
+                match t.await {
+                    Ok(Err(e)) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(format!("Upload task failed: {e}"));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+        let _ = (&app, file_index, relative_path, bytes_done, upload_file_size);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn transfer_finish(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<TransferFinishInfo, String> {
+    let meta = {
+        let sessions = state.send_sessions.lock().await;
+        sessions.get(&session_id).map(|m| {
+            (
+                m.target_host.clone(),
+                m.token.clone(),
+                m.offer.clone(),
+                m.folders_total,
+                m.cancel.clone(),
+            )
+        })
+    };
+    let Some((base_url, token, offer, folders_total, cancel)) = meta else {
+        return Err("Send session not found".to_string());
+    };
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(1800))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let req = client
+        .post(format!("{base_url}/adm/complete?session={}", pct_encode(&session_id)))
+        .header("X-ADM-Token", &token)
+        .send();
+    let resp = match await_cancel_or(&cancel, req).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return Err(format!("Finalizing transfer failed: {e}")),
+        Err(e) => return Err(e),
+    };
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    let val: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+    if !status.is_success() {
+        let msg = val
+            .get("error")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("Receiver could not finalize transfer (HTTP {})", status.as_u16()));
+        return Err(msg);
+    }
+    let saved_files = val
+        .get("savedFiles")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(offer.files.len() as u64) as usize;
+    let destination_path = val
+        .get("destinationPath")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    state.send_sessions.lock().await.remove(&session_id);
+    let _ = (&app, folders_total);
+    Ok(TransferFinishInfo {
+        destination_path,
+        saved_files,
+    })
+}
+
+fn unique_transfer_file_name(used: &mut HashMap<String, usize>, name: &str) -> String {
+    let lower = name.to_lowercase();
+    let count = used.entry(lower).or_insert(0);
+    *count += 1;
+    if *count == 1 {
+        return name.to_string();
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
+        _ => (name.to_string(), String::new()),
+    };
+    format!("{stem} ({}){ext}", *count)
+}
+
+fn build_files_manifest(paths: Vec<String>) -> Result<NativePickManifest, String> {
+    let mut used: HashMap<String, usize> = HashMap::new();
+    let mut files: Vec<NativeSendEntry> = Vec::new();
+    let mut total_bytes = 0u64;
+    for p in paths {
+        let trimmed = p.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(trimmed);
+        let meta = std::fs::metadata(&path).map_err(|e| format!("Cannot read '{}': {e}", path.display()))?;
+        if !meta.is_file() {
+            continue;
+        }
+        if files.len() >= TRANSFER_MAX_OFFER_FILES {
+            return Err(format!("Too many files selected (limit {TRANSFER_MAX_OFFER_FILES})"));
+        }
+        let raw_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string();
+        let rel = unique_transfer_file_name(&mut used, &raw_name);
+        let size = meta.len();
+        total_bytes += size;
+        files.push(NativeSendEntry {
+            relative_path: rel,
+            size_bytes: size,
+            local_path: path.to_string_lossy().to_string(),
+        });
+    }
+    if files.is_empty() {
+        return Err("No files selected".into());
+    }
+    let mode = if files.len() == 1 { "single" } else { "multiple" };
+    Ok(NativePickManifest {
+        mode: mode.to_string(),
+        root_name: String::new(),
+        files,
+        empty_dirs: Vec::new(),
+        total_bytes,
+    })
+}
+
+fn build_folder_manifest(folder: &str) -> Result<NativePickManifest, String> {
+    let root = PathBuf::from(folder);
+    if !root.is_dir() {
+        return Err(format!("'{}' is not a folder", root.display()));
+    }
+    let root_name = root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "Folder".to_string());
+    let mut files: Vec<NativeSendEntry> = Vec::new();
+    let mut dirs: Vec<String> = Vec::new();
+    let mut dir_has_content: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut stack: Vec<(PathBuf, String)> = vec![(root.clone(), root_name.clone())];
+    let mut total_bytes = 0u64;
+    while let Some((dir, rel)) = stack.pop() {
+        let rd = std::fs::read_dir(&dir)
+            .map_err(|e| format!("Cannot read folder '{}': {e}", dir.display()))?;
+        let mut has_child = false;
+        for ent in rd.flatten() {
+            let Ok(ft) = ent.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = ent.file_name().to_string_lossy().to_string();
+            if name == "." || name == ".." {
+                continue;
+            }
+            let child_rel = format!("{rel}/{name}");
+            if ft.is_dir() {
+                has_child = true;
+                dirs.push(child_rel.clone());
+                stack.push((ent.path(), child_rel));
+            } else if ft.is_file() {
+                has_child = true;
+                if files.len() >= TRANSFER_MAX_OFFER_FILES {
+                    return Err(format!("Too many files in folder (limit {TRANSFER_MAX_OFFER_FILES})"));
+                }
+                let size = ent.metadata().map(|m| m.len()).unwrap_or(0);
+                total_bytes += size;
+                files.push(NativeSendEntry {
+                    relative_path: child_rel,
+                    size_bytes: size,
+                    local_path: ent.path().to_string_lossy().to_string(),
+                });
+            }
+        }
+        if has_child {
+            let mut cur = rel.as_str();
+            loop {
+                if !dir_has_content.insert(cur.to_string()) {
+                    break;
+                }
+                match cur.rsplit_once('/') {
+                    Some((parent, _)) => cur = parent,
+                    None => break,
+                }
+            }
+        }
+    }
+    let empty_dirs: Vec<String> = dirs
+        .into_iter()
+        .filter(|d| !dir_has_content.contains(d))
+        .collect();
+    files.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    Ok(NativePickManifest {
+        mode: "folder".to_string(),
+        root_name,
+        files,
+        empty_dirs,
+        total_bytes,
+    })
+}
+
+#[tauri::command]
+async fn pick_transfer_send_files() -> Result<NativePickManifest, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let paths = tauri::async_runtime::spawn_blocking(|| -> Result<Vec<String>, String> {
+            use std::process::Command;
+            let script = "Add-Type -AssemblyName System.Windows.Forms; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = 'Select Files to Send'; $d.Multiselect = $true; $d.CheckFileExists = $true; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $d.FileNames | ForEach-Object { Write-Output $_ } }";
+            let output = Command::new("powershell")
+                .args(["-NoProfile", "-STA", "-Command", script])
+                .output()
+                .map_err(|e| format!("Could not open file picker: {e}"))?;
+            let text = String::from_utf8_lossy(&output.stdout).to_string();
+            let list: Vec<String> = text
+                .lines()
+                .map(|l| l.trim().trim_end_matches('\r').to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+            if list.is_empty() {
+                return Err("No files selected".into());
+            }
+            Ok(list)
+        })
+        .await
+        .map_err(|e| format!("File picker failed: {e}"))??;
+        return build_files_manifest(paths);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("Native file picker is not available on this platform".into())
+    }
+}
+
+#[tauri::command]
+async fn pick_transfer_send_folder() -> Result<NativePickManifest, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let folder = tauri::async_runtime::spawn_blocking(|| -> Result<String, String> {
+            use std::process::Command;
+            let script = "Add-Type -AssemblyName System.Windows.Forms; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Select Folder to Send'; $d.ShowNewFolderButton = $false; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }";
+            let output = Command::new("powershell")
+                .args(["-NoProfile", "-STA", "-Command", script])
+                .output()
+                .map_err(|e| format!("Could not open folder picker: {e}"))?;
+            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if path.is_empty() {
+                return Err("No folder selected".into());
+            }
+            Ok(path)
+        })
+        .await
+        .map_err(|e| format!("Folder picker failed: {e}"))??;
+        let manifest = tauri::async_runtime::spawn_blocking(move || build_folder_manifest(&folder))
+            .await
+            .map_err(|e| format!("Folder scan failed: {e}"))??;
+        return Ok(manifest);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("Native folder picker is not available on this platform".into())
+    }
+}
+
+async fn run_native_send(
+    app: AppHandle,
+    base_url: String,
+    token: String,
+    offer: TransferOffer,
+    manifest: NativePickManifest,
+    folders_total: usize,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<(Option<String>, usize), String> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(3600))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let files_total = offer.files.len();
+    let total_bytes = offer.total_bytes;
+    let mut progress = TransferUiProgress {
+        direction: "send".to_string(),
+        session_id: offer.session_id.clone(),
+        peer_name: "Remote device".to_string(),
+        mode: offer.mode.clone(),
+        status: "waiting".to_string(),
+        error: None,
+        destination: None,
+        files_total,
+        folders_total,
+        total_bytes,
+        bytes_done: 0,
+        file_index: 0,
+        file_count: files_total,
+        file_name: String::new(),
+        file_bytes_done: 0,
+        file_size: 0,
+        speed_bps: 0,
+    };
+    emit_send_progress(&app, &progress);
+    let offer_body = serde_json::to_string(&offer).map_err(|e| e.to_string())?;
+    let req = client
+        .post(format!("{base_url}/adm/offer"))
+        .header("X-ADM-Token", &token)
+        .header("Content-Type", "application/json")
+        .body(offer_body)
+        .send();
+    let resp = match await_cancel_or(&cancel, req).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            let msg = if e.is_timeout() {
+                "The other device did not respond".to_string()
+            } else if e.is_connect() {
+                "Could not connect to the other device. Check that Device Transfer is enabled there and both devices are on the same Wi-Fi.".to_string()
+            } else {
+                format!("Could not reach the other device: {e}")
+            };
+            progress.status = "failed".into();
+            progress.error = Some(msg.clone());
+            emit_send_progress(&app, &progress);
+            return Err(msg);
+        }
+        Err(e) => {
+            progress.status = "failed".into();
+            progress.error = Some(e.clone());
+            emit_send_progress(&app, &progress);
+            return Err(e);
+        }
+    };
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    let parsed: TransferResponse = serde_json::from_str(&text).unwrap_or(TransferResponse {
+        session_id: offer.session_id.clone(),
+        accepted: false,
+        destination_path: None,
+        receiver_name: None,
+        error: Some(format!(
+            "Unexpected reply from receiver (HTTP {}): {}",
+            status.as_u16(),
+            text.chars().take(160).collect::<String>()
+        )),
+    });
+    if !parsed.accepted {
+        let err = parsed.error.unwrap_or_else(|| "Transfer was declined".into());
+        progress.status = if err.to_lowercase().contains("declin") {
+            "declined".into()
+        } else {
+            "failed".into()
+        };
+        progress.error = Some(err.clone());
+        emit_send_progress(&app, &progress);
+        return Err(err);
+    }
+    let peer = parsed
+        .receiver_name
+        .clone()
+        .unwrap_or_else(|| "Remote device".to_string());
+    let remote_dest = parsed.destination_path.clone();
+    progress.peer_name = peer.clone();
+    progress.destination = remote_dest.clone();
+    progress.status = "transferring".into();
+    emit_send_progress(&app, &progress);
+
+    let mut base_done: u64 = 0;
+    let mut last_speed: u64 = 0;
+    let mut speed_t = std::time::Instant::now();
+    let mut last_bytes = 0u64;
+    for (idx, entry) in manifest.files.iter().enumerate() {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("Transfer cancelled".into());
+        }
+        let ranges = split_transfer_ranges(
+            entry.size_bytes,
+            if entry.size_bytes >= TRANSFER_PARALLEL_THRESHOLD {
+                TRANSFER_PARALLEL_PARTS
+            } else {
+                1
+            },
+        );
+        let parts_count = ranges.len();
+        let bytes_sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut tasks: Vec<(
+            Option<tauri::async_runtime::JoinHandle<Result<(), String>>>,
+            tauri::async_runtime::JoinHandle<Result<(), String>>,
+        )> = Vec::new();
+        for (part_idx, (offset, length)) in ranges.iter().enumerate() {
+            let offset_v = *offset;
+            let length_v = *length;
+            let url = format!(
+                "{base_url}/adm/upload?session={}&path={}&part={}&parts={}&offset={}&size={}",
+                pct_encode(&offer.session_id),
+                pct_encode(&entry.relative_path),
+                part_idx,
+                parts_count,
+                offset_v,
+                length_v
+            );
+            let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(8);
+            let consumer = spawn_stream_upload(client.clone(), url, token.clone(), length_v, rx);
+            let path_for_task = PathBuf::from(&entry.local_path);
+            let rel_for_task = entry.relative_path.clone();
+            let cancel_p = cancel.clone();
+            let sent = bytes_sent.clone();
+            let producer = tauri::async_runtime::spawn(async move {
+                use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+                let mut f = tokio::fs::File::open(&path_for_task)
+                    .await
+                    .map_err(|e| format!("Cannot open '{}': {e}", path_for_task.display()))?;
+                f.seek(std::io::SeekFrom::Start(offset_v))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let mut remaining = length_v;
+                let mut buf = vec![0u8; 256 * 1024];
+                while remaining > 0 {
+                    if cancel_p.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Err("Transfer cancelled".into());
+                    }
+                    let want = remaining.min(buf.len() as u64) as usize;
+                    let n = f.read(&mut buf[..want]).await.map_err(|e| e.to_string())?;
+                    if n == 0 {
+                        return Err(format!("File '{rel_for_task}' changed during transfer"));
+                    }
+                    tx.send(Ok(bytes::Bytes::copy_from_slice(&buf[..n])))
+                        .await
+                        .map_err(|_| "Upload stream closed".to_string())?;
+                    sent.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                    remaining -= n as u64;
+                }
+                Ok(())
+            });
+            tasks.push((Some(producer), consumer));
+        }
+        let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        tauri::async_runtime::spawn(async move {
+            let mut first_err: Option<String> = None;
+            for (prod, cons) in tasks {
+                if let Some(p) = prod {
+                    if let Ok(Err(e)) = p.await {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+                match cons.await {
+                    Ok(Err(e)) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(format!("Upload task failed: {e}"));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let _ = done_tx.send(match first_err {
+                Some(e) => Err(e),
+                None => Ok(()),
+            });
+        });
+        let mut cancelled_at: Option<std::time::Instant> = None;
+        let file_res: Result<(), String> = loop {
+            tokio::select! {
+                res = &mut done_rx => {
+                    break match res {
+                        Ok(r) => r,
+                        Err(_) => Err("Upload task stopped unexpectedly".into()),
+                    };
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {
+                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        let started = *cancelled_at.get_or_insert_with(std::time::Instant::now);
+                        if started.elapsed() > std::time::Duration::from_secs(2) {
+                            break Err("Transfer cancelled".into());
+                        }
+                    }
+                    let sent = bytes_sent.load(std::sync::atomic::Ordering::Relaxed);
+                    let done = base_done + sent;
+                    let now = std::time::Instant::now();
+                    let dt = now.duration_since(speed_t).as_secs_f64();
+                    let mut speed = last_speed;
+                    if dt >= 0.4 {
+                        let inst = if done >= last_bytes {
+                            ((done - last_bytes) as f64 / dt) as u64
+                        } else {
+                            0
+                        };
+                        speed = if last_speed == 0 {
+                            inst
+                        } else {
+                            (last_speed * 2 + inst) / 3
+                        };
+                        last_speed = speed;
+                        last_bytes = done;
+                        speed_t = now;
+                    }
+                    progress.bytes_done = done;
+                    progress.file_index = idx + 1;
+                    progress.file_name = entry.relative_path.clone();
+                    progress.file_bytes_done = sent;
+                    progress.file_size = entry.size_bytes;
+                    progress.speed_bps = speed;
+                    progress.status = "transferring".into();
+                    emit_send_progress(&app, &progress);
+                }
+            }
+        };
+        file_res?;
+        base_done += entry.size_bytes;
+    }
+    let req = client
+        .post(format!("{base_url}/adm/complete?session={}", pct_encode(&offer.session_id)))
+        .header("X-ADM-Token", &token)
+        .send();
+    let resp = match await_cancel_or(&cancel, req).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return Err(format!("Finalizing transfer failed: {e}")),
+        Err(e) => return Err(e),
+    };
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    let val: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+    if !status.is_success() {
+        let msg = val
+            .get("error")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("Receiver could not finalize transfer (HTTP {})", status.as_u16()));
+        return Err(msg);
+    }
+    let saved = val
+        .get("savedFiles")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(files_total as u64) as usize;
+    let dest = val
+        .get("destinationPath")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .or(remote_dest);
+    progress.status = "completed".into();
+    progress.bytes_done = total_bytes;
+    progress.file_index = files_total;
+    progress.file_name = String::new();
+    progress.file_bytes_done = 0;
+    progress.file_size = 0;
+    progress.speed_bps = 0;
+    progress.destination = dest.clone();
+    emit_send_progress(&app, &progress);
+    Ok((dest, saved))
+}
+
+#[tauri::command]
+async fn transfer_start_send(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host: String,
+    token: String,
+    port: Option<u16>,
+    manifest: NativePickManifest,
+) -> Result<String, String> {
+    if manifest.files.is_empty() {
+        return Err("No files selected".to_string());
+    }
+    if manifest.files.len() > TRANSFER_MAX_OFFER_FILES {
+        return Err(format!("Too many files (limit {TRANSFER_MAX_OFFER_FILES})"));
+    }
+    let (base_url, _, _) = transfer_base_url(&host, port)?;
+    let token = token.trim().to_string();
+    if token.is_empty() {
+        return Err("Pairing code is missing".into());
+    }
+    let session_id = uuid::Uuid::new_v4().simple().to_string();
+    let files: Vec<TransferFileInfo> = manifest
+        .files
+        .iter()
+        .map(|e| TransferFileInfo {
+            relative_path: e.relative_path.clone(),
+            size_bytes: e.size_bytes,
+            is_empty_dir: false,
+        })
+        .collect();
+    let mode = match manifest.mode.as_str() {
+        "single" | "multiple" | "folder" => manifest.mode.clone(),
+        _ => "multiple".to_string(),
+    };
+    let total_bytes: u64 = files.iter().map(|f| f.size_bytes).sum();
+    let offer = TransferOffer {
+        session_id: session_id.clone(),
+        sender_name: device_display_name(),
+        files,
+        empty_dirs: manifest.empty_dirs.clone(),
+        total_bytes,
+        mode,
+    };
+    let folders_total = compute_folders_total(&offer.files, &offer.empty_dirs);
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let mut sessions = state.send_sessions.lock().await;
+        sessions.insert(
+            session_id.clone(),
+            SendSessionMeta {
+                offer: offer.clone(),
+                target_host: base_url.clone(),
+                token: token.clone(),
+                folders_total,
+                cancel: cancel.clone(),
+            },
+        );
+    }
+    #[cfg(target_os = "android")]
+    start_android_foreground_service();
+    let app_task = app.clone();
+    let sessions_ref = state.send_sessions.clone();
+    let sid_task = session_id.clone();
+    let offer_task = offer.clone();
+    tauri::async_runtime::spawn(async move {
+        let _guard = TransferActiveGuard::new(&ACTIVE_SEND_TRANSFERS);
+        let result = run_native_send(
+            app_task.clone(),
+            base_url,
+            token,
+            offer_task.clone(),
+            manifest,
+            folders_total,
+            cancel,
+        )
+        .await;
+        sessions_ref.lock().await.remove(&sid_task);
+        if let Err(e) = result {
+            let lower = e.to_lowercase();
+            let status = if lower.contains("declin") {
+                "declined"
+            } else if lower.contains("cancel") {
+                "failed"
+            } else {
+                "failed"
+            };
+            let progress = TransferUiProgress {
+                direction: "send".to_string(),
+                session_id: sid_task,
+                peer_name: "Remote device".to_string(),
+                mode: offer_task.mode.clone(),
+                status: status.to_string(),
+                error: Some(e),
+                destination: None,
+                files_total: offer_task.files.len(),
+                folders_total,
+                total_bytes: offer_task.total_bytes,
+                bytes_done: 0,
+                file_index: 0,
+                file_count: offer_task.files.len(),
+                file_name: String::new(),
+                file_bytes_done: 0,
+                file_size: 0,
+                speed_bps: 0,
+            };
+            emit_send_progress(&app_task, &progress);
+        }
+    });
+    Ok(session_id)
 }
 
 #[tauri::command]
@@ -4682,105 +7193,15 @@ async fn start_capture_bridge(
                                 )
                                 .await;
                             }
-                        } else if parsed.path() == "/handoff/offer" {
-                            // Device Transfer: Sender offers a transfer session
-                            let session_id = uuid::Uuid::new_v4().to_string();
-                            let sender_name = aux_url.clone().unwrap_or_else(|| "Unknown".to_string());
-                            let files_str = aux_title.clone().unwrap_or_else(|| "[]".to_string());
-                            let empty_dirs_str = custom_name.clone().unwrap_or_else(|| "[]".to_string());
-                            let total_bytes = size_param.unwrap_or(0);
-                            let files: Vec<TransferFileInfo> = serde_json::from_str(&files_str).unwrap_or_default();
-                            let empty_dirs: Vec<String> = serde_json::from_str(&empty_dirs_str).unwrap_or_default();
-                            let offer = TransferOffer {
-                                session_id: session_id.clone(),
-                                sender_name,
-                                files,
-                                empty_dirs,
-                                total_bytes,
-                            };
-                            let state = app.state::<AppState>();
-                            let mut sessions = state.pending_transfer_sessions.lock().await;
-                            sessions.insert(session_id.clone(), PendingTransferSession {
-                                session_id: session_id.clone(),
-                                sender_name: offer.sender_name.clone(),
-                                files: offer.files.clone(),
-                                empty_dirs: offer.empty_dirs.clone(),
-                                total_bytes: offer.total_bytes,
-                                destination_path: None,
-                                started_at: std::time::Instant::now(),
-                            });
-                            let body = serde_json::to_string(&offer).unwrap_or_else(|_| "{}".into());
+                        } else if parsed.path().starts_with("/handoff") {
+                            // Legacy Device Transfer endpoints were replaced by the /adm/* protocol.
+                            let body = "{\"error\":\"Legacy transfer endpoint removed\"}";
                             let resp = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                "HTTP/1.1 410 Gone\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                                 body.len(),
                                 body
                             );
                             let _ = socket.write_all(resp.as_bytes()).await;
-                            return;
-                        } else if parsed.path() == "/handoff/respond" {
-                            // Device Transfer: Receiver accepts/declines the offer
-                            let session_id = aux_url.clone().unwrap_or_default();
-                            let accepted = aux_enabled.unwrap_or(false);
-                            let destination_path = aux_title.clone().filter(|s| !s.trim().is_empty());
-                            let state = app.state::<AppState>();
-                            let mut sessions = state.pending_transfer_sessions.lock().await;
-                            if let Some(session) = sessions.get_mut(&session_id) {
-                                if accepted {
-                                    session.destination_path = destination_path.clone();
-                                }
-                                let response = TransferResponse {
-                                    session_id: session_id.clone(),
-                                    accepted,
-                                    destination_path: destination_path.clone(),
-                                };
-                                let body = serde_json::to_string(&response).unwrap_or_else(|_| "{}".into());
-                                let resp = format!(
-                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                                    body.len(),
-                                    body
-                                );
-                                let _ = socket.write_all(resp.as_bytes()).await;
-                                if !accepted {
-                                    sessions.remove(&session_id);
-                                }
-                            } else {
-                                let resp = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                                let _ = socket.write_all(resp).await;
-                            }
-                            return;
-                        } else if parsed.path() == "/handoff/cancel" {
-                            // Device Transfer: Cancel a pending or active transfer
-                            let session_id = aux_url.clone().unwrap_or_default();
-                            let state = app.state::<AppState>();
-                            let mut sessions = state.pending_transfer_sessions.lock().await;
-                            sessions.remove(&session_id);
-                            let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                            let _ = socket.write_all(resp).await;
-                            return;
-                        } else if parsed.path() == "/handoff/status" {
-                            // Device Transfer: Get transfer progress
-                            let session_id = aux_url.clone().unwrap_or_default();
-                            let state = app.state::<AppState>();
-                            let sessions = state.pending_transfer_sessions.lock().await;
-                            if let Some(session) = sessions.get(&session_id) {
-                                let progress = TransferProgressUpdate {
-                                    session_id: session.session_id.clone(),
-                                    bytes_transferred: 0, // Will be updated during actual transfer
-                                    speed_bps: 0,
-                                    status: if session.destination_path.is_some() { "accepted" } else { "pending" }.to_string(),
-                                    error: None,
-                                };
-                                let body = serde_json::to_string(&progress).unwrap_or_else(|_| "{}".into());
-                                let resp = format!(
-                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                                    body.len(),
-                                    body
-                                );
-                                let _ = socket.write_all(resp.as_bytes()).await;
-                            } else {
-                                let resp = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                                let _ = socket.write_all(resp).await;
-                            }
                             return;
                         } else {
                             eprintln!("[capture] rejected url={target}");
@@ -4876,6 +7297,36 @@ fn build_browser_init_js(
     }} catch (_) {{}}
   }}
   const origFetchRef = window.fetch.bind(window);
+  const HAS_WV2 = !!(window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === 'function' && !window.AdmBridge);
+  const nativePending = new Map();
+  function postNative(msg) {{
+    try {{
+      if (!HAS_WV2) return false;
+      window.chrome.webview.postMessage('__adm__' + JSON.stringify(msg));
+      return true;
+    }} catch (_) {{ return false; }}
+  }}
+  if (window === window.top && HAS_WV2) {{
+    try {{
+      window.chrome.webview.addEventListener('message', (ev) => {{
+        try {{
+          const raw = typeof ev.data === 'string' ? ev.data : '';
+          if (!raw.startsWith('__adm__')) return;
+          const msg = JSON.parse(raw.slice(7));
+          if (msg && msg.type === 'list' && Array.isArray(msg.items)) {{
+            applyCapturedList(msg.items);
+          }} else if (msg && msg.type === 'result' && msg.reqId) {{
+            const key = String(msg.reqId);
+            const cb = nativePending.get(key);
+            if (cb) {{
+              nativePending.delete(key);
+              cb(!!msg.ok, String(msg.error || ''));
+            }}
+          }}
+        }} catch (_) {{}}
+      }});
+    }} catch (_) {{}}
+  }}
   function sendClear() {{
     try {{
       if (window.AdmBridge && typeof window.AdmBridge.clearCaptured === 'function') {{
@@ -4883,6 +7334,7 @@ fn build_browser_init_js(
         return Promise.resolve();
       }}
     }} catch (_) {{}}
+    if (postNative({{ type: 'clear' }})) return Promise.resolve();
     return origFetchRef(CLEAR_ENDPOINT).catch(() => {{}});
   }}
   function sendShieldPing() {{
@@ -4892,6 +7344,7 @@ fn build_browser_init_js(
         return;
       }}
     }} catch (_) {{}}
+    if (postNative({{ type: 'shield' }})) return;
     origFetchRef(SHIELD_PING).catch(() => {{}});
   }}
   const clearPromise = window === window.top
@@ -5025,6 +7478,12 @@ fn build_browser_init_js(
             return;
           }}
         }} catch (_) {{}}
+        let ck2 = '';
+        try {{ if (document.cookie && document.cookie.length <= 2048) ck2 = document.cookie; }} catch (_) {{}}
+        const orig2 = (location.origin && location.origin !== 'null') ? location.origin : '';
+        let pageTitle2 = '';
+        try {{ pageTitle2 = String(document.title || '').slice(0, 200); }} catch (_) {{}}
+        if (postNative({{ type: 'capture', url: info.url, referer: location.href, origin: orig2, ua: navigator.userAgent || '', cookie: ck2, ct: extraCt || '', title: pageTitle2, filename: info.filename || '', isTorrent: !!info.isTorrent }})) return;
         let q = ENDPOINT + encodeURIComponent(info.url) + hdrQuery();
         if (extraCt) q += '&ct=' + encodeURIComponent(extraCt);
         origFetchRef(q).catch(() => {{}});
@@ -5422,6 +7881,7 @@ fn build_browser_init_js(
         console.warn('[capture] AdmBridge list failed:', err);
       }}
     }}
+    if (postNative({{ type: 'list' }})) return;
     origFetchRef(LIST_ENDPOINT)
       .then((r) => r.ok ? r.json() : [])
       .then((items) => applyCapturedList(items))
@@ -5489,6 +7949,8 @@ fn build_browser_init_js(
         .row span {{ overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }}
         .dl {{ background:#10b981; color:#fff; border:none; border-radius:6px; padding:5px 10px; font-size:11px; font-weight:700; cursor:pointer; flex-shrink:0; }}
         .dl.tor {{ background:#9333ea; }}
+        .dl:disabled {{ opacity:.65; cursor:default; }}
+        .err {{ color:#f87171; font-size:11px; padding:0 0 6px; word-break:break-word; line-height:1.35; }}
       </style>
       <div class="wrap">
         <div class="drawer" id="d"></div>
@@ -5530,21 +7992,61 @@ fn build_browser_init_js(
         cb(!!ok);
       }}
     }};
-    function triggerDownload(item, btn) {{
-      btn.textContent = item.isTorrent ? 'Adding...' : 'Queuing...';
+    function triggerDownload(item, btn, errEl) {{
+      if (btn.disabled) return;
+      btn.disabled = true;
+      btn.textContent = 'Opening...';
+      if (errEl) {{ errEl.textContent = ''; errEl.style.display = 'none'; }}
+      const finish = (ok, error) => {{
+        btn.disabled = false;
+        if (ok) {{
+          btn.textContent = item.isTorrent ? 'Added ✓' : 'Opened ✓';
+        }} else {{
+          btn.textContent = 'Retry';
+          if (errEl) {{
+            errEl.textContent = error || 'Could not open the download dialog';
+            errEl.style.display = 'block';
+          }}
+        }}
+      }};
+      if (HAS_WV2) {{
+        const reqId = 'open_' + (++dlSeq);
+        let ck = '';
+        try {{ if (document.cookie && document.cookie.length <= 2048) ck = document.cookie; }} catch (_) {{}}
+        const orig = (location.origin && location.origin !== 'null') ? location.origin : '';
+        let pageTitle = '';
+        try {{ pageTitle = String(document.title || '').slice(0, 200); }} catch (_) {{}}
+        nativePending.set(reqId, finish);
+        const posted = postNative({{
+          type: 'open',
+          reqId,
+          item: {{
+            url: item.url,
+            filename: item.filename || '',
+            isTorrent: !!item.isTorrent,
+            title: pageTitle,
+            headers: {{
+              Referer: location.href,
+              Origin: orig,
+              'User-Agent': navigator.userAgent || '',
+              Cookie: ck
+            }}
+          }}
+        }});
+        if (posted) return;
+        nativePending.delete(reqId);
+      }}
       try {{
         if (window.AdmBridge && typeof window.AdmBridge.triggerDownload === 'function') {{
           let ck = '';
           try {{ if (document.cookie && document.cookie.length <= 2048) ck = document.cookie; }} catch (_) {{}}
           const orig = (location.origin && location.origin !== 'null') ? location.origin : '';
           const reqId = 'dl_' + (++dlSeq);
-          pendingDlCallbacks.set(reqId, (ok) => {{
-            btn.textContent = ok ? (item.isTorrent ? 'Added ✓' : 'Queued ✓') : 'Retry';
-          }});
+          pendingDlCallbacks.set(reqId, (ok) => finish(ok, ok ? '' : 'Native download bridge failed'));
           const dispatched = window.AdmBridge.triggerDownload(item.url, item.filename || '', location.href, orig, navigator.userAgent || '', ck, reqId);
           if (!dispatched) {{
             pendingDlCallbacks.delete(reqId);
-            btn.textContent = 'Retry';
+            finish(false, 'Native download bridge is unavailable');
           }}
           return;
         }}
@@ -5552,13 +8054,10 @@ fn build_browser_init_js(
       let target = DL_ENDPOINT + encodeURIComponent(item.url) + hdrQuery();
       if (item.filename) target += '&name=' + encodeURIComponent(item.filename);
       origFetchRef(target).then((r) => {{
-        if (r.ok || r.status === 204) {{
-          btn.textContent = item.isTorrent ? 'Added ✓' : 'Queued ✓';
-        }} else {{
-          btn.textContent = 'Retry';
-        }}
-      }}).catch(() => {{
-        btn.textContent = 'Retry';
+        if (r.ok || r.status === 204) finish(true, '');
+        else finish(false, 'Capture bridge returned HTTP ' + r.status);
+      }}).catch((e) => {{
+        finish(false, 'Capture bridge unreachable: ' + String((e && e.message) || e));
       }});
     }}
     function renderDrawer() {{
@@ -5568,17 +8067,23 @@ fn build_browser_init_js(
       }}
       d.innerHTML = '';
       captured.slice(0, 40).forEach((item) => {{
+        const wrap = document.createElement('div');
         const row = document.createElement('div');
         row.className = 'row';
         const lbl = document.createElement('span');
         lbl.textContent = item.label;
         const btn = document.createElement('button');
         btn.className = item.isTorrent ? 'dl tor' : 'dl';
-        btn.textContent = item.isTorrent ? 'Add Torrent' : 'Download';
-        btn.onclick = () => triggerDownload(item, btn);
+        btn.textContent = item.isTorrent ? 'Add' : 'Download';
+        const errEl = document.createElement('div');
+        errEl.className = 'err';
+        errEl.style.display = 'none';
+        btn.onclick = () => triggerDownload(item, btn, errEl);
         row.appendChild(lbl);
         row.appendChild(btn);
-        d.appendChild(row);
+        wrap.appendChild(row);
+        wrap.appendChild(errEl);
+        d.appendChild(wrap);
       }});
     }}
     let lastCount = -1;
@@ -5617,6 +8122,13 @@ fn build_browser_init_js(
               if (window.AdmBridge.triggerDownload(v, '', location.href, orig, navigator.userAgent || '', '', '')) return;
             }}
           }} catch (_) {{}}
+          if (HAS_WV2) {{
+            const reqId = 'mag_' + (++dlSeq);
+            let ck = '';
+            try {{ if (document.cookie && document.cookie.length <= 2048) ck = document.cookie; }} catch (_) {{}}
+            const orig = (location.origin && location.origin !== 'null') ? location.origin : '';
+            if (postNative({{ type: 'open', reqId, item: {{ url: v, filename: '', isTorrent: true, title: '', headers: {{ Referer: location.href, Origin: orig, 'User-Agent': navigator.userAgent || '', Cookie: ck }} }} }})) return;
+          }}
           origFetchRef(DL_ENDPOINT + encodeURIComponent(v) + hdrQuery()).catch(() => {{}});
           return;
         }}
@@ -5674,6 +8186,420 @@ fn build_browser_init_js(
   }} catch (_) {{}}
 }})();"#,
     )
+}
+
+fn sanitize_capture_title(raw: &str) -> Option<String> {
+    let mut t = raw.trim().to_string();
+    if t.is_empty() || t.eq_ignore_ascii_case("null") || t.eq_ignore_ascii_case("undefined") {
+        return None;
+    }
+    for suffix in [
+        " - YouTube",
+        " | YouTube",
+        " - Dailymotion",
+        " - Vimeo",
+        " - Facebook",
+        " - Instagram",
+        " - TikTok",
+        " - Twitch",
+    ] {
+        if t.to_lowercase().ends_with(&suffix.to_lowercase()) {
+            let cut = t.len().saturating_sub(suffix.len());
+            if t.is_char_boundary(cut) {
+                t = t[..cut].trim().to_string();
+            }
+        }
+    }
+    let cleaned: String = t
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned = cleaned
+        .trim_matches(|c: char| c == '.' || c.is_whitespace())
+        .to_string();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let max = 120usize;
+    if cleaned.chars().count() > max {
+        let short: String = cleaned.chars().take(max).collect();
+        Some(short.trim().to_string())
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn desktop_capture_filename(url: &str, js_name: &str, title: &str, ct: Option<&str>) -> String {
+    let low = url.to_ascii_lowercase();
+    if low.starts_with("magnet:?") {
+        return infer_capture_filename(url, None, None);
+    }
+    let inferred = infer_capture_filename(url, None, ct);
+    if let Some(name) = sanitize_capture_title(js_name) {
+        let has_ext = std::path::Path::new(&name).extension().is_some();
+        if has_ext {
+            return normalize_stream_filename(&name);
+        }
+        let ext = std::path::Path::new(&inferred)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("mp4");
+        return format!("{name}.{ext}");
+    }
+    let stem = inferred.to_ascii_lowercase();
+    let generic = matches!(
+        stem.as_str(),
+        "index.mp4"
+            | "master.mp4"
+            | "playlist.mp4"
+            | "chunklist.mp4"
+            | "manifest.mp4"
+            | "video.mp4"
+            | "stream.mp4"
+            | "media.mp4"
+            | "prog_index.mp4"
+            | "output.mp4"
+            | "file.mp4"
+            | "index.mpd"
+            | "manifest.mpd"
+            | "captured_file"
+            | "file.bin"
+    ) || stem.starts_with("videoplayback");
+    if generic {
+        if let Some(t) = sanitize_capture_title(title) {
+            let ext = std::path::Path::new(&inferred)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("mp4");
+            return format!("{t}.{ext}");
+        }
+    }
+    inferred
+}
+
+#[cfg(target_os = "windows")]
+fn post_to_browser_webview(app: &AppHandle, text: String) {
+    use webview2_com::CoTaskMemPWSTR;
+    if let Some(wv) = app.get_webview("adm-browser") {
+        let _ = wv.with_webview(move |platform| {
+            let controller = platform.controller();
+            match unsafe { controller.CoreWebView2() } {
+                Ok(core) => {
+                    let holder = CoTaskMemPWSTR::from(text.as_str());
+                    let r = holder.as_ref();
+                    if let Err(e) = unsafe { core.PostWebMessageAsString(*r.as_pcwstr()) } {
+                        eprintln!("[capture] post message to browser failed: {e}");
+                    }
+                }
+                Err(e) => eprintln!("[capture] browser CoreWebView2 unavailable: {e}"),
+            }
+        });
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn post_to_browser_webview(_app: &AppHandle, _text: String) {}
+
+fn post_bridge_result(app: &AppHandle, req_id: &str, ok: bool, error: &str) {
+    let payload = serde_json::json!({
+        "type": "result",
+        "reqId": req_id,
+        "ok": ok,
+        "error": error,
+    });
+    post_to_browser_webview(app, format!("__adm__{payload}"));
+}
+
+fn handle_desktop_bridge_message(app: &AppHandle, msg: serde_json::Value) {
+    let ty = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    match ty {
+        "capture" => {
+            let url = msg
+                .get("url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if url.is_empty() {
+                return;
+            }
+            let low = url.to_ascii_lowercase();
+            let is_torrent = low.starts_with("magnet:?")
+                || low
+                    .split(['?', '#'])
+                    .next()
+                    .unwrap_or("")
+                    .ends_with(".torrent");
+            if !is_torrent && validate_download_url(&url).is_err() {
+                return;
+            }
+            let text = |key: &str| -> String {
+                msg.get(key)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            };
+            let ct = {
+                let s = text("ct");
+                if s.is_empty() {
+                    None
+                } else {
+                    Some(s)
+                }
+            };
+            let mut headers = HashMap::new();
+            let referer = text("referer");
+            if !referer.is_empty() {
+                headers.insert("Referer".to_string(), referer);
+            }
+            let origin = text("origin");
+            if !origin.is_empty() {
+                headers.insert("Origin".to_string(), origin);
+            }
+            let ua = text("ua");
+            if !ua.is_empty() {
+                headers.insert("User-Agent".to_string(), ua);
+            }
+            let cookie = text("cookie");
+            if !cookie.is_empty() && cookie.len() <= 4096 {
+                headers.insert("Cookie".to_string(), cookie);
+            }
+            let mut kind = media_engine::classify_url(&url, ct.as_deref());
+            if is_torrent {
+                kind = MediaKind::Torrent;
+            }
+            let filename =
+                desktop_capture_filename(&url, &text("filename"), &text("title"), ct.as_deref());
+            let host = url::Url::parse(&url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string))
+                .unwrap_or_default();
+            let item = CapturedMediaItem {
+                url,
+                kind,
+                filename,
+                content_type: ct,
+                size_bytes: None,
+                quality: None,
+                host,
+                headers,
+            };
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let state = app.state::<AppState>();
+                push_captured_item(&state.captured_items, &app, item).await;
+            });
+        }
+        "clear" => {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let state = app.state::<AppState>();
+                state.captured_items.lock().await.clear();
+            });
+        }
+        "shield" => {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let state = app.state::<AppState>();
+                let total_blocked = {
+                    let mut guard = state.adblock_config.write().await;
+                    guard.blocked_count = guard.blocked_count.saturating_add(1);
+                    save_adblock_config(&state.data_dir, &guard);
+                    guard.blocked_count
+                };
+                let _ = app.emit("browser-shield-blocked", total_blocked);
+            });
+        }
+        "list" => {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let items = {
+                    let state = app.state::<AppState>();
+                    let guard = state.captured_items.lock().await;
+                    guard.clone()
+                };
+                let payload = serde_json::json!({ "type": "list", "items": items });
+                post_to_browser_webview(&app, format!("__adm__{payload}"));
+            });
+        }
+        "open" => {
+            let req_id = msg
+                .get("reqId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let item_val = msg.get("item").cloned().unwrap_or(serde_json::Value::Null);
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let url = item_val
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if url.is_empty() {
+                    if !req_id.is_empty() {
+                        post_bridge_result(&app, &req_id, false, "Captured item has no URL");
+                    }
+                    return;
+                }
+                let mut headers: HashMap<String, String> = HashMap::new();
+                if let Some(obj) = item_val.get("headers").and_then(|v| v.as_object()) {
+                    for (k, v) in obj {
+                        if let Some(s) = v.as_str() {
+                            let s = s.trim();
+                            if !s.is_empty() {
+                                headers.insert(k.clone(), s.to_string());
+                            }
+                        }
+                    }
+                }
+                let is_torrent = item_val
+                    .get("isTorrent")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                    || url.to_ascii_lowercase().starts_with("magnet:")
+                    || url
+                        .split(['?', '#'])
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .ends_with(".torrent");
+                let existing = {
+                    let state = app.state::<AppState>();
+                    let guard = state.captured_items.lock().await;
+                    guard.iter().find(|x| x.url == url).cloned()
+                };
+                let mut item = match existing {
+                    Some(mut it) => {
+                        for (k, v) in headers {
+                            it.headers.entry(k).or_insert(v);
+                        }
+                        it
+                    }
+                    None => {
+                        if !is_torrent && validate_download_url(&url).is_err() {
+                            if !req_id.is_empty() {
+                                post_bridge_result(
+                                    &app,
+                                    &req_id,
+                                    false,
+                                    "Unsupported or blocked URL",
+                                );
+                            }
+                            return;
+                        }
+                        let kind = if is_torrent {
+                            MediaKind::Torrent
+                        } else {
+                            media_engine::classify_url(&url, None)
+                        };
+                        let filename = desktop_capture_filename(
+                            &url,
+                            item_val
+                                .get("filename")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(""),
+                            item_val
+                                .get("title")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(""),
+                            None,
+                        );
+                        let host = url::Url::parse(&url)
+                            .ok()
+                            .and_then(|u| u.host_str().map(str::to_string))
+                            .unwrap_or_default();
+                        CapturedMediaItem {
+                            url: url.clone(),
+                            kind,
+                            filename,
+                            content_type: None,
+                            size_bytes: None,
+                            quality: None,
+                            host,
+                            headers,
+                        }
+                    }
+                };
+                if is_torrent {
+                    item.kind = MediaKind::Torrent;
+                }
+                if let Some(win) = app.get_window("main") {
+                    let _ = win.is_minimized();
+                    let _ = win.show();
+                    let _ = win.set_focus();
+                }
+                match app.emit("browser-download-requested", item) {
+                    Ok(()) => {
+                        if !req_id.is_empty() {
+                            post_bridge_result(&app, &req_id, true, "");
+                        }
+                    }
+                    Err(e) => {
+                        if !req_id.is_empty() {
+                            post_bridge_result(
+                                &app,
+                                &req_id,
+                                false,
+                                &format!("Could not open Add Download dialog: {e}"),
+                            );
+                        }
+                    }
+                }
+            });
+        }
+        _ => {}
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn attach_desktop_capture_bridge(webview: &tauri::Webview, app: AppHandle) {
+    use webview2_com::take_pwstr;
+    use webview2_com::WebMessageReceivedEventHandler;
+    use windows::core::PWSTR;
+    let res = webview.with_webview(move |platform| {
+        let controller = platform.controller();
+        let core = match unsafe { controller.CoreWebView2() } {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("[capture] WebView2 CoreWebView2 unavailable: {e}");
+                return;
+            }
+        };
+        let app_for_handler = app.clone();
+        let handler = WebMessageReceivedEventHandler::create(Box::new(move |_sender, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let mut raw = PWSTR::null();
+            if unsafe { args.TryGetWebMessageAsString(&mut raw) }.is_err() {
+                return Ok(());
+            }
+            let text = take_pwstr(raw);
+            if let Some(payload) = text.strip_prefix("__adm__") {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(payload) {
+                    handle_desktop_bridge_message(&app_for_handler, val);
+                }
+            }
+            Ok(())
+        }));
+        let mut token = 0i64;
+        if let Err(e) = unsafe { core.add_WebMessageReceived(&handler, &mut token) } {
+            eprintln!("[capture] failed to register WebView2 message bridge: {e}");
+        } else {
+            eprintln!("[capture] WebView2 native message bridge attached (token={token})");
+        }
+    });
+    if let Err(e) = res {
+        eprintln!("[capture] with_webview failed: {e:?}");
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -5818,6 +8744,11 @@ async fn open_live_browser(
                 tauri::LogicalSize::new(w, h),
             )
             .map_err(|e| e.to_string())?;
+
+        #[cfg(target_os = "windows")]
+        if let Some(wv) = app.get_webview("adm-browser") {
+            attach_desktop_capture_bridge(&wv, app.clone());
+        }
 
         Ok(())
     }
@@ -6740,6 +9671,18 @@ pub fn run() {
                                 }
                             }
                         }
+                        // Device Transfer activity keeps the Android foreground service alive.
+                        let xfer_active = ACTIVE_SEND_TRANSFERS
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                            + ACTIVE_RECEIVE_TRANSFERS
+                                .load(std::sync::atomic::Ordering::Relaxed);
+                        let downloads_active = active;
+                        if xfer_active > 0 {
+                            active += xfer_active;
+                            if first_name.is_empty() {
+                                first_name = "Device Transfer".to_string();
+                            }
+                        }
                         if completed_events.len() > 20 {
                             let drain_n = completed_events.len() - 20;
                             completed_events.drain(0..drain_n);
@@ -6773,6 +9716,12 @@ pub fn run() {
                             },
                             "text": if active == 0 {
                                 "No active downloads".to_string()
+                            } else if downloads_active == 0 && xfer_active > 0 {
+                                if xfer_active == 1 {
+                                    "Transferring files…".to_string()
+                                } else {
+                                    format!("Transferring files • {xfer_active} active")
+                                }
                             } else {
                                 format!("{avg_pct}% • {speed_mb:.2} MB/s")
                             },
@@ -6814,6 +9763,9 @@ pub fn run() {
                 handoff_port: 47832,
                 handoff_task: Arc::new(tokio::sync::Mutex::new(None)),
                 pending_transfer_sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+                active_transfer_sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+                send_sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+                send_uploads: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 data_usage: initial_usage,
             });
             // Kick off the filter-list cache refresh in the background (instant startup:
@@ -6878,7 +9830,18 @@ pub fn run() {
             set_handoff_enabled,
             send_to_pc_handoff,
             send_files_to_pc,
-            transfer_send_offer,
+            transfer_ping,
+            transfer_offer_request,
+            transfer_upload_begin,
+            transfer_upload_chunk,
+            transfer_upload_file_done,
+            transfer_finish,
+            transfer_abort,
+            transfer_start_send,
+            pick_transfer_send_files,
+            pick_transfer_send_folder,
+            respond_transfer_offer,
+            transfer_saf_import_done,
             transfer_accept,
             transfer_decline,
             transfer_cancel,

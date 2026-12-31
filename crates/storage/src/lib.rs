@@ -361,6 +361,7 @@ impl StorageRepository {
             completion_notifications: true,
             wifi_only: false,
             speed_preset: Some("balanced".to_string()),
+            transfer_destination: String::new(),
         };
 
         for row in rows {
@@ -400,6 +401,9 @@ impl StorageRepository {
                 }
                 "speed_preset" if !v.trim().is_empty() => {
                     settings.speed_preset = Some(v);
+                }
+                "transfer_destination" => {
+                    settings.transfer_destination = v;
                 }
                 _ => {}
             }
@@ -442,6 +446,10 @@ impl StorageRepository {
                     .speed_preset
                     .clone()
                     .unwrap_or_else(|| "balanced".to_string()),
+            ),
+            (
+                "transfer_destination",
+                settings.transfer_destination.clone(),
             ),
         ];
         let mut tx = self.pool.begin().await?;

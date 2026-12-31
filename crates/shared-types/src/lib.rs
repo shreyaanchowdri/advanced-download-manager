@@ -226,4 +226,7 @@ pub struct AppSettings {
     pub wifi_only: bool,
     #[serde(default)]
     pub speed_preset: Option<String>,
+    /// Separate destination for Device Transfer receives (empty = use default_destination).
+    #[serde(default)]
+    pub transfer_destination: String,
 }

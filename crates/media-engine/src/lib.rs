@@ -371,22 +371,6 @@ pub fn parse_hls_manifest(content: &str, base_url: &str) -> MediaAnalysis {
         i += 1;
     }
 
-    // Also parse media playlist for segment count and duration if this is a media playlist
-    if !is_master {
-        for line in &lines {
-            if let Some(inf) = line.strip_prefix("#EXTINF:") {
-                let num_part = inf.split(',').next().unwrap_or("").trim();
-                if let Ok(d) = num_part.parse::<f64>() {
-                    if d.is_finite() && d > 0.0 {
-                        duration_secs += d;
-                    }
-                }
-            } else if !line.starts_with('#') {
-                segments_count += 1;
-            }
-        }
-    }
-
     // Estimate size for each quality from bandwidth * duration
     let dur_opt = if duration_secs > 0.0 {
         Some(duration_secs)

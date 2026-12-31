@@ -115,4 +115,5 @@ export interface AppSettings {
   completionNotifications?: boolean;
   wifiOnly?: boolean;
   speedPreset?: 'turbo' | 'balanced' | 'saver';
+  transferDestination?: string;
 }
