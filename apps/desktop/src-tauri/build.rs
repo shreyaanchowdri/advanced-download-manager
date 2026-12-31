@@ -999,6 +999,14 @@ import android.widget.TextView
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.widget.Toast
+import com.google.android.gms.common.GoogleApiAvailability
+import android.content.pm.PackageManager
+import androidx.activity.result.ActivityResultContracts
+import androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult
+import androidx.activity.result.ActivityResultLauncher
+import androidx.fragment.app.FragmentActivity
+import android.content.Intent
+import android.util.Log
 import androidx.activity.enableEdgeToEdge
 import androidx.documentfile.provider.DocumentFile
 import androidx.core.content.FileProvider
@@ -1083,6 +1091,7 @@ class MainActivity : TauriActivity() {
   private var pendingDispatchActive: Boolean = false
   private var pendingCapturedListJson: String? = null
   private var pendingFolderPickedPath: String? = null
+  private var pendingQrScanResult: String? = null
   private var pendingDlResultReqId: String? = null
   private var pendingDlResultOk: Boolean = false
   private var drawerWidthPx: Int = 0
@@ -1214,6 +1223,17 @@ class MainActivity : TauriActivity() {
         } catch (e: Exception) {
           Log.w(tag, "[folder] onActivityResult failed: ${e.message}")
         }
+      }
+    } else if (requestCode == 47833 && resultCode == android.app.Activity.RESULT_OK) {
+      // QR Scanner result
+      val scannedResult = data?.getStringExtra("SCAN_RESULT") ?: data?.getStringExtra("qr_code") ?: ""
+      if (scannedResult.isNotEmpty()) {
+        mainHandler.post {
+          pendingQrScanResult = scannedResult
+          flushPendingLocalUiCallbacks()
+        }
+      } else {
+        Log.w(tag, "[qr] onActivityResult returned empty result")
       }
     }
   }
@@ -2075,6 +2095,15 @@ class MainActivity : TauriActivity() {
       try {
         wv.evaluateJavascript("try{if(window.__admOnDlResult){window.__admOnDlResult($qId,$ok);}}catch(_){}", null)
         pendingDlResultReqId = null
+      } catch (_: Throwable) {
+      }
+    }
+    val qrResult = pendingQrScanResult
+    if (qrResult != null) {
+      try {
+        val quoted = JSONObject.quote(qrResult)
+        wv.evaluateJavascript("try{if(window.__admOnQrScanned){window.__admOnQrScanned(JSON.parse($quoted));}}catch(_){}", null)
+        pendingQrScanResult = null
       } catch (_: Throwable) {
       }
     }
@@ -3744,6 +3773,33 @@ class MainActivity : TauriActivity() {
         }
       }
       return ""
+    }
+
+    @JavascriptInterface
+    fun startQrScan(): String {
+      if (!trusted("startQrScan")) return ""
+      // Try explicit ZXing scanner first
+      val intent = Intent("com.google.zxing.client.android.SCAN").apply {
+        putExtra("SCAN_FORMATS", "QR_CODE")
+        addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
+      }
+      val requestCode = 47833
+      mainHandler.post {
+        try {
+          startActivityForResult(intent, requestCode)
+        } catch (_: Exception) {
+          // If ZXing is not installed, try a generic barcode scanner intent
+          try {
+            val genericIntent = Intent(Intent.ACTION_SCAN).apply {
+              putExtra("SCAN_MODE", "QR_MODE")
+            }
+            startActivityForResult(genericIntent, requestCode)
+          } catch (e: Exception) {
+            Log.w(tag, "[qr] startQrScan failed: ${e.message}")
+          }
+        }
+      }
+      return "pending"
     }
 
     @JavascriptInterface

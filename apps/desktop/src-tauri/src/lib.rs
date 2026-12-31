@@ -8972,6 +8972,28 @@ async fn resolve_folder_uri(uri: String) -> Result<String, String> {
 }
 
 #[tauri::command]
+async fn start_qr_scan(app: AppHandle) -> Result<String, String> {
+    #[cfg(target_os = "android")]
+    {
+        // Ask the native Android bridge to launch the QR scanner.
+        // The result arrives asynchronously through window.__admOnQrScanned(data).
+        let win = app
+            .get_webview_window("main")
+            .ok_or_else(|| "Main webview is unavailable".to_string())?;
+        win.eval(
+            "(function(){try{if(window.AdmBridge&&typeof window.AdmBridge.startQrScan==='function'){window.AdmBridge.startQrScan();}}catch(_){}})()",
+        )
+        .map_err(|e| e.to_string())?;
+        Ok("pending".to_string())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Err("QR scanner is only available on Android".to_string())
+    }
+}
+
+#[tauri::command]
 async fn browser_control(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -9965,7 +9987,8 @@ pub fn run() {
             get_settings,
             save_settings,
             pick_folder,
-            resolve_folder_uri
+            resolve_folder_uri,
+            start_qr_scan
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

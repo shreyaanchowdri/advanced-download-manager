@@ -481,7 +481,7 @@ const ICON_PATHS: Record<IconName, ReactNode> = {
   ),
 };
 
-function Icon({ name, className = 'h-4 w-4' }: { name: IconName; className?: string }) {
+export function Icon({ name, className = 'h-4 w-4' }: { name: IconName; className?: string }) {
   return (
     <svg
       viewBox="0 0 24 24"
@@ -717,7 +717,7 @@ function computeFoldersFromOffer(files: { relativePath: string }[], emptyDirs: s
 }
 
 function formatEta(sec?: number): string {
-  if (sec === undefined || sec === null || !Number.isFinite(sec) || sec < 0) return 'âˆž';
+  if (sec === undefined || sec === null || !Number.isFinite(sec) || sec < 0) return '∞';
   if (sec < 60) return `${sec}s`;
   const m = Math.floor(sec / 60);
   const s = sec % 60;
@@ -988,6 +988,29 @@ export default function App() {
     setToastMsg(msg);
     setTimeout(() => setToastMsg((prev) => (prev === msg ? null : prev)), 2500);
   }, []);
+  useEffect(() => {
+    // Set up global handler for native Android QR scan callback
+    // The native code calls window.__admOnQrScanned(data) with the scanned QR payload
+    (window as any).__admOnQrScanned = (data: { host: string; pin: string; port?: number; name?: string }) => {
+      if (data?.host) {
+        setPcTargetHost(data.host);
+        try {
+          localStorage.setItem('adm_pc_handoff_target', data.host);
+        } catch {}
+      }
+      if (data?.pin) {
+        setPcTargetToken(data.pin);
+        try {
+          localStorage.setItem('adm_pc_handoff_token', data.pin);
+        } catch {}
+        showToast(data.name ? `Paired with ${data.name}` : 'Device paired successfully');
+      }
+    };
+    return () => {
+      delete (window as any).__admOnQrScanned;
+    };
+  }, [showToast]);
+
   const [showFiltersModal, setShowFiltersModal] = useState(false);
   const [manualHostInput, setManualHostInput] = useState('');
   const [captureFilter, setCaptureFilter] = useState<'all' | 'video' | 'audio' | 'documents' | 'subtitles' | 'torrents'>('all');
@@ -1651,9 +1674,9 @@ export default function App() {
             }
           }
           if ((t.uploadSpeedBytesPerSecond ?? 0) > 0 && norm !== 'paused') {
-            parts.push(`â†‘ ${formatBytes(t.uploadSpeedBytesPerSecond ?? 0)}/s`);
+            parts.push(`↑ ${formatBytes(t.uploadSpeedBytesPerSecond ?? 0)}/s`);
           }
-          return parts.join(' â€¢ ');
+          return parts.join(' • ');
         })(),
         error: t.error,
         raw: t,
@@ -2077,7 +2100,7 @@ export default function App() {
     }
     if (!isTauri || sendingLocalFiles) return;
     if (!transferPing || !transferPing.online || !transferPing.authorized) {
-      showToast('Target device is not reachable â€” check IP and pairing code');
+      showToast('Target device is not reachable — check IP and pairing code');
       return;
     }
     // Before-send check: show paired target device info and transfer details
@@ -2093,13 +2116,13 @@ export default function App() {
     const hasMoreFiles = preview.files.length > 8 ? `\n... + ${preview.files.length - 8} more` : '';
     const transferType = preview.source === 'native' ? 'Native Pick' : 'Web Files';
     const ok = window.confirm(
-      `Device Transfer â€” Send ${filesCount} file${filesCount !== 1 ? 's' : ''} (${modeLabel})\n\n` +
+      `Device Transfer — Send ${filesCount} file${filesCount !== 1 ? 's' : ''} (${modeLabel})\n\n` +
         `Target: ${(handoffStatus?.deviceName || '').trim() || (isAndroid ? 'Android Device' : 'ADM Device')}\n` +
         `IP: ${transferPing.online ? 'Connected' : 'Offline'} (port 47832)\n` +
         `Total size: ${totalSize}\n` +
         `Transfer type: ${transferType}\n\n` +
         `Files:\n${fileListItems}${hasMoreFiles}\n\n` +
-        `Health check: probing port 47832 on ${host} â€¦\n\n` +
+        `Health check: probing port 47832 on ${host} …\n\n` +
         `This will stream raw binary over Wi-Fi. Continue?`
     );
     if (!ok) {
@@ -2834,7 +2857,7 @@ export default function App() {
     };
     if (cleaned.proxyUrl && !/^(https?|socks5h?):\/\//i.test(cleaned.proxyUrl)) {
       setErrorMsg('Proxy URL must start with http://, https://, socks5://, or socks5h://');
-      showToast('Invalid proxy URL â€” settings not saved');
+      showToast('Invalid proxy URL — settings not saved');
       return;
     }
     setSettings(cleaned);
@@ -2958,7 +2981,7 @@ export default function App() {
     if (!q) return;
     const found = (window as unknown as { find?: (q: string) => boolean }).find?.(q);
     if (!found) {
-      showToast('Embedded WebView content is isolated â€” use Open in external browser for full-page Find');
+      showToast('Embedded WebView content is isolated — use Open in external browser for full-page Find');
     }
   }
 
@@ -3003,6 +3026,7 @@ export default function App() {
             setReceiveAccepting(false);
           }
         }}
+        onClose={() => setPendingTransfer(null)}
       />
       {/* Top Toolbar (Desktop) / Clean Header (Mobile) */}
       <header className="flex shrink-0 items-center justify-between gap-2 border-b border-[#1E292B] bg-[#12181A] px-3 py-2 md:px-4">
@@ -3150,12 +3174,12 @@ export default function App() {
             {themeMode === 'system' ? 'System' : themeMode === 'light' ? 'Light' : 'Dark'}
           </button>
           <div className="flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-semibold text-emerald-400 tabular-nums">
-            â†“ {formatBytes(totalSpeed)}/s
+            ↓ {formatBytes(totalSpeed)}/s
           </div>
         </div>
       </header>
 
-      {/* Quick Add URL / Magnet / .torrent bar â€” Transfers screen only */}
+      {/* Quick Add URL / Magnet / .torrent bar — Transfers screen only */}
       {view === 'transfers' && (
         <form
           onSubmit={handleAddDownload}
@@ -3585,7 +3609,7 @@ export default function App() {
                                       ? `${formatBytes(metaRx)} / ${formatBytes(metaTotal)}`
                                       : isCheckingInit
                                         ? 'Checking files'
-                                        : `Waiting for peers${elapsed > 0 ? ` â€¢ ${elapsed}s` : 'â€¦'}`
+                                        : `Waiting for peers${elapsed > 0 ? ` • ${elapsed}s` : ''}`
                                     : norm === 'completed'
                                       ? item.status === 'seeding'
                                         ? 'Seeding'
@@ -3597,7 +3621,7 @@ export default function App() {
                                           : item.etaSeconds !== undefined
                                             ? `ETA ${formatEta(item.etaSeconds)}`
                                             : norm === 'downloading'
-                                              ? 'ETA â€”'
+                                              ? 'ETA —'
                                               : ''}
                                 </div>
                               </div>
@@ -3638,7 +3662,7 @@ export default function App() {
                           </div>
                         )}
 
-                        {/* Slim progress bar â€” indeterminate while a torrent is initializing */}
+                        {/* Slim progress bar — indeterminate while a torrent is initializing */}
                         <div className="mt-2.5 flex items-center gap-2">
                           {isInit ? (
                             <>
@@ -3647,7 +3671,7 @@ export default function App() {
                               </div>
                               <span className="flex items-center gap-1 text-[10px] font-medium text-emerald-300 tabular-nums">
                                 <span className="adm-pulse-dot h-1.5 w-1.5 rounded-full bg-emerald-400" />
-                                {metaTotal > 0 ? `${pct.toFixed(0)}%` : isCheckingInit ? 'Checkingâ€¦' : `${elapsed}s`}
+                                {metaTotal > 0 ? `${pct.toFixed(0)}%` : isCheckingInit ? 'Checking…' : `${elapsed}s`}
                               </span>
                             </>
                           ) : (
@@ -3801,7 +3825,7 @@ export default function App() {
                                   className="flex min-h-[36px] items-center gap-1 rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1 text-[11px] text-sky-300 disabled:opacity-40 active:bg-[#1E292B]"
                                   title="Send to paired PC"
                                 >
-                                  <Icon name="send" className="h-3 w-3" /> {sendingKey === item.key ? 'Sendingâ€¦' : 'Send'}
+                                  <Icon name="send" className="h-3 w-3" /> {sendingKey === item.key ? 'Sending…' : 'Send'}
                                 </button>
                               )}
                               <button
@@ -3996,7 +4020,7 @@ export default function App() {
                               </div>
                               <span className="w-9 text-right text-[11px] text-slate-400 tabular-nums">
                                 {isInit && (item.raw.metadataBytesTotal ?? 0) === 0
-                                  ? 'â€¦'
+                                  ? '…'
                                   : `${pct.toFixed(0)}%`}
                               </span>
                             </div>
@@ -4016,7 +4040,7 @@ export default function App() {
                           </td>
                           <td className="px-2 py-2 font-medium text-emerald-400 tabular-nums">
                             {isInit
-                              ? 'â€”'
+                              ? '—'
                               : norm === 'completed' || item.speedBytesPerSecond <= 0
                                 ? '0 B/s'
                                 : `${formatBytes(item.speedBytesPerSecond)}/s`}
@@ -4024,7 +4048,7 @@ export default function App() {
                           <td className="px-2 py-2 text-slate-400 tabular-nums">
                             {isInit
                               ? (item.raw.metadataBytesTotal ?? 0) > 0
-                                ? `${formatBytes(item.raw.metadataBytesReceived ?? 0)} / ${formatBytes(item.raw.metadataBytesTotal ?? 0)} Â· ${pct.toFixed(0)}%`
+                                ? `${formatBytes(item.raw.metadataBytesReceived ?? 0)} / ${formatBytes(item.raw.metadataBytesTotal ?? 0)} · ${pct.toFixed(0)}%`
                                 : 'Initializing'
                               : norm === 'completed'
                                 ? 'Completed'
@@ -4032,7 +4056,7 @@ export default function App() {
                                   ? 'Paused'
                                   : item.etaSeconds !== undefined
                                     ? formatEta(item.etaSeconds)
-                                    : 'â€”'}
+                                    : '—'}
                           </td>
                           <td
                             className="px-2 py-2 text-right"
@@ -4078,7 +4102,7 @@ export default function App() {
                                   className="rounded-md border border-sky-500/30 px-1.5 py-0.5 text-[11px] text-sky-300 hover:bg-sky-500/10 disabled:opacity-40"
                                   title="Send to paired PC"
                                 >
-                                  {sendingKey === item.key ? 'Sendingâ€¦' : 'Send'}
+                                  {sendingKey === item.key ? 'Sending…' : 'Send'}
                                 </button>
                               )}
                               <button
@@ -4166,7 +4190,7 @@ export default function App() {
                   onClick={() => setInspectorOpen((v) => !v)}
                   className="text-[11px] text-neutral-400 hover:text-neutral-200"
                 >
-                  {inspectorOpen ? 'â–¾ Minimize' : 'â–´ Expand'}
+                  {inspectorOpen ? '▾ Minimize' : '▴ Expand'}
                 </button>
               </div>
 
@@ -4318,7 +4342,7 @@ export default function App() {
                   disabled={mediaBusy || !mediaUrl.trim()}
                   className="flex min-h-[42px] shrink-0 items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-400 disabled:opacity-50"
                 >
-                  {mediaBusy ? 'Analyzingâ€¦' : 'Analyze Stream'}
+                  {mediaBusy ? 'Analyzing…' : 'Analyze Stream'}
                 </button>
               </form>
 
@@ -4410,7 +4434,7 @@ export default function App() {
                       className="flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-5 py-2 text-sm font-semibold text-white hover:bg-emerald-400 disabled:opacity-40"
                     >
                       <Icon name="download" className="h-4 w-4" />
-                      {mediaBusy ? 'Startingâ€¦' : 'Download Stream'}
+                      {mediaBusy ? 'Starting…' : 'Download Stream'}
                     </button>
                   </div>
                 </div>
@@ -4672,7 +4696,16 @@ export default function App() {
                     {isAndroid && (
                       <button
                         type="button"
-                        onClick={() => showToast('Scan the Device QR Code from the receiving device')}
+                        onClick={async () => {
+                          try {
+                            const result = await invoke('start_qr_scan');
+                            if (result !== 'pending') {
+                              showToast('QR scan completed');
+                            }
+                          } catch (e) {
+                            showToast('QR scanner not available');
+                          }
+                        }}
                         className="flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-xl border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs font-semibold text-sky-300 hover:bg-sky-500/20"
                       >
                         Scan QR Code
@@ -4899,7 +4932,7 @@ export default function App() {
                     title="Browser Menu"
                     aria-label="Browser menu"
                   >
-                    â‹®
+                    ⋮
                   </button>
                 </form>
                 <div className="mt-1 h-[2px] w-full overflow-hidden rounded-full bg-neutral-800">
@@ -5011,7 +5044,7 @@ export default function App() {
                 </div>
               )}
 
-              {/* Right-Side Slide-Over Browser Drawer (â‹®) */}
+              {/* Right-Side Slide-Over Browser Drawer (⋮) */}
               {showBrowserMenu && (
                 <div
                   className="fixed inset-0 z-50 flex justify-end bg-black/60 backdrop-blur-sm"
@@ -5993,7 +6026,7 @@ export default function App() {
                       aria-label="Go"
                     >
                       {scanning ? (
-                        <span className="adm-pulse-dot text-xs">â€¦</span>
+                        <span className="adm-pulse-dot text-xs">…</span>
                       ) : (
                         <Icon name="arrowRight" className="h-4 w-4" />
                       )}
@@ -6270,7 +6303,7 @@ export default function App() {
                   <p className="mt-1 text-[11px] text-neutral-500 tabular-nums">
                     {Number(settings.globalSpeedLimitBps) > 0
                       ? `Cap: ${formatBytes(Number(settings.globalSpeedLimitBps))}/s`
-                      : 'Unlimited â€” uses full available bandwidth'}
+                      : 'Unlimited — uses full available bandwidth'}
                   </p>
                 </div>
                 <div>
@@ -6297,7 +6330,7 @@ export default function App() {
                           setSettings(nextSettings);
                           try {
                             if (isTauri) await invoke('save_settings', { settings: nextSettings });
-                            showToast(`Speed preset: ${label} (${conns} segments) â€” saved`);
+                            showToast(`Speed preset: ${label} (${conns} segments) — saved`);
                           } catch (e) {
                             setErrorMsg(String(e));
                             showToast('Could not save speed preset');
@@ -6502,7 +6535,7 @@ export default function App() {
               <SettingsCard icon="info" title="About Advanced DM" subtitle="Version, engine, and diagnostics">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="text-[11px] text-neutral-400">
-                    v0.1.0 â€¢ {isAndroid ? 'Android' : 'Desktop'} â€¢ HTTP Range + HLS/DASH + librqbit 9.1.0
+                    v0.1.0 • {isAndroid ? 'Android' : 'Desktop'} • HTTP Range + HLS/DASH + librqbit 9.1.0
                   </div>
                   <button
                     type="button"
@@ -6543,7 +6576,7 @@ export default function App() {
                   onClick={handleResetDefaults}
                   className="flex min-h-[42px] items-center gap-1.5 rounded-xl border border-[#1E292B] bg-[#0B0F10] px-4 py-2 text-sm text-neutral-300 hover:bg-[#1E292B] disabled:opacity-50"
                 >
-                  <Icon name="retry" className="h-4 w-4" /> {resettingSettings ? 'Resettingâ€¦' : 'Reset Defaults'}
+                  <Icon name="retry" className="h-4 w-4" /> {resettingSettings ? 'Resetting…' : 'Reset Defaults'}
                 </button>
                 {savedNotice && (
                   <span className="flex items-center gap-1 text-sm font-medium text-emerald-400">
@@ -6963,7 +6996,7 @@ export default function App() {
                                 onChange={() => setQpSelectedAudioIdx(idx)}
                                 className="accent-emerald-500"
                               />
-                              <span className="text-xs text-neutral-200 truncate">{a.name} â€” {a.language}</span>
+                              <span className="text-xs text-neutral-200 truncate">{a.name} — {a.language}</span>
                             </label>
                           ))}
                         </div>
@@ -6995,7 +7028,7 @@ export default function App() {
                                 }
                                 className="accent-amber-500"
                               />
-                              <span className="text-xs text-neutral-200 truncate">{s.name} â€” {s.language}</span>
+                              <span className="text-xs text-neutral-200 truncate">{s.name} — {s.language}</span>
                             </label>
                           ))}
                         </div>
