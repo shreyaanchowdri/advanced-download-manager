@@ -937,7 +937,6 @@ class DownloadForegroundService : Service() {
 import android.app.AlertDialog
 import android.app.Dialog
 import android.content.ActivityNotFoundException
-import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -961,7 +960,6 @@ import android.os.Looper
 import android.os.Message
 import android.text.InputType
 import android.text.TextUtils
-import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -999,14 +997,9 @@ import android.widget.TextView
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.widget.Toast
-import com.google.android.gms.common.GoogleApiAvailability
-import android.content.pm.PackageManager
-import androidx.activity.result.ActivityResultContracts
-import androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult
-import androidx.activity.result.ActivityResultLauncher
-import androidx.fragment.app.FragmentActivity
 import android.content.Intent
 import android.util.Log
+import android.content.pm.PackageManager
 import androidx.activity.enableEdgeToEdge
 import androidx.documentfile.provider.DocumentFile
 import androidx.core.content.FileProvider
@@ -3790,7 +3783,7 @@ class MainActivity : TauriActivity() {
         } catch (_: Exception) {
           // If ZXing is not installed, try a generic barcode scanner intent
           try {
-            val genericIntent = Intent(Intent.ACTION_SCAN).apply {
+            val genericIntent = Intent("com.google.zxing.client.android.SCAN").apply {
               putExtra("SCAN_MODE", "QR_MODE")
             }
             startActivityForResult(genericIntent, requestCode)
