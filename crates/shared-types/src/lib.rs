@@ -142,9 +142,21 @@ pub struct TorrentProgress {
     pub upload_speed_bytes_per_second: u64,
     #[serde(default)]
     pub peers_connected: usize,
+    #[serde(default)]
+    pub peers_seen: usize,
+    #[serde(default)]
+    pub peers_live: usize,
+    #[serde(default)]
+    pub seeders: usize,
     pub percentage: f64,
     pub status: String,
     pub error: Option<String>,
+    #[serde(default)]
+    pub elapsed_seconds: u64,
+    #[serde(default)]
+    pub metadata_bytes_received: u64,
+    #[serde(default)]
+    pub metadata_bytes_total: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -179,9 +191,17 @@ pub struct TorrentDetails {
     pub peers_seen: usize,
     pub peers_queued: usize,
     pub peers_connecting: usize,
+    #[serde(default)]
+    pub seeders: usize,
     pub file_count: usize,
     pub files: Vec<TorrentFileInfo>,
     pub trackers: Vec<String>,
+    #[serde(default)]
+    pub elapsed_seconds: u64,
+    #[serde(default)]
+    pub metadata_bytes_received: u64,
+    #[serde(default)]
+    pub metadata_bytes_total: u64,
 }
 
 fn default_true() -> bool {

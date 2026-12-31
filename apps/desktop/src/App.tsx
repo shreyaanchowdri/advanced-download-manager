@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { SpeedGraph } from './components/SpeedGraph';
@@ -39,6 +39,8 @@ interface MediaQuality {
   durationSecs?: number;
   estimatedSizeBytes?: number;
   segmentsCount?: number;
+  codecs?: string;
+  audioGroup?: string;
 }
 
 interface MediaAudioTrack {
@@ -61,6 +63,7 @@ interface MediaAnalysis {
   masterUrl: string;
   qualities: MediaQuality[];
   audioTracks: MediaAudioTrack[];
+  subtitleTracks: MediaAudioTrack[];
   segmentsCount: number;
   protection: DrmReport;
   durationSecs?: number;
@@ -121,6 +124,381 @@ function formatTabTitle(rawUrl: string): string {
   }
 }
 
+type IconName =
+  | 'transfers'
+  | 'media'
+  | 'browser'
+  | 'settings'
+  | 'sun'
+  | 'moon'
+  | 'auto'
+  | 'link'
+  | 'plus'
+  | 'search'
+  | 'x'
+  | 'pause'
+  | 'play'
+  | 'retry'
+  | 'trash'
+  | 'check'
+  | 'folder'
+  | 'shield'
+  | 'copy'
+  | 'send'
+  | 'list'
+  | 'info'
+  | 'clock'
+  | 'wifi'
+  | 'lock'
+  | 'refresh'
+  | 'file'
+  | 'magnet'
+  | 'film'
+  | 'music'
+  | 'archive'
+  | 'chevronDown'
+  | 'chevronRight'
+  | 'arrowLeft'
+  | 'arrowRight'
+  | 'star'
+  | 'download'
+  | 'external'
+  | 'home'
+  | 'monitor'
+  | 'route'
+  | 'database'
+  | 'activity'
+  | 'smartphone'
+  | 'sliders'
+  | 'alert';
+
+const ICON_PATHS: Record<IconName, ReactNode> = {
+  transfers: (
+    <>
+      <path d="M12 3v12" />
+      <path d="m7 10 5 5 5-5" />
+      <path d="M5 21h14" />
+    </>
+  ),
+  media: (
+    <>
+      <rect x="3" y="4" width="18" height="16" rx="3" />
+      <path d="m10 9 5 3-5 3V9Z" />
+    </>
+  ),
+  browser: (
+    <>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M3 12h18" />
+      <path d="M12 3c2.8 2.6 4.2 5.6 4.2 9s-1.4 6.4-4.2 9c-2.8-2.6-4.2-5.6-4.2-9S9.2 5.6 12 3Z" />
+    </>
+  ),
+  settings: (
+    <>
+      <circle cx="12" cy="12" r="3" />
+      <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.11-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 8.9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 8.96 4.6H9a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9v.04a1.7 1.7 0 0 0 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1Z" />
+    </>
+  ),
+  sun: (
+    <>
+      <circle cx="12" cy="12" r="4" />
+      <path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" />
+    </>
+  ),
+  moon: <path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z" />,
+  auto: (
+    <>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M12 3a9 9 0 0 1 0 18Z" fill="currentColor" stroke="none" />
+    </>
+  ),
+  link: (
+    <>
+      <path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7" />
+      <path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7" />
+    </>
+  ),
+  plus: <path d="M12 5v14M5 12h14" />,
+  search: (
+    <>
+      <circle cx="11" cy="11" r="7" />
+      <path d="m20 20-3.5-3.5" />
+    </>
+  ),
+  x: <path d="M18 6 6 18M6 6l12 12" />,
+  pause: (
+    <>
+      <rect x="6" y="4" width="4" height="16" rx="1" fill="currentColor" stroke="none" />
+      <rect x="14" y="4" width="4" height="16" rx="1" fill="currentColor" stroke="none" />
+    </>
+  ),
+  play: <path d="M7 4.5v15l12-7.5-12-7.5Z" fill="currentColor" stroke="none" />,
+  retry: (
+    <>
+      <path d="M3 12a9 9 0 0 1 15.5-6.3L21 8" />
+      <path d="M21 3v5h-5" />
+      <path d="M21 12a9 9 0 0 1-15.5 6.3L3 16" />
+      <path d="M3 21v-5h5" />
+    </>
+  ),
+  trash: (
+    <>
+      <path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13" />
+    </>
+  ),
+  check: <path d="m5 12 4.5 4.5L19 7" />,
+  folder: <path d="M3 6a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6Z" />,
+  shield: <path d="M12 3 4.5 6v5.5c0 4.4 3 8.1 7.5 9.5 4.5-1.4 7.5-5.1 7.5-9.5V6L12 3Z" />,
+  copy: (
+    <>
+      <rect x="9" y="9" width="11" height="11" rx="2" />
+      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+    </>
+  ),
+  send: (
+    <>
+      <path d="M21 3 10 14" />
+      <path d="M21 3 15 21l-5-7-7-5 18-6Z" />
+    </>
+  ),
+  list: <path d="M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01" />,
+  info: (
+    <>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M12 11v6M12 7.5h.01" />
+    </>
+  ),
+  clock: (
+    <>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M12 7v5l3 2" />
+    </>
+  ),
+  wifi: (
+    <>
+      <path d="M2.5 9a15 15 0 0 1 19 0" />
+      <path d="M5.5 12.5a10 10 0 0 1 13 0" />
+      <path d="M8.5 16a5 5 0 0 1 7 0" />
+      <path d="M12 19.5h.01" />
+    </>
+  ),
+  lock: (
+    <>
+      <rect x="4" y="10" width="16" height="11" rx="2.5" />
+      <path d="M8 10V7a4 4 0 0 1 8 0v3" />
+    </>
+  ),
+  refresh: (
+    <>
+      <path d="M20 11a8 8 0 0 0-14.5-4.4L4 8" />
+      <path d="M4 4v4h4" />
+      <path d="M4 13a8 8 0 0 0 14.5 4.4L20 16" />
+      <path d="M20 20v-4h-4" />
+    </>
+  ),
+  file: (
+    <>
+      <path d="M6 3h8l4 4v14H6V3Z" />
+      <path d="M14 3v4h4" />
+    </>
+  ),
+  magnet: (
+    <>
+      <path d="M5 4v8a7 7 0 0 0 14 0V4h-4v8a3 3 0 0 1-6 0V4H5Z" />
+      <path d="M5 8h4M15 8h4" />
+    </>
+  ),
+  film: (
+    <>
+      <rect x="3" y="4" width="18" height="16" rx="2.5" />
+      <path d="M7 4v16M17 4v16M3 9h4M3 15h4M17 9h4M17 15h4" />
+    </>
+  ),
+  music: (
+    <>
+      <path d="M9 18V5l11-2v13" />
+      <circle cx="6.5" cy="18" r="2.5" />
+      <circle cx="17.5" cy="16" r="2.5" />
+    </>
+  ),
+  archive: (
+    <>
+      <rect x="3" y="4" width="18" height="5" rx="1.5" />
+      <path d="M5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9M10 13h4" />
+    </>
+  ),
+  chevronDown: <path d="m6 9 6 6 6-6" />,
+  chevronRight: <path d="m9 6 6 6-6 6" />,
+  arrowLeft: (
+    <>
+      <path d="M19 12H5" />
+      <path d="m11 6-6 6 6 6" />
+    </>
+  ),
+  arrowRight: (
+    <>
+      <path d="M5 12h14" />
+      <path d="m13 6 6 6-6 6" />
+    </>
+  ),
+  star: <path d="m12 3 2.7 5.6 6.1.8-4.5 4.3 1.1 6.1L12 17l-5.4 2.8 1.1-6.1-4.5-4.3 6.1-.8L12 3Z" />,
+  download: (
+    <>
+      <path d="M12 4v11" />
+      <path d="m7 11 5 5 5-5" />
+      <path d="M4 20h16" />
+    </>
+  ),
+  external: (
+    <>
+      <path d="M14 4h6v6" />
+      <path d="M20 4 10 14" />
+      <path d="M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4" />
+    </>
+  ),
+  home: (
+    <>
+      <path d="m3 11 9-8 9 8" />
+      <path d="M5 10v10h14V10" />
+    </>
+  ),
+  monitor: (
+    <>
+      <rect x="3" y="4" width="18" height="12" rx="2" />
+      <path d="M9 20h6M12 16v4" />
+    </>
+  ),
+  route: (
+    <>
+      <circle cx="6" cy="19" r="2.5" />
+      <circle cx="18" cy="5" r="2.5" />
+      <path d="M8.5 19H15a3.5 3.5 0 0 0 0-7H9a3.5 3.5 0 0 1 0-7h6.5" />
+    </>
+  ),
+  database: (
+    <>
+      <ellipse cx="12" cy="5.5" rx="8" ry="3" />
+      <path d="M4 5.5v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6" />
+      <path d="M4 11.5v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6" />
+    </>
+  ),
+  activity: <path d="M3 12h4l3-8 4 16 3-8h4" />,
+  smartphone: (
+    <>
+      <rect x="7" y="2.5" width="10" height="19" rx="2.5" />
+      <path d="M11 18.5h2" />
+    </>
+  ),
+  sliders: <path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0M14 4v4M8 10v4M16 16v4" />,
+  alert: (
+    <>
+      <path d="M12 3.5 2.5 20h19L12 3.5Z" />
+      <path d="M12 10v4M12 17h.01" />
+    </>
+  ),
+};
+
+function Icon({ name, className = 'h-4 w-4' }: { name: IconName; className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      {ICON_PATHS[name]}
+    </svg>
+  );
+}
+
+function SettingsCard({
+  icon,
+  title,
+  subtitle,
+  action,
+  children,
+}: {
+  icon: IconName;
+  title: string;
+  subtitle?: string;
+  action?: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <section className="rounded-2xl border border-[#1E292B] bg-[#12181A] p-4">
+      <div className="mb-3.5 flex items-start justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-emerald-500/25 bg-emerald-500/10 text-emerald-400">
+            <Icon name={icon} className="h-4 w-4" />
+          </div>
+          <div className="min-w-0">
+            <h3 className="text-[13px] font-semibold text-neutral-100">{title}</h3>
+            {subtitle && <p className="text-[11px] leading-snug text-neutral-500">{subtitle}</p>}
+          </div>
+        </div>
+        {action && <div className="shrink-0">{action}</div>}
+      </div>
+      <div className="space-y-3">{children}</div>
+    </section>
+  );
+}
+
+function ToggleRow({
+  title,
+  subtitle,
+  checked,
+  onChange,
+}: {
+  title: string;
+  subtitle?: string;
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  return (
+    <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-[#1E292B] bg-[#0B0F10]/60 px-3 py-2.5">
+      <div className="min-w-0">
+        <div className="text-xs font-medium text-neutral-200">{title}</div>
+        {subtitle && <div className="mt-0.5 text-[11px] leading-snug text-neutral-500">{subtitle}</div>}
+      </div>
+      <input
+        type="checkbox"
+        checked={checked}
+        onChange={(e) => onChange(e.target.checked)}
+        className="h-[18px] w-[18px] shrink-0 accent-emerald-500"
+      />
+    </label>
+  );
+}
+
+async function copyToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // fall through to legacy path
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 type UnifiedTransfer =
   | {
       key: string;
@@ -175,11 +553,24 @@ function normalizeStatus(status: string): StatusFilter | 'other' {
   if (s === 'downloading' || s === 'connecting' || s === 'analyzing' || s === 'verifying' || s === 'finalizing' || s === 'live') {
     return 'downloading';
   }
-  if (s === 'completed') return 'completed';
+  if (s === 'completed' || s === 'seeding' || s === 'finished') return 'completed';
   if (s === 'paused' || s === 'pausing') return 'paused';
-  if (s === 'queued' || s === 'initializing') return 'queued';
+  if (s === 'queued' || s === 'initializing' || s === 'checking' || s === 'restoring') return 'queued';
   if (s === 'failed' || s === 'error' || s === 'cancelled') return 'failed';
   return 'other';
+}
+
+function cleanMetaText(value?: string | null): string {
+  const s = (value ?? '').trim();
+  return s && s.toLowerCase() !== 'null' && s.toLowerCase() !== 'undefined' ? s : '';
+}
+
+// Never surface app-private Android package paths in user-facing summaries.
+function friendlyDestination(path?: string | null): string {
+  const p = (path ?? '').trim();
+  if (!p) return 'Not set';
+  if (/com\.adm\.desktop|\/Android\/data\//i.test(p)) return 'App storage (default)';
+  return p;
 }
 
 function statusBadgeClass(status: string): string {
@@ -285,13 +676,23 @@ export default function App() {
     liveProgressNotifications: true,
     completionNotifications: true,
   });
-  const [folderPickerOpen, setFolderPickerOpen] = useState(false);
+
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const applyPickedFolderRef = useRef<(path: string) => void>(() => {});
+  const sendFileInputRef = useRef<HTMLInputElement | null>(null);
+  const sendFolderInputRef = useRef<HTMLInputElement | null>(null);
+  const [sendingLocalFiles, setSendingLocalFiles] = useState(false);
+
   const [destError, setDestError] = useState<string | null>(null);
   const [urlInput, setUrlInput] = useState('');
   const [customDest, setCustomDest] = useState('');
   const [addingTransfer, setAddingTransfer] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [errorExpanded, setErrorExpanded] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
+  const [sendingKey, setSendingKey] = useState<string | null>(null);
+  const [resettingSettings, setResettingSettings] = useState(false);
 
   // Media Grabber
   const [mediaUrl, setMediaUrl] = useState('');
@@ -303,10 +704,40 @@ export default function App() {
   const [mediaBusy, setMediaBusy] = useState(false);
 
   // Integrated Browser
-  const [tabs, setTabs] = useState<BrowserTab[]>([
-    { id: 'tab-1', title: 'Start', url: '' },
-  ]);
-  const [activeTabId, setActiveTabId] = useState('tab-1');
+  const [tabs, setTabs] = useState<BrowserTab[]>(() => {
+    try {
+      const raw = localStorage.getItem('adm_browser_tabs');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          const restored = parsed
+            .filter((t) => t && typeof t.id === 'string')
+            .map((t) => ({
+              id: String(t.id),
+              title: typeof t.title === 'string' ? t.title : 'Start',
+              url: typeof t.url === 'string' ? t.url : '',
+            }));
+          if (restored.length > 0) return restored;
+        }
+      }
+    } catch {
+      // ignore malformed stored tabs
+    }
+    return [{ id: 'tab-1', title: 'Start', url: '' }];
+  });
+  const [activeTabId, setActiveTabId] = useState(() => {
+    try {
+      const saved = localStorage.getItem('adm_browser_active_tab');
+      if (saved) {
+        const raw = localStorage.getItem('adm_browser_tabs');
+        const parsed = raw ? JSON.parse(raw) : null;
+        if (Array.isArray(parsed) && parsed.some((t) => t && t.id === saved)) return saved;
+      }
+    } catch {
+      // ignore
+    }
+    return 'tab-1';
+  });
   const activeTabIdRef = useRef(activeTabId);
   activeTabIdRef.current = activeTabId;
   const [browserUrl, setBrowserUrl] = useState('');
@@ -327,8 +758,10 @@ export default function App() {
   const [browseResult, setBrowseResult] = useState<BrowsePageResult | null>(null);
   const [showCapturedDrawer, setShowCapturedDrawer] = useState(false);
   const [showBrowserMenu, setShowBrowserMenu] = useState(false);
+  const [browserMenuPanel, setBrowserMenuPanel] = useState<'menu' | 'bookmarks' | 'history'>('menu');
   const [browserPaneActive, setBrowserPaneActive] = useState(false);
   const browserPaneRef = useRef<HTMLDivElement | null>(null);
+  const openAddSheetFromCaptureRef = useRef<(item: CapturedMediaItem) => Promise<void>>(async () => {});
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
   const [showCategoryDrawer, setShowCategoryDrawer] = useState(false);
   const [addSheetData, setAddSheetData] = useState<AddDownloadSheetData | null>(null);
@@ -360,6 +793,12 @@ export default function App() {
     return { video: true, audio: true, documents: true, subtitles: true, torrents: true };
   });
   const [selectedCapturedUrls, setSelectedCapturedUrls] = useState<string[]>([]);
+  const [qualityPickerItem, setQualityPickerItem] = useState<CapturedMediaItem | null>(null);
+  const [qualityPickerAnalysis, setQualityPickerAnalysis] = useState<MediaAnalysis | null>(null);
+  const [qualityPickerLoading, setQualityPickerLoading] = useState(false);
+  const [qpSelectedQualityIdx, setQpSelectedQualityIdx] = useState(0);
+  const [qpSelectedAudioIdx, setQpSelectedAudioIdx] = useState(-1);
+  const [qpSelectedSubtitleIdxs, setQpSelectedSubtitleIdxs] = useState<number[]>([]);
   const [desktopSite, setDesktopSite] = useState(false);
   const [showBrowserTabsModal, setShowBrowserTabsModal] = useState(false);
   const [showFindInPage, setShowFindInPage] = useState(false);
@@ -424,6 +863,15 @@ export default function App() {
   const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
   const lastTorrentSigRef = useRef('');
 
+  useEffect(() => {
+    try {
+      localStorage.setItem('adm_browser_tabs', JSON.stringify(tabs));
+      localStorage.setItem('adm_browser_active_tab', activeTabId);
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [tabs, activeTabId]);
+
   const sliderSaveTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -468,7 +916,7 @@ export default function App() {
     const sig = list
       .map(
         (t) =>
-          `${t.id}:${t.status}:${t.downloadedBytes}:${t.totalBytes}:${t.percentage}:${t.speedBytesPerSecond}:${t.uploadSpeedBytesPerSecond ?? 0}:${t.peersConnected ?? 0}:${t.name}:${t.error ?? ''}`
+          `${t.id}:${t.status}:${t.downloadedBytes}:${t.totalBytes}:${t.percentage}:${t.speedBytesPerSecond}:${t.uploadSpeedBytesPerSecond ?? 0}:${t.peersConnected ?? 0}:${t.peersLive ?? 0}:${t.peersSeen ?? 0}:${t.seeders ?? 0}:${t.elapsedSeconds ?? 0}:${t.metadataBytesReceived ?? 0}:${t.metadataBytesTotal ?? 0}:${t.name}:${t.error ?? ''}`
       )
       .join('|');
     if (sig !== lastTorrentSigRef.current) {
@@ -551,8 +999,35 @@ export default function App() {
       }).catch((err) => setErrorMsg(String(err)));
     });
 
-    const unlistenMagnet = listen<string>('browser-magnet-captured', () => {
-      refreshTorrents().catch(() => {});
+    const unlistenMagnet = listen<string>('browser-magnet-captured', (event) => {
+      // Magnet / .torrent clicks never auto-download: open the AddDownloadModal
+      // pre-filled so the user can pick name, location and Add or Start.
+      const raw = (event.payload || '').trim();
+      if (!raw) return;
+      const low = raw.toLowerCase();
+      const isTorrent = low.startsWith('magnet:') || low.split(/[?#]/)[0].endsWith('.torrent');
+      let host = '';
+      try {
+        host = low.startsWith('magnet:') ? 'magnet' : new URL(raw).hostname;
+      } catch {
+        host = '';
+      }
+      const tail = raw.split(/[?#]/)[0].split('/').pop() || '';
+      let filename = 'Torrent Download';
+      if (!low.startsWith('magnet:') && tail) {
+        try {
+          filename = decodeURIComponent(tail) || filename;
+        } catch {
+          filename = tail;
+        }
+      }
+      void openAddSheetFromCaptureRef.current({
+        url: raw,
+        kind: isTorrent ? 'torrent' : 'unknown',
+        filename,
+        host,
+        headers: {},
+      }).catch((err) => setErrorMsg(String(err)));
       setView('transfers');
       setEngineFilter('torrent');
     });
@@ -570,6 +1045,15 @@ export default function App() {
       refreshTorrents().catch(() => {});
     });
 
+    const unlistenHandoff = listen<{ url: string; filename?: string | null }>(
+      'handoff-received',
+      () => {
+        showToast('Received a transfer from paired device');
+        refreshDownloads().catch(() => {});
+        refreshTorrents().catch(() => {});
+      }
+    );
+
     const torrentPoll = setInterval(() => {
       refreshTorrents().catch(() => {});
     }, 2000);
@@ -582,8 +1066,9 @@ export default function App() {
       unlistenMagnet.then((u) => u());
       unlistenShield.then((u) => u());
       unlistenTorrentErr.then((u) => u());
+      unlistenHandoff.then((u) => u());
     };
-  }, [isTauri, refreshDownloads, refreshTorrents]);
+  }, [isTauri, refreshDownloads, refreshTorrents, showToast]);
 
   useEffect(() => {
     if (!isTauri) return;
@@ -645,12 +1130,40 @@ export default function App() {
         percentage: t.percentage ?? 0,
         etaSeconds: eta,
         category: 'other',
-        meta:
-          (t.peersConnected ?? 0) > 0 || (t.uploadSpeedBytesPerSecond ?? 0) > 0
-            ? `${t.peersConnected ?? 0} peers • ↑ ${formatBytes(t.uploadSpeedBytesPerSecond ?? 0)}/s`
-            : normalizeStatus(t.status) === 'completed'
-              ? '0 peers'
-              : 'Connecting to peers...',
+        meta: (() => {
+          // Show only real librqbit stats. Elapsed time and metadata X/Y are only
+          // meaningful while a torrent is still INITIALIZING/CHECKING; hide them on
+          // completed, seeding and paused torrents.
+          const parts: string[] = [];
+          const live = t.peersLive ?? t.peersConnected ?? 0;
+          const seen = t.peersSeen ?? 0;
+          const seeders = t.seeders ?? 0;
+          const elapsed = t.elapsedSeconds ?? 0;
+          const statusKey = (t.status || '').toLowerCase();
+          const isInit = statusKey === 'initializing' || statusKey === 'checking' || statusKey === 'restoring';
+          const norm = normalizeStatus(t.status);
+          const isDoneOrPaused = norm === 'completed' || norm === 'paused';
+          if (isInit) {
+            parts.push(statusKey === 'checking' || statusKey === 'restoring' ? 'Checking files' : 'Initializing');
+          } else if (norm === 'completed') {
+            parts.push(statusKey === 'seeding' ? 'Seeding' : '0 peers');
+          } else {
+            parts.push(`${live} live`);
+            if (seen > 0) parts.push(`${seen} seen`);
+            if (seeders > 0) parts.push(`${seeders} seeders`);
+          }
+          if (!isInit && !isDoneOrPaused) {
+            if (elapsed > 0) parts.push(`${elapsed}s`);
+            const metaTotal = t.metadataBytesTotal ?? 0;
+            if (metaTotal > 0) {
+              parts.push(`metadata ${formatBytes(t.metadataBytesReceived ?? 0)}/${formatBytes(metaTotal)}`);
+            }
+          }
+          if ((t.uploadSpeedBytesPerSecond ?? 0) > 0 && norm !== 'paused') {
+            parts.push(`↑ ${formatBytes(t.uploadSpeedBytesPerSecond ?? 0)}/s`);
+          }
+          return parts.join(' • ');
+        })(),
         error: t.error,
         raw: t,
       };
@@ -874,13 +1387,15 @@ export default function App() {
     }
   }
 
-  async function refreshStorageStats() {
-    if (!isTauri) return;
+  async function refreshStorageStats(): Promise<boolean> {
+    if (!isTauri) return false;
     try {
       const stats = await invoke<StorageStats>('get_storage_stats');
       setStorageStats(stats);
-    } catch {
-      // ignore
+      return true;
+    } catch (err) {
+      setErrorMsg(String(err));
+      return false;
     }
   }
 
@@ -909,6 +1424,133 @@ export default function App() {
       }
     } catch (err) {
       setErrorMsg(String(err));
+    }
+  }
+
+  async function handleSendToPc(item: UnifiedTransfer) {
+    if (item.kind !== 'http') {
+      showToast('Only HTTP / media transfers can be sent to a paired PC');
+      return;
+    }
+    const host = pcTargetHost.trim();
+    const token = pcTargetToken.trim();
+    if (!host || !token) {
+      showToast('Set Paired PC IP and token in Settings → Device Transfer first');
+      return;
+    }
+    if (!isTauri || sendingKey) return;
+    setSendingKey(item.key);
+    try {
+      await invoke('send_to_pc_handoff', {
+        targetHost: host,
+        token,
+        payload: {
+          url: item.raw.url,
+          filename: item.raw.filename || null,
+          headers: null,
+          isTorrent: false,
+        },
+      });
+      showToast(`Sent "${item.name}" to paired PC`);
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setSendingKey(null);
+    }
+  }
+
+  function readFileAsBase64(file: File): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error(`Could not read ${file.name}`));
+      reader.onload = () => {
+        const result = String(reader.result || '');
+        const idx = result.indexOf(',');
+        resolve(idx >= 0 ? result.slice(idx + 1) : result);
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  async function handleSendLocalFiles(fileList: FileList | null) {
+    const files = fileList ? Array.from(fileList) : [];
+    if (files.length === 0) return;
+    const host = pcTargetHost.trim();
+    const token = pcTargetToken.trim();
+    if (!host || !token) {
+      showToast('Enter the receiving device IP and pairing code first');
+      return;
+    }
+    if (!isTauri || sendingLocalFiles) return;
+    setSendingLocalFiles(true);
+    try {
+      const payload = [];
+      for (const f of files) {
+        const rel =
+          (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name;
+        payload.push({ relativePath: rel, dataBase64: await readFileAsBase64(f) });
+      }
+      const sent = await invoke<number>('send_files_to_pc', {
+        targetHost: host,
+        token,
+        files: payload,
+      });
+      showToast(`Sent ${sent || files.length} file${files.length === 1 ? '' : 's'} to ${host}`);
+    } catch (err) {
+      setErrorMsg(String(err));
+      showToast('Could not send files');
+    } finally {
+      setSendingLocalFiles(false);
+    }
+  }
+
+  async function refreshDataUsage(notify = false) {
+    if (!isTauri) return;
+    try {
+      const usage = await invoke<typeof dataUsage>('get_data_usage');
+      setDataUsage(usage);
+      if (notify) showToast('Data usage refreshed');
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  }
+
+  async function handleResetDataUsage() {
+    if (!isTauri) return;
+    if (!window.confirm('Reset all recorded Wi-Fi and cellular data usage counters?')) return;
+    try {
+      const usage = await invoke<typeof dataUsage>('reset_data_usage');
+      setDataUsage(usage);
+      showToast('Data usage counters reset');
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  }
+
+  async function handleResetDefaults() {
+    if (resettingSettings) return;
+    setResettingSettings(true);
+    const defaults: AppSettings = {
+      ...settings,
+      maxConcurrentDownloads: 3,
+      defaultConnections: 16,
+      globalSpeedLimitBps: 0,
+      proxyUrl: '',
+      backgroundDownloadsEnabled: true,
+      liveProgressNotifications: true,
+      completionNotifications: true,
+      wifiOnly: false,
+      speedPreset: 'balanced',
+    };
+    setSettings(defaults);
+    setDestError(null);
+    try {
+      if (isTauri) await invoke('save_settings', { settings: defaults });
+      showToast('Defaults restored and saved');
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setResettingSettings(false);
     }
   }
 
@@ -948,16 +1590,34 @@ export default function App() {
 
   async function openAddSheetFromCapture(item: CapturedMediaItem) {
     if (item.kind === 'torrent') {
-      await invoke('download_captured_item', {
-        url: item.url,
-        filename: item.filename || null,
-        kind: item.kind,
+      // Never auto-download a torrent: open the pre-filled AddDownloadModal and
+      // let the user confirm name, location and Add / Start.
+      void refreshStorageStats();
+      const rawUrl = (item.url || '').trim();
+      if (!rawUrl) return;
+      const isMagnet = /^magnet:/i.test(rawUrl);
+      let fallbackName = 'Torrent Download';
+      if (!isMagnet) {
+        const tail = rawUrl.split(/[?#]/)[0].split('/').pop() || '';
+        try {
+          fallbackName = decodeURIComponent(tail).replace(/\.torrent$/i, '') || fallbackName;
+        } catch {
+          fallbackName = tail.replace(/\.torrent$/i, '') || fallbackName;
+        }
+      }
+      setAddSheetData({
+        url: rawUrl,
+        filename: cleanMetaText(item.filename) || (isMagnet ? 'Torrent Download' : fallbackName),
+        destination: settings.defaultDestination,
+        sourcePage: browserUrl || undefined,
         headers: item.headers || {},
+        mediaType: 'TORRENT',
+        canResume: true,
+        subtitles: [],
       });
       setShowCapturedDrawer(false);
       setView('transfers');
       setEngineFilter('torrent');
-      await refreshTorrents();
       return;
     }
     void refreshStorageStats();
@@ -989,9 +1649,10 @@ export default function App() {
     let estimatedSizeBytes: number | null = item.sizeBytes ?? null;
     let partsTotal: number | null = null;
     let chosenUrl = item.url;
+    let analysis: MediaAnalysis | null = null;
     if (isTauri && (item.kind === 'hls' || item.kind === 'dash')) {
       try {
-        const analysis = await invoke<MediaAnalysis>('analyze_media', {
+        analysis = await invoke<MediaAnalysis>('analyze_media', {
           url: item.url,
           headers: item.headers || {},
         });
@@ -1007,6 +1668,15 @@ export default function App() {
       } catch {
         // fallback to basic capture metadata
       }
+    }
+    // If multiple qualities available, show quality picker instead of directly opening add sheet
+    if (analysis && analysis.qualities.length > 1) {
+      setQualityPickerItem(item);
+      setQualityPickerAnalysis(analysis);
+      setQpSelectedQualityIdx(0);
+      setQpSelectedAudioIdx(analysis.audioTracks.length > 0 ? 0 : -1);
+      setQpSelectedSubtitleIdxs([]);
+      return;
     }
     const activeTabTitle = tabs.find((t) => t.id === activeTabId)?.title;
     const resolvedPageTitle =
@@ -1030,6 +1700,168 @@ export default function App() {
     });
   }
 
+  async function confirmQualityPicker() {
+    if (!qualityPickerItem || !qualityPickerAnalysis) return;
+    const item = qualityPickerItem;
+    const analysis = qualityPickerAnalysis;
+    const selectedQuality = analysis.qualities[qpSelectedQualityIdx];
+    const selectedAudio = qpSelectedAudioIdx >= 0 ? analysis.audioTracks[qpSelectedAudioIdx] : undefined;
+    const selectedSubtitles = qpSelectedSubtitleIdxs.map((idx) => analysis.subtitleTracks[idx]).filter(Boolean);
+    void refreshStorageStats();
+    const subs = [
+      ...scannedLinks
+        .filter((x) => x.kind === 'subtitle' && x.url !== item.url)
+        .map((s) => ({
+          url: s.url,
+          filename: s.filename || 'subtitle.srt',
+          label: s.filename || s.url.split('/').pop() || 'Subtitle',
+          langBadge: inferLangLabel(s.url, s.filename || ''),
+          headers: s.headers,
+        })),
+      ...selectedSubtitles.map((s) => ({
+        url: s.url || '',
+        filename: s.name || 'subtitle.vtt',
+        label: s.name || 'Subtitle',
+        langBadge: s.language,
+        headers: {},
+      })),
+    ];
+    const mediaType =
+      item.kind === 'hls'
+        ? 'HLS'
+        : item.kind === 'dash'
+          ? 'DASH'
+          : item.kind === 'directvideo'
+            ? 'VIDEO'
+            : item.kind === 'directaudio'
+              ? 'AUDIO'
+              : item.kind === 'document'
+                ? 'DOC'
+                : item.kind === 'subtitle'
+                  ? 'SUB'
+                  : 'FILE';
+    let resolution = selectedQuality.height ? `${selectedQuality.height}p` : item.quality || null;
+    let durationSecs = analysis.durationSecs ?? null;
+    let estimatedSizeBytes = selectedQuality.estimatedSizeBytes ?? item.sizeBytes ?? null;
+    let partsTotal = analysis.segmentsCount > 0 ? analysis.segmentsCount : null;
+    const chosenUrl = selectedQuality.url;
+    const activeTabTitle = tabs.find((t) => t.id === activeTabId)?.title;
+    const resolvedPageTitle =
+      activeTabTitle && activeTabTitle !== 'New Tab'
+        ? activeTabTitle
+        : browseResult?.title || undefined;
+    setAddSheetData({
+      url: chosenUrl,
+      filename: item.filename || guessFilenameFromUrl(chosenUrl),
+      destination: settings.defaultDestination,
+      sourcePage: browserUrl || undefined,
+      pageTitle: resolvedPageTitle,
+      headers: item.headers,
+      mediaType,
+      estimatedSizeBytes,
+      partsTotal,
+      durationSecs,
+      resolution,
+      canResume: true,
+      subtitles: subs,
+    });
+    setQualityPickerItem(null);
+    setQualityPickerAnalysis(null);
+  }
+
+  function cancelQualityPicker() {
+    setQualityPickerItem(null);
+    setQualityPickerAnalysis(null);
+  }
+
+  // Keep the ref pointing at the latest closure (used by the Android native shell bridge).
+  openAddSheetFromCaptureRef.current = openAddSheetFromCapture;
+
+  useEffect(() => {
+    const nativeWindow = window as unknown as {
+      __admOpenCapturedItem?: (item: CapturedMediaItem) => void;
+      __admSetView?: (view: string) => void;
+    };
+    nativeWindow.__admOpenCapturedItem = (item: CapturedMediaItem) => {
+      if (!item || typeof item.url !== 'string') return;
+      const isTorrentItem =
+        item.kind === 'torrent' ||
+        /^magnet:/i.test(item.url) ||
+        /\.torrent(\?|#|$)/i.test(item.url);
+      const normalized = isTorrentItem ? { ...item, kind: 'torrent' } : item;
+      if (isTorrentItem) {
+        setView('transfers');
+        setEngineFilter('torrent');
+      } else {
+        setView('browser');
+      }
+      void openAddSheetFromCaptureRef.current(normalized).catch((err) => setErrorMsg(String(err)));
+    };
+    nativeWindow.__admSetView = (nextView: string) => {
+      if (nextView === 'transfers' || nextView === 'media' || nextView === 'browser' || nextView === 'settings') {
+        setView(nextView);
+      }
+    };
+    return () => {
+      delete nativeWindow.__admOpenCapturedItem;
+      delete nativeWindow.__admSetView;
+    };
+  }, []);
+
+  // Apply a folder chosen via the native picker (desktop dialog or Android SAF).
+  // Updates the displayed path everywhere and persists default_destination.
+  function applyPickedFolder(rawPath: string) {
+    const clean = (rawPath || '').trim();
+    if (!clean || clean === 'pending' || clean === 'null') return;
+    const next = { ...settingsRef.current, defaultDestination: clean };
+    settingsRef.current = next;
+    setDestError(null);
+    setSettings(next);
+    setAddSheetData((prev) => (prev ? { ...prev, destination: clean } : prev));
+    if (isTauri) {
+      invoke('save_settings', { settings: next }).catch(() => {});
+    }
+    try {
+      window.dispatchEvent(new CustomEvent('adm-folder-picked', { detail: clean }));
+    } catch {
+      // ignore dispatch errors
+    }
+    showToast('Download location updated');
+  }
+  applyPickedFolderRef.current = applyPickedFolder;
+
+  useEffect(() => {
+    const w = window as unknown as { __admOnFolderPicked?: (path: string) => void };
+    w.__admOnFolderPicked = (path: string) => {
+      applyPickedFolderRef.current(path);
+    };
+    return () => {
+      try {
+        delete w.__admOnFolderPicked;
+      } catch {
+        // ignore
+      }
+    };
+  }, []);
+
+  async function handlePickFolder() {
+    if (!isTauri) {
+      showToast('Folder picker is available in the app');
+      return;
+    }
+    try {
+      const res = await invoke<string>('pick_folder');
+      if (res === 'pending' || res === 'android_saf') {
+        showToast('Choose a folder in the system picker');
+        return;
+      }
+      if (res) applyPickedFolder(res);
+    } catch (e) {
+      setDestError(String(e));
+      showToast('Could not pick folder');
+    }
+  }
+
   async function handleSaveSettings() {
     setErrorMsg(null);
     setDestError(null);
@@ -1042,6 +1874,7 @@ export default function App() {
     };
     if (cleaned.proxyUrl && !/^(https?|socks5h?):\/\//i.test(cleaned.proxyUrl)) {
       setErrorMsg('Proxy URL must start with http://, https://, socks5://, or socks5h://');
+      showToast('Invalid proxy URL — settings not saved');
       return;
     }
     setSettings(cleaned);
@@ -1051,10 +1884,12 @@ export default function App() {
       }
       setSavedNotice(true);
       setTimeout(() => setSavedNotice(false), 2000);
+      showToast('Settings saved');
     } catch (err) {
       const errMsg = String(err);
       setDestError(errMsg);
       setErrorMsg(errMsg);
+      showToast('Could not save settings');
     }
   }
 
@@ -1158,198 +1993,245 @@ export default function App() {
     await navigateBrowser(browserUrl);
   }
 
+  function handleFindInPage() {
+    const q = findQuery.trim();
+    if (!q) return;
+    const found = (window as unknown as { find?: (q: string) => boolean }).find?.(q);
+    if (!found) {
+      showToast('Embedded WebView content is isolated — use Open in external browser for full-page Find');
+    }
+  }
+
+  const themeIcon: IconName =
+    themeMode === 'system' ? 'auto' : themeMode === 'light' ? 'sun' : 'moon';
+
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-neutral-950 pt-[env(safe-area-inset-top)] text-neutral-100 select-none md:pt-0">
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#0B0F10] pt-[env(safe-area-inset-top)] text-neutral-100 select-none md:pt-0">
       {/* Top Toolbar (Desktop) / Clean Header (Mobile) */}
-      <header className="flex shrink-0 items-center justify-between gap-2 border-b border-neutral-800 bg-neutral-900/95 px-3 py-2.5 md:py-2">
+      <header className="flex shrink-0 items-center justify-between gap-2 border-b border-[#1E292B] bg-[#12181A] px-3 py-2 md:px-4">
         <div className="flex min-w-0 items-center gap-2.5">
-          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-neutral-900 to-neutral-800 border border-emerald-500/40 shadow-sm">
-            <svg viewBox="0 0 32 32" className="h-5 w-5" fill="none" aria-hidden="true">
-              <defs>
-                <linearGradient id="admLogoGrad" x1="6" y1="4" x2="26" y2="28" gradientUnits="userSpaceOnUse">
-                  <stop offset="0%" stopColor="#34d399" />
-                  <stop offset="100%" stopColor="#22d3ee" />
-                </linearGradient>
-              </defs>
-              <path
-                d="M16 5v15m0 0-6-6m6 6 6-6M7 26h18"
-                stroke="url(#admLogoGrad)"
-                strokeWidth="3"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-emerald-500/30 bg-emerald-500/10 text-emerald-400">
+            <Icon name="download" className="h-5 w-5" />
           </div>
-          <span className="text-sm font-semibold tracking-tight text-neutral-100">
+          <span className="hidden text-[15px] font-semibold tracking-tight text-neutral-100 md:inline">
             Advanced DM
           </span>
 
-          <div className="ml-2 hidden items-center gap-1 rounded-lg border border-neutral-800 bg-neutral-950 p-0.5 md:flex">
+          {/* Desktop primary navigation */}
+          <nav className="ml-2 hidden items-center gap-1 rounded-xl border border-[#1E292B] bg-[#0B0F10] p-1 md:flex">
             {([
-              ['transfers', 'Transfers'],
-              ['media', 'Media Grabber'],
-              ['browser', 'Browser'],
-              ['settings', 'Settings'],
-            ] as [WorkspaceView, string][]).map(([key, label]) => (
+              ['transfers', 'Transfers', 'transfers'],
+              ['media', 'Media Grabber', 'media'],
+              ['browser', 'Browser', 'browser'],
+              ['settings', 'Settings', 'settings'],
+            ] as [WorkspaceView, string, IconName][]).map(([key, label, icon]) => (
               <button
                 key={key}
+                type="button"
                 onClick={() => setView(key)}
-                className={`shrink-0 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                className={`flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
                   view === key
-                    ? 'bg-emerald-600 text-white'
-                    : 'text-neutral-400 hover:bg-neutral-800 hover:text-neutral-100'
+                    ? 'bg-emerald-500/15 text-emerald-300'
+                    : 'text-neutral-400 hover:bg-[#1E292B] hover:text-neutral-100'
                 }`}
               >
+                <Icon name={icon} className="h-3.5 w-3.5" />
                 {label}
               </button>
             ))}
-          </div>
+          </nav>
         </div>
 
-        {/* Mobile: Theme toggle + Globe Browser button + live speed pill */}
+        {/* Mobile: Theme toggle + Globe Browser shortcut + live speed pill */}
         <div className="flex items-center gap-1.5 md:hidden">
           <button
             type="button"
             onClick={() =>
               setThemeMode((m) => (m === 'system' ? 'dark' : m === 'dark' ? 'light' : 'system'))
             }
-            className="flex h-7 w-7 items-center justify-center rounded-full border border-neutral-700 bg-neutral-800 text-xs text-neutral-200"
+            className="flex h-9 w-9 items-center justify-center rounded-full border border-[#1E292B] bg-[#1E292B]/60 text-neutral-200 active:scale-95"
             title={`Theme: ${themeMode}`}
+            aria-label={`Theme: ${themeMode}`}
           >
-            {themeMode === 'system' ? '🌓' : themeMode === 'light' ? '☀' : '🌙'}
+            <Icon name={themeIcon} className="h-4 w-4" />
           </button>
           <button
             type="button"
             onClick={() => setView('browser')}
-            className={`flex h-7 w-7 items-center justify-center rounded-full border text-xs transition-colors ${
+            className={`flex h-9 w-9 items-center justify-center rounded-full border transition-colors active:scale-95 ${
               view === 'browser'
-                ? 'border-emerald-500 bg-emerald-600 text-white'
-                : 'border-neutral-700 bg-neutral-800 text-neutral-200'
+                ? 'border-emerald-500/60 bg-emerald-500/20 text-emerald-300'
+                : 'border-[#1E292B] bg-[#1E292B]/60 text-neutral-200'
             }`}
             title="Open Browser"
+            aria-label="Open Browser"
           >
-            🌐
+            <Icon name="browser" className="h-4 w-4" />
           </button>
-          <div className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-400">
-            ↓ {formatBytes(totalSpeed)}/s
+          <div className="flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-semibold text-emerald-400 tabular-nums">
+            <Icon name="download" className="h-3 w-3" />
+            {formatBytes(totalSpeed)}/s
           </div>
         </div>
 
-        {/* Selected-row quick toolbar (Desktop) */}
+        {/* Desktop quick toolbar (Transfers only) + theme + speed */}
         <div className="hidden items-center gap-1.5 md:flex">
-          <button
-            type="button"
-            disabled={!selectedTransfer}
-            onClick={() => selectedTransfer && handleResumeTransfer(selectedTransfer)}
-            className="rounded-md border border-neutral-700 bg-neutral-800/80 px-2.5 py-1 text-xs font-medium text-emerald-400 hover:bg-neutral-700 disabled:opacity-35"
-            title="Resume selected"
-          >
-            ▶ Resume
-          </button>
-          <button
-            type="button"
-            disabled={!selectedTransfer}
-            onClick={() => selectedTransfer && handlePauseTransfer(selectedTransfer)}
-            className="rounded-md border border-neutral-700 bg-neutral-800/80 px-2.5 py-1 text-xs font-medium text-amber-400 hover:bg-neutral-700 disabled:opacity-35"
-            title="Pause selected"
-          >
-            ⏸ Pause
-          </button>
-          <button
-            type="button"
-            disabled={!selectedTransfer}
-            onClick={() => selectedTransfer && handleRemoveTransfer(selectedTransfer)}
-            className="rounded-md border border-neutral-700 bg-neutral-800/80 px-2.5 py-1 text-xs font-medium text-rose-400 hover:bg-neutral-700 disabled:opacity-35"
-            title="Remove selected"
-          >
-            ✕ Remove
-          </button>
-          <button
-            type="button"
-            onClick={handlePauseAll}
-            className="rounded-md border border-neutral-700 bg-neutral-800/80 px-2 py-1 text-xs text-neutral-300 hover:bg-neutral-700"
-            title="Pause all transfers"
-          >
-            ⏸ All
-          </button>
-          <button
-            type="button"
-            onClick={handleResumeAll}
-            className="rounded-md border border-neutral-700 bg-neutral-800/80 px-2 py-1 text-xs text-neutral-300 hover:bg-neutral-700"
-            title="Resume all paused/failed"
-          >
-            ▶ All
-          </button>
-          <button
-            type="button"
-            onClick={handleRetryFailed}
-            className="rounded-md border border-neutral-700 bg-neutral-800/80 px-2 py-1 text-xs text-amber-300 hover:bg-neutral-700"
-            title="Retry all failed downloads"
-          >
-            Retry Failed
-          </button>
-          <button
-            type="button"
-            onClick={handleClearCompleted}
-            className="rounded-md border border-neutral-700 bg-neutral-800/80 px-2 py-1 text-xs text-neutral-400 hover:bg-neutral-700"
-            title="Clear completed/cancelled HTTP downloads"
-          >
-            Clear Done
-          </button>
+          {view === 'transfers' && (
+            <>
+              <button
+                type="button"
+                disabled={!selectedTransfer}
+                onClick={() => selectedTransfer && handleResumeTransfer(selectedTransfer)}
+                className="flex items-center gap-1 rounded-lg border border-[#1E292B] bg-[#1E292B]/50 px-2.5 py-1.5 text-xs font-medium text-emerald-400 hover:bg-[#1E292B] disabled:opacity-35"
+                title="Resume selected"
+              >
+                <Icon name="play" className="h-3 w-3" /> Resume
+              </button>
+              <button
+                type="button"
+                disabled={!selectedTransfer}
+                onClick={() => selectedTransfer && handlePauseTransfer(selectedTransfer)}
+                className="flex items-center gap-1 rounded-lg border border-[#1E292B] bg-[#1E292B]/50 px-2.5 py-1.5 text-xs font-medium text-amber-400 hover:bg-[#1E292B] disabled:opacity-35"
+                title="Pause selected"
+              >
+                <Icon name="pause" className="h-3 w-3" /> Pause
+              </button>
+              <button
+                type="button"
+                disabled={!selectedTransfer}
+                onClick={() => selectedTransfer && handleRemoveTransfer(selectedTransfer)}
+                className="flex items-center gap-1 rounded-lg border border-[#1E292B] bg-[#1E292B]/50 px-2.5 py-1.5 text-xs font-medium text-rose-400 hover:bg-[#1E292B] disabled:opacity-35"
+                title="Remove selected (keeps files)"
+              >
+                <Icon name="trash" className="h-3 w-3" /> Remove
+              </button>
+              <span className="mx-0.5 h-5 w-px bg-[#1E292B]" />
+              <button
+                type="button"
+                onClick={handlePauseAll}
+                className="rounded-lg border border-[#1E292B] bg-[#1E292B]/50 px-2.5 py-1.5 text-xs text-neutral-300 hover:bg-[#1E292B]"
+                title="Pause all transfers"
+              >
+                Pause All
+              </button>
+              <button
+                type="button"
+                onClick={handleResumeAll}
+                className="rounded-lg border border-[#1E292B] bg-[#1E292B]/50 px-2.5 py-1.5 text-xs text-neutral-300 hover:bg-[#1E292B]"
+                title="Resume all paused/failed transfers"
+              >
+                Resume All
+              </button>
+              <button
+                type="button"
+                onClick={handleRetryFailed}
+                className="rounded-lg border border-[#1E292B] bg-[#1E292B]/50 px-2.5 py-1.5 text-xs text-amber-300 hover:bg-[#1E292B]"
+                title="Retry all failed downloads"
+              >
+                Retry
+              </button>
+              <button
+                type="button"
+                onClick={handleClearCompleted}
+                className="rounded-lg border border-[#1E292B] bg-[#1E292B]/50 px-2.5 py-1.5 text-xs text-neutral-400 hover:bg-[#1E292B]"
+                title="Clear completed/cancelled HTTP downloads"
+              >
+                Clear
+              </button>
+              <span className="mx-0.5 h-5 w-px bg-[#1E292B]" />
+            </>
+          )}
           <button
             type="button"
             onClick={() =>
               setThemeMode((m) => (m === 'system' ? 'dark' : m === 'dark' ? 'light' : 'system'))
             }
-            className="rounded-md border border-neutral-700 bg-neutral-800/80 px-2 py-1 text-xs text-neutral-300 hover:bg-neutral-700"
+            className="flex items-center gap-1.5 rounded-lg border border-[#1E292B] bg-[#1E292B]/50 px-2.5 py-1.5 text-xs text-neutral-300 hover:bg-[#1E292B]"
             title={`Theme: ${themeMode} (click to switch)`}
           >
-            {themeMode === 'system' ? '🌓 System' : themeMode === 'light' ? '☀ Light' : '🌙 Dark'}
+            <Icon name={themeIcon} className="h-3.5 w-3.5" />
+            {themeMode === 'system' ? 'System' : themeMode === 'light' ? 'Light' : 'Dark'}
           </button>
-          {view === 'transfers' && (
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Filter transfers..."
-              className="ml-1 w-40 rounded-md border border-neutral-700 bg-neutral-950 px-2.5 py-1 text-xs text-neutral-100 outline-none focus:border-emerald-500 sm:w-48"
-            />
-          )}
+          <div className="flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-semibold text-emerald-400 tabular-nums">
+            ↓ {formatBytes(totalSpeed)}/s
+          </div>
         </div>
       </header>
 
-      {/* Quick Add URL / Magnet / .torrent bar */}
-      <form
-        onSubmit={handleAddDownload}
-        className="flex shrink-0 items-center gap-2 border-b border-neutral-800/80 bg-neutral-900/50 px-3 py-2"
-      >
-        <input
-          type="text"
-          value={urlInput}
-          onChange={(e) => setUrlInput(e.target.value)}
-          placeholder="Paste URL, magnet:? link, or .torrent..."
-          className="min-w-0 flex-1 rounded-md border border-neutral-700 bg-neutral-950 px-3 py-2 text-xs text-neutral-100 outline-none focus:border-emerald-500 md:py-1.5"
-        />
-        <input
-          type="text"
-          value={customDest}
-          onChange={(e) => setCustomDest(e.target.value)}
-          placeholder={`Save to: ${settings.defaultDestination || 'Default folder'}`}
-          className="hidden w-60 rounded-md border border-neutral-700 bg-neutral-950 px-2.5 py-1.5 text-xs text-neutral-300 outline-none focus:border-emerald-500 md:block"
-        />
-        <button
-          type="submit"
-          disabled={addingTransfer}
-          className="rounded-md bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+      {/* Quick Add URL / Magnet / .torrent bar — Transfers screen only */}
+      {view === 'transfers' && (
+        <form
+          onSubmit={handleAddDownload}
+          className="flex shrink-0 items-center gap-2 border-b border-[#1E292B] bg-[#12181A]/60 px-3 py-2"
         >
-          {addingTransfer ? 'Adding Torrent...' : '+ Add'}
-        </button>
-      </form>
+          <div className="flex min-w-0 flex-1 items-center gap-2 rounded-xl border border-[#1E292B] bg-[#0B0F10] px-3 focus-within:border-emerald-500/60">
+            <Icon name="link" className="h-4 w-4 shrink-0 text-neutral-500" />
+            <input
+              type="text"
+              value={urlInput}
+              onChange={(e) => setUrlInput(e.target.value)}
+              placeholder="Paste URL, magnet:? link, or .torrent..."
+              className="min-w-0 flex-1 bg-transparent py-2 text-xs text-neutral-100 outline-none placeholder:text-neutral-500 md:py-1.5"
+            />
+            {urlInput && (
+              <button
+                type="button"
+                onClick={() => setUrlInput('')}
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-neutral-500 hover:bg-[#1E292B] hover:text-neutral-200"
+                aria-label="Clear URL input"
+              >
+                <Icon name="x" className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+          <input
+            type="text"
+            value={customDest}
+            onChange={(e) => setCustomDest(e.target.value)}
+            placeholder={`Save to: ${settings.defaultDestination || 'Default folder'}`}
+            className="hidden w-56 rounded-xl border border-[#1E292B] bg-[#0B0F10] px-3 py-1.5 text-xs text-neutral-300 outline-none placeholder:text-neutral-500 focus:border-emerald-500/60 md:block"
+          />
+          <button
+            type="submit"
+            disabled={addingTransfer || !urlInput.trim()}
+            className="flex shrink-0 items-center gap-1.5 rounded-xl bg-emerald-500 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-400 disabled:opacity-50 md:py-1.5"
+          >
+            <Icon name="plus" className="h-3.5 w-3.5" />
+            {addingTransfer ? 'Adding...' : 'Add'}
+          </button>
+        </form>
+      )}
 
       {errorMsg && (
-        <div className="flex shrink-0 items-center justify-between border-b border-rose-500/30 bg-rose-500/10 px-4 py-1.5 text-xs text-rose-300">
-          <span className="truncate">{errorMsg}</span>
-          <button onClick={() => setErrorMsg(null)} className="ml-3 font-semibold hover:text-white">
+        <div className="flex shrink-0 items-start gap-2 border-b border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+          <Icon name="alert" className="mt-0.5 h-4 w-4 shrink-0" />
+          <button
+            type="button"
+            onClick={() => errorMsg.length > 110 && setErrorExpanded((v) => !v)}
+            className={`min-w-0 flex-1 text-left break-words whitespace-pre-wrap ${
+              errorExpanded ? '' : 'line-clamp-2'
+            }`}
+            title={errorMsg.length > 110 ? 'Tap to expand / collapse' : undefined}
+          >
+            {errorMsg}
+          </button>
+          {errorMsg.length > 110 && (
+            <button
+              type="button"
+              onClick={() => setErrorExpanded((v) => !v)}
+              className="shrink-0 rounded-md px-1.5 py-0.5 text-[11px] font-semibold text-rose-200/90 hover:bg-rose-500/20"
+            >
+              {errorExpanded ? 'Less' : 'More'}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              setErrorMsg(null);
+              setErrorExpanded(false);
+            }}
+            className="shrink-0 rounded-md px-2 py-0.5 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/20"
+          >
             Dismiss
           </button>
         </div>
@@ -1443,93 +2325,113 @@ export default function App() {
           <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
             {/* Dense Transfer Table (Desktop) + Touch Cards (Mobile) */}
             <div className="min-h-0 flex-1 overflow-auto">
-              <div className="flex flex-col gap-2 p-2.5 md:hidden">
-                <div className="flex items-center gap-1.5">
+              <div className="flex flex-col gap-2.5 p-3 md:hidden">
+                {/* Search + categories row */}
+                <div className="flex items-center gap-2">
                   <button
                     type="button"
                     onClick={() => setShowCategoryDrawer(true)}
-                    className="rounded-md border border-neutral-800 bg-neutral-900 px-2.5 py-1.5 text-xs text-neutral-200"
+                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[#1E292B] bg-[#12181A] text-neutral-200 active:scale-95"
                     title="Categories & Quick Settings"
+                    aria-label="Categories and quick settings"
                   >
-                    ☰
+                    <Icon name="list" className="h-4 w-4" />
                   </button>
-                  <input
-                    type="text"
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Search downloads..."
-                    className="min-w-0 flex-1 rounded-md border border-neutral-800 bg-neutral-900 px-2.5 py-1.5 text-xs text-neutral-100 outline-none focus:border-emerald-500"
-                  />
+                  <div className="flex min-w-0 flex-1 items-center gap-2 rounded-xl border border-[#1E292B] bg-[#12181A] px-3 focus-within:border-emerald-500/60">
+                    <Icon name="search" className="h-4 w-4 shrink-0 text-neutral-500" />
+                    <input
+                      type="text"
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      placeholder="Search..."
+                      className="min-w-0 flex-1 bg-transparent py-2.5 text-xs text-neutral-100 outline-none placeholder:text-neutral-500"
+                    />
+                    {searchQuery && (
+                      <button
+                        type="button"
+                        onClick={() => setSearchQuery('')}
+                        className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-neutral-500 hover:bg-[#1E292B] hover:text-neutral-200"
+                        aria-label="Clear search"
+                      >
+                        <Icon name="x" className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Bulk actions */}
+                <div className="no-scrollbar -mx-1 flex items-center gap-1.5 overflow-x-auto px-1">
                   <button
                     type="button"
                     onClick={handlePauseAll}
-                    className="rounded-md border border-neutral-800 bg-neutral-900 px-2 py-1.5 text-[11px] text-amber-300"
+                    className="flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-lg border border-[#1E292B] bg-[#12181A] px-3 py-1.5 text-[11px] font-medium text-amber-300 active:scale-95"
                   >
-                    ⏸ All
+                    <Icon name="pause" className="h-3 w-3" /> Pause All
                   </button>
                   <button
                     type="button"
                     onClick={handleResumeAll}
-                    className="rounded-md border border-neutral-800 bg-neutral-900 px-2 py-1.5 text-[11px] text-emerald-300"
+                    className="flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-lg border border-[#1E292B] bg-[#12181A] px-3 py-1.5 text-[11px] font-medium text-emerald-300 active:scale-95"
                   >
-                    ▶ All
+                    <Icon name="play" className="h-3 w-3" /> Resume All
                   </button>
                   <button
                     type="button"
                     onClick={handleRetryFailed}
-                    className="rounded-md border border-neutral-800 bg-neutral-900 px-2 py-1.5 text-[11px] text-amber-300"
+                    className="flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-lg border border-[#1E292B] bg-[#12181A] px-3 py-1.5 text-[11px] font-medium text-amber-300 active:scale-95"
                   >
-                    Retry
+                    <Icon name="retry" className="h-3 w-3" /> Retry
                   </button>
                   <button
                     type="button"
                     onClick={handleClearCompleted}
-                    className="rounded-md border border-neutral-800 bg-neutral-900 px-2 py-1.5 text-[11px] text-neutral-400"
+                    className="flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-lg border border-[#1E292B] bg-[#12181A] px-3 py-1.5 text-[11px] font-medium text-neutral-400 active:scale-95"
                   >
-                    Clear
+                    <Icon name="trash" className="h-3 w-3" /> Clear
                   </button>
                 </div>
-                <div className="flex flex-wrap gap-1 text-[11px]">
+
+                {/* Single horizontal filter strip: All / HTTP / Torrents / Active / Done / Failed */}
+                <div
+                  className="no-scrollbar -mx-1 flex scroll-smooth items-center gap-1.5 overflow-x-auto px-3 pb-1"
+                  style={{
+                    WebkitOverflowScrolling: 'touch',
+                    maskImage: 'linear-gradient(to right, #000 0, #000 calc(100% - 24px), transparent 100%)',
+                    WebkitMaskImage: 'linear-gradient(to right, #000 0, #000 calc(100% - 24px), transparent 100%)',
+                  }}
+                >
                   {([
-                    ['all', 'All'],
-                    ['http', 'HTTP'],
-                    ['torrent', 'Torrents'],
-                  ] as [EngineFilter, string][]).map(([key, label]) => (
-                    <button
-                      key={key}
-                      type="button"
-                      onClick={() => setEngineFilter(key)}
-                      className={`rounded-full px-2.5 py-0.5 font-medium ${
-                        engineFilter === key
-                          ? 'bg-emerald-600 text-white'
-                          : 'border border-neutral-800 bg-neutral-900 text-neutral-400'
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                  {([
-                    ['all', 'Any Status'],
-                    ['downloading', 'Active'],
-                    ['completed', 'Done'],
-                    ['failed', 'Failed'],
-                  ] as [StatusFilter, string][]).map(([key, label]) => (
-                    <button
-                      key={key}
-                      type="button"
-                      onClick={() => setStatusFilter(key)}
-                      className={`rounded-full px-2.5 py-0.5 font-medium ${
-                        statusFilter === key
-                          ? 'bg-cyan-600 text-white'
-                          : 'border border-neutral-800 bg-neutral-900 text-neutral-400'
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  ))}
+                    ['all', 'All', 'all', 'all'],
+                    ['http', 'HTTP', 'http', 'all'],
+                    ['torrent', 'Torrents', 'torrent', 'all'],
+                    ['active', 'Active', 'all', 'downloading'],
+                    ['done', 'Done', 'all', 'completed'],
+                    ['failed', 'Failed', 'all', 'failed'],
+                  ] as [string, string, EngineFilter, StatusFilter][]).map(([key, label, eng, st]) => {
+                    const active = engineFilter === eng && statusFilter === st && categoryFilter === 'all';
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        onClick={() => {
+                          setEngineFilter(eng);
+                          setStatusFilter(st);
+                          setCategoryFilter('all');
+                        }}
+                        className={`min-h-[32px] shrink-0 rounded-full px-3.5 py-1 text-[11px] font-medium transition-colors ${
+                          active
+                            ? 'bg-emerald-500 text-white shadow-sm shadow-emerald-500/25'
+                            : 'border border-[#1E292B] bg-[#12181A] text-neutral-400'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
                 </div>
+
                 {filteredTransfers.length > 0 && (
-                  <div className="rounded-xl border border-slate-800/70 bg-slate-900/40 p-2">
+                  <div className="rounded-2xl border border-[#1E292B] bg-[#12181A] p-2.5">
                     <SpeedGraph
                       currentSpeedBps={totalSpeed}
                       samples={speedHistory}
@@ -1538,10 +2440,19 @@ export default function App() {
                   </div>
                 )}
                 {filteredTransfers.length === 0 ? (
-                  <div className="rounded-lg border border-dashed border-neutral-800 px-4 py-12 text-center text-xs text-neutral-500">
-                    <div>No transfers match this filter. Paste a URL, magnet link, or `.torrent` above.</div>
+                  <div className="flex flex-col items-center gap-2 rounded-2xl border border-dashed border-[#1E292B] bg-[#12181A]/50 px-4 py-12 text-center text-xs text-neutral-500">
+                    <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-[#1E292B] text-emerald-400">
+                      <Icon name="download" className="h-5 w-5" />
+                    </div>
+                    <div className="font-medium text-neutral-300">
+                      {unifiedTransfers.length === 0 ? 'No transfers yet' : 'No transfers match this filter'}
+                    </div>
+                    <div className="max-w-[240px] leading-relaxed">
+                      Paste a URL, magnet link, or .torrent file in the bar above to start downloading.
+                    </div>
                     {restoringTorrents && torrents.length === 0 && (
-                      <div className="mt-2 text-[11px] text-purple-300/80">
+                      <div className="mt-1 flex items-center gap-1.5 text-[11px] text-purple-300/80">
+                        <span className="adm-pulse-dot h-1.5 w-1.5 rounded-full bg-purple-400" />
                         Restoring saved torrents...
                       </div>
                     )}
@@ -1564,6 +2475,36 @@ export default function App() {
                         typeBadge === 'VIDEO' ||
                         typeBadge === 'AUDIO');
                     const isReconnecting = !!(item.error && /^reconnecting/i.test(item.error));
+                    const isCheckingInit =
+                      item.kind === 'torrent' &&
+                      (item.raw.status === 'checking' || item.raw.status === 'restoring');
+                    const isInit =
+                      item.kind === 'torrent' &&
+                      (item.raw.status === 'initializing' ||
+                        item.raw.status === 'checking' ||
+                        item.raw.status === 'restoring' ||
+                        item.raw.id >= 4294957296);
+                    const typeIcon: IconName =
+                      item.kind === 'torrent'
+                        ? 'magnet'
+                        : /video|hls|dash/i.test(typeBadge)
+                          ? 'film'
+                          : /audio/i.test(typeBadge)
+                            ? 'music'
+                            : 'file';
+                    const typeIconClass =
+                      item.kind === 'torrent'
+                        ? 'bg-purple-500/15 text-purple-300'
+                        : /video|hls|dash/i.test(typeBadge)
+                          ? 'bg-emerald-500/15 text-emerald-300'
+                          : /audio/i.test(typeBadge)
+                            ? 'bg-sky-500/15 text-sky-300'
+                            : 'bg-[#1E292B] text-neutral-300';
+                    const metaTotal = item.kind === 'torrent' ? (item.raw.metadataBytesTotal ?? 0) : 0;
+                    const metaRx = item.kind === 'torrent' ? (item.raw.metadataBytesReceived ?? 0) : 0;
+                    const elapsed = item.kind === 'torrent' ? (item.raw.elapsedSeconds ?? 0) : 0;
+                    const isDownloading =
+                      norm === 'downloading' || (item.kind === 'http' && norm === 'queued');
                     return (
                       <div
                         key={item.key}
@@ -1583,6 +2524,8 @@ export default function App() {
                           if (dx > 72) {
                             if (norm === 'completed' && item.kind === 'http') {
                               void handleOpenCompletedFile(item.raw);
+                            } else if (isInit) {
+                              showToast('Torrent metadata is still initializing...');
                             } else if (norm === 'downloading' || norm === 'queued') {
                               void handlePauseTransfer(item);
                             } else {
@@ -1599,7 +2542,7 @@ export default function App() {
                         onClick={() => {
                           setSelectedKey(item.key);
                           if (item.kind === 'torrent') {
-                            if (item.raw.status === 'initializing' || item.raw.id >= 4294957296) {
+                            if (isInit) {
                               showToast('Torrent metadata is still initializing...');
                             } else {
                               void openTorrentDetails(item.raw.id);
@@ -1608,26 +2551,63 @@ export default function App() {
                             setPropertiesItem(item.raw);
                           }
                         }}
-                        className={`cursor-pointer rounded-xl border p-3 transition ${
+                        className={`cursor-pointer rounded-2xl border p-3 transition ${
                           isSelected
-                            ? 'border-emerald-500/50 bg-emerald-600/10'
+                            ? 'border-emerald-500/50 bg-emerald-500/[0.07]'
                             : resolvedTheme === 'light'
                               ? 'border-slate-200 bg-white text-slate-900 shadow-sm'
-                              : 'border-slate-800 bg-[#121821]'
+                              : 'border-[#1E292B] bg-[#12181A] active:bg-[#1E292B]/60'
                         }`}
                       >
-                        <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-start gap-2.5">
+                          <div className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${typeIconClass}`}>
+                            <Icon name={typeIcon} className="h-4 w-4" />
+                          </div>
                           <div className="min-w-0 flex-1">
-                            <div
-                              className={`line-clamp-2 text-xs font-semibold ${
-                                resolvedTheme === 'light' ? 'text-slate-900' : 'text-slate-100'
-                              }`}
-                            >
-                              {item.name}
+                            <div className="flex items-start justify-between gap-2">
+                              <div
+                                className={`line-clamp-2 text-[13px] font-semibold leading-snug ${
+                                  resolvedTheme === 'light' ? 'text-slate-900' : 'text-neutral-100'
+                                }`}
+                              >
+                                {item.name}
+                              </div>
+                              <div className="shrink-0 text-right text-[11px] font-semibold text-emerald-400 tabular-nums">
+                                {isInit
+                                  ? metaTotal > 0
+                                    ? `${pct.toFixed(0)}%`
+                                    : isCheckingInit
+                                      ? 'Checking'
+                                      : 'Initializing'
+                                  : norm === 'completed' || item.speedBytesPerSecond <= 0
+                                    ? '0 B/s'
+                                    : `${formatBytes(item.speedBytesPerSecond)}/s`}
+                                <div className="mt-0.5 text-[10px] font-normal text-slate-500 tabular-nums">
+                                  {isInit
+                                    ? metaTotal > 0
+                                      ? `${formatBytes(metaRx)} / ${formatBytes(metaTotal)}`
+                                      : isCheckingInit
+                                        ? 'Checking files'
+                                        : `Waiting for peers${elapsed > 0 ? ` • ${elapsed}s` : '…'}`
+                                    : norm === 'completed'
+                                      ? item.status === 'seeding'
+                                        ? 'Seeding'
+                                        : 'Completed'
+                                      : norm === 'paused'
+                                        ? 'Paused'
+                                        : norm === 'failed'
+                                          ? 'Failed'
+                                          : item.etaSeconds !== undefined
+                                            ? `ETA ${formatEta(item.etaSeconds)}`
+                                            : norm === 'downloading'
+                                              ? 'ETA —'
+                                              : ''}
+                                </div>
+                              </div>
                             </div>
-                            <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] text-slate-400 tabular-nums">
+                            <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[10px] text-slate-400 tabular-nums">
                               <span
-                                className={`rounded px-1.5 py-0.5 font-semibold uppercase ${
+                                className={`rounded-md px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide ${
                                   item.kind === 'torrent'
                                     ? 'bg-purple-500/15 text-purple-300'
                                     : 'bg-emerald-500/15 text-emerald-300'
@@ -1636,11 +2616,11 @@ export default function App() {
                                 {typeBadge}
                               </span>
                               <span
-                                className={`rounded border px-1.5 py-0.5 font-semibold uppercase ${statusBadgeClass(
+                                className={`rounded-md border px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide ${statusBadgeClass(
                                   item.status
                                 )}`}
                               >
-                                {item.status}
+                                {isInit ? (isCheckingInit ? 'checking files' : 'initializing') : item.status}
                               </span>
                               <span>
                                 {formatBytes(item.downloadedBytes)} /{' '}
@@ -1651,44 +2631,54 @@ export default function App() {
                                   Part {item.raw.partsDone ?? 0} of {item.raw.partsTotal}
                                 </span>
                               ) : null}
-                              {item.kind === 'torrent' && (
-                                <span className="text-purple-300/80">{item.meta}</span>
-                              )}
-                            </div>
-                          </div>
-                          <div className="text-right text-[11px] font-semibold text-emerald-400 tabular-nums">
-                            {norm === 'completed' || item.speedBytesPerSecond <= 0
-                              ? '0 B/s'
-                              : `${formatBytes(item.speedBytesPerSecond)}/s`}
-                            <div className="text-[10px] font-normal text-slate-500">
-                              {norm === 'completed'
-                                ? 'Completed'
-                                : norm === 'paused'
-                                  ? 'Paused'
-                                  : `ETA ${formatEta(item.etaSeconds)}`}
                             </div>
                           </div>
                         </div>
 
-                        <div className="mt-2.5 flex items-center gap-2">
-                          <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-slate-800">
-                            <div
-                              className={`h-full w-full origin-left transition-transform duration-150 ${
-                                norm === 'downloading' ? 'animate-pulse ' : ''
-                              }${
-                                item.kind === 'torrent' ? 'bg-purple-500' : 'bg-emerald-500'
-                              }`}
-                              style={{ transform: `scaleX(${pct / 100})` }}
-                            />
+                        {item.kind === 'torrent' && item.meta && (
+                          <div className="mt-1.5 break-words text-[10px] leading-relaxed text-purple-300/80 tabular-nums">
+                            {item.meta}
                           </div>
-                          <span className="w-8 text-right text-[10px] text-slate-400 tabular-nums">
-                            {pct.toFixed(0)}%
-                          </span>
+                        )}
+
+                        {/* Slim progress bar — indeterminate while a torrent is initializing */}
+                        <div className="mt-2.5 flex items-center gap-2">
+                          {isInit ? (
+                            <>
+                              <div className="relative h-1.5 flex-1 overflow-hidden rounded-full bg-slate-800">
+                                <div className="adm-indeterminate absolute inset-y-0 left-0 w-1/3 rounded-full bg-emerald-400" />
+                              </div>
+                              <span className="flex items-center gap-1 text-[10px] font-medium text-emerald-300 tabular-nums">
+                                <span className="adm-pulse-dot h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                                {metaTotal > 0 ? `${pct.toFixed(0)}%` : isCheckingInit ? 'Checking…' : `${elapsed}s`}
+                              </span>
+                            </>
+                          ) : (
+                            <>
+                              <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-slate-800">
+                                <div
+                                  className={`h-full rounded-full transition-[width] duration-300 ${
+                                    norm === 'failed'
+                                      ? 'bg-rose-500'
+                                      : norm === 'paused'
+                                        ? 'bg-amber-400'
+                                        : item.kind === 'torrent'
+                                          ? 'bg-purple-500'
+                                          : 'bg-emerald-500'
+                                  }`}
+                                  style={{ width: `${pct}%` }}
+                                />
+                              </div>
+                              <span className="w-8 text-right text-[10px] font-medium text-slate-400 tabular-nums">
+                                {pct.toFixed(0)}%
+                              </span>
+                            </>
+                          )}
                         </div>
 
                         {item.error && (
                           <div
-                            className={`mt-2 rounded px-2 py-1 text-[10px] break-words ${
+                            className={`mt-2 rounded-lg px-2 py-1.5 text-[10px] leading-relaxed break-words whitespace-pre-wrap ${
                               isReconnecting
                                 ? 'bg-amber-500/15 text-amber-300'
                                 : 'bg-rose-500/10 text-rose-300'
@@ -1699,76 +2689,139 @@ export default function App() {
                         )}
 
                         <div
-                          className="mt-2.5 flex flex-wrap justify-end gap-2"
+                          className="mt-2.5 border-t border-slate-800/60 pt-2.5"
                           onClick={(e) => e.stopPropagation()}
                         >
-                          {item.kind === 'http' && norm === 'completed' && (
-                            <button
-                              onClick={() => handleOpenCompletedFile(item.raw)}
-                              className="rounded-lg bg-emerald-500 px-3 py-1 text-[11px] font-semibold text-slate-950 hover:bg-emerald-400"
-                            >
-                              {isPlayable ? 'Play' : 'Open'}
-                            </button>
-                          )}
-                          {item.kind === 'http' && (
-                            <button
-                              onClick={() => setPropertiesItem(item.raw)}
-                              className="rounded-lg border border-slate-700 px-2.5 py-1 text-[11px] text-slate-200 hover:bg-slate-800"
-                            >
-                              Properties
-                            </button>
-                          )}
-                          {(norm === 'downloading' || (item.kind === 'http' && norm === 'queued')) && (
-                            <button
-                              onClick={() => handlePauseTransfer(item)}
-                              className="rounded-lg border border-slate-700 px-2.5 py-1 text-[11px] text-slate-200"
-                            >
-                              Pause
-                            </button>
-                          )}
-                          {(norm === 'paused' || norm === 'failed') && (
-                            <button
-                              onClick={() => handleResumeTransfer(item)}
-                              className="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white"
-                            >
-                              Resume
-                            </button>
-                          )}
-                          <button
-                            onClick={() => handleRemoveTransfer(item, false)}
-                            className="rounded-lg border border-slate-700 px-2.5 py-1 text-[11px] text-rose-400"
-                          >
-                            Remove
-                          </button>
                           {item.kind === 'torrent' && (
                             <>
-                              <button
-                                disabled={item.raw.status === 'initializing' || item.raw.id >= 4294957296}
-                                onClick={async () => {
-                                  try {
-                                    const files = await invoke<TorrentFileInfo[]>('list_torrent_files', {
-                                      id: item.raw.id,
-                                    });
-                                    setTorrentFilesModal({
-                                      id: item.raw.id,
-                                      name: item.name,
-                                      files,
-                                    });
-                                  } catch (e) {
-                                    setErrorMsg(String(e));
-                                  }
-                                }}
-                                className="rounded border border-neutral-700 px-2 py-1 text-[11px] text-neutral-200 disabled:opacity-40"
-                              >
-                                Files
-                              </button>
-                              <button
-                                onClick={() => handleRemoveTransfer(item, true)}
-                                className="rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[11px] text-rose-300"
-                              >
-                                Del+Files
-                              </button>
+                              {!isInit && (isDownloading || norm === 'paused' || norm === 'failed') && (
+                                <div className="mb-1.5 flex gap-1.5">
+                                  {isDownloading && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handlePauseTransfer(item)}
+                                      className="flex min-h-[36px] flex-1 items-center justify-center gap-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1 text-[11px] font-medium text-amber-300 active:scale-95"
+                                    >
+                                      <Icon name="pause" className="h-3 w-3" /> Pause
+                                    </button>
+                                  )}
+                                  {(norm === 'paused' || norm === 'failed') && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleResumeTransfer(item)}
+                                      className="flex min-h-[36px] flex-1 items-center justify-center gap-1 rounded-lg bg-emerald-500 px-3 py-1 text-[11px] font-semibold text-white active:scale-95"
+                                    >
+                                      <Icon name="play" className="h-3 w-3" /> Resume
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+                              <div className="grid grid-cols-2 gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={isInit}
+                                  onClick={() => {
+                                    if (isInit) return;
+                                    void openTorrentDetails(item.raw.id);
+                                  }}
+                                  className="flex min-h-[36px] items-center justify-center gap-1 rounded-lg border border-purple-500/30 bg-purple-500/10 px-2.5 py-1 text-[11px] text-purple-300 disabled:opacity-40"
+                                >
+                                  <Icon name="info" className="h-3 w-3" /> Details
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isInit}
+                                  onClick={async () => {
+                                    try {
+                                      const files = await invoke<TorrentFileInfo[]>('list_torrent_files', {
+                                        id: item.raw.id,
+                                      });
+                                      setTorrentFilesModal({
+                                        id: item.raw.id,
+                                        name: item.name,
+                                        files,
+                                      });
+                                    } catch (e) {
+                                      setErrorMsg(String(e));
+                                    }
+                                  }}
+                                  className="flex min-h-[36px] items-center justify-center gap-1 rounded-lg border border-[#1E292B] px-2.5 py-1 text-[11px] text-neutral-300 disabled:opacity-40"
+                                >
+                                  <Icon name="file" className="h-3 w-3" /> Files
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleRemoveTransfer(item, false)}
+                                  className="flex min-h-[36px] items-center justify-center gap-1 rounded-lg border border-[#1E292B] px-2.5 py-1 text-[11px] text-rose-400 active:bg-rose-500/10"
+                                >
+                                  <Icon name="trash" className="h-3 w-3" /> Remove
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleRemoveTransfer(item, true)}
+                                  className="flex min-h-[36px] items-center justify-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[11px] text-rose-300 active:bg-rose-500/20"
+                                >
+                                  <Icon name="trash" className="h-3 w-3" /> Remove + Files
+                                </button>
+                              </div>
                             </>
+                          )}
+                          {item.kind === 'http' && (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {norm === 'completed' && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenCompletedFile(item.raw)}
+                                  className="flex min-h-[36px] items-center gap-1 rounded-lg bg-emerald-500 px-3 py-1 text-[11px] font-semibold text-white active:scale-95"
+                                >
+                                  <Icon name={isPlayable ? 'play' : 'external'} className="h-3 w-3" />
+                                  {isPlayable ? 'Play' : 'Open'}
+                                </button>
+                              )}
+                              {!isInit && isDownloading && (
+                                <button
+                                  type="button"
+                                  onClick={() => handlePauseTransfer(item)}
+                                  className="flex min-h-[36px] items-center gap-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1 text-[11px] font-medium text-amber-300 active:scale-95"
+                                >
+                                  <Icon name="pause" className="h-3 w-3" /> Pause
+                                </button>
+                              )}
+                              {!isInit && (norm === 'paused' || norm === 'failed') && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleResumeTransfer(item)}
+                                  className="flex min-h-[36px] items-center gap-1 rounded-lg bg-emerald-500 px-3 py-1 text-[11px] font-semibold text-white active:scale-95"
+                                >
+                                  <Icon name="play" className="h-3 w-3" /> Resume
+                                </button>
+                              )}
+                              {norm === 'completed' && (
+                                <button
+                                  type="button"
+                                  disabled={sendingKey === item.key}
+                                  onClick={() => handleSendToPc(item)}
+                                  className="flex min-h-[36px] items-center gap-1 rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1 text-[11px] text-sky-300 disabled:opacity-40 active:bg-[#1E292B]"
+                                  title="Send to paired PC"
+                                >
+                                  <Icon name="send" className="h-3 w-3" /> {sendingKey === item.key ? 'Sending…' : 'Send'}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => setPropertiesItem(item.raw)}
+                                className="flex min-h-[36px] items-center gap-1 rounded-lg border border-[#1E292B] px-2.5 py-1 text-[11px] text-neutral-300 active:bg-[#1E292B]"
+                              >
+                                <Icon name="info" className="h-3 w-3" /> Properties
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveTransfer(item, false)}
+                                className="flex min-h-[36px] items-center gap-1 rounded-lg border border-[#1E292B] px-2.5 py-1 text-[11px] text-rose-400 active:bg-rose-500/10"
+                              >
+                                <Icon name="trash" className="h-3 w-3" /> Remove
+                              </button>
+                            </div>
                           )}
                         </div>
                       </div>
@@ -1777,8 +2830,69 @@ export default function App() {
                 )}
               </div>
 
+              {/* Desktop transfers toolbar: single filter chip strip + full-width search */}
+              <div className="hidden shrink-0 items-center gap-2 border-b border-[#1E292B] bg-[#0B0F10] px-3 py-2 md:flex">
+                <div
+                  className="no-scrollbar flex min-w-0 scroll-smooth items-center gap-1.5 overflow-x-auto pr-8"
+                  style={{
+                    WebkitOverflowScrolling: 'touch',
+                    maskImage: 'linear-gradient(to right, #000 0, #000 calc(100% - 24px), transparent 100%)',
+                    WebkitMaskImage: 'linear-gradient(to right, #000 0, #000 calc(100% - 24px), transparent 100%)',
+                  }}
+                >
+                  {([
+                    ['all', 'All', 'all', 'all'],
+                    ['http', 'HTTP', 'http', 'all'],
+                    ['torrent', 'Torrents', 'torrent', 'all'],
+                    ['active', 'Active', 'all', 'downloading'],
+                    ['done', 'Done', 'all', 'completed'],
+                    ['failed', 'Failed', 'all', 'failed'],
+                  ] as [string, string, EngineFilter, StatusFilter][]).map(([key, label, eng, st]) => {
+                    const active = engineFilter === eng && statusFilter === st && categoryFilter === 'all';
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        onClick={() => {
+                          setEngineFilter(eng);
+                          setStatusFilter(st);
+                          setCategoryFilter('all');
+                        }}
+                        className={`min-h-[30px] shrink-0 rounded-full px-3 py-1 text-[11px] font-medium transition-colors ${
+                          active
+                            ? 'bg-emerald-500 text-white'
+                            : 'border border-[#1E292B] bg-[#12181A] text-neutral-400 hover:text-neutral-200'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="ml-auto flex w-60 shrink-0 items-center gap-2 rounded-xl border border-[#1E292B] bg-[#12181A] px-3 focus-within:border-emerald-500/60">
+                  <Icon name="search" className="h-3.5 w-3.5 shrink-0 text-neutral-500" />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Search..."
+                    className="min-w-0 flex-1 bg-transparent py-1.5 text-xs text-neutral-100 outline-none placeholder:text-neutral-500"
+                  />
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setSearchQuery('')}
+                      className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-neutral-500 hover:bg-[#1E292B] hover:text-neutral-200"
+                      aria-label="Clear search"
+                    >
+                      <Icon name="x" className="h-3 w-3" />
+                    </button>
+                  )}
+                </div>
+              </div>
+
               <table className="hidden w-full border-collapse text-left text-xs md:table">
-                <thead className="sticky top-0 z-10 border-b border-neutral-800 bg-neutral-900 text-[11px] font-semibold text-neutral-400">
+                <thead className="sticky top-0 z-10 border-b border-[#1E292B] bg-[#12181A] text-[11px] font-semibold text-neutral-400">
                   <tr>
                     <th className="px-3 py-2">Name</th>
                     <th className="w-20 px-2 py-2">Engine</th>
@@ -1794,7 +2908,7 @@ export default function App() {
                   {filteredTransfers.length === 0 ? (
                     <tr>
                       <td colSpan={8} className="py-16 text-center text-sm text-neutral-500">
-                        <div>No transfers match this filter. Paste a URL, magnet link, or `.torrent` above.</div>
+                        <div>No transfers match this filter. Paste a URL, magnet link, or .torrent file above.</div>
                         {restoringTorrents && torrents.length === 0 && (
                           <div className="mt-2 text-xs text-purple-300/80">
                             Restoring saved torrents...
@@ -1819,13 +2933,23 @@ export default function App() {
                           typeBadge === 'DASH' ||
                           typeBadge === 'VIDEO' ||
                           typeBadge === 'AUDIO');
+                      const isInit =
+                        item.kind === 'torrent' &&
+                        (item.raw.status === 'initializing' ||
+                          item.raw.status === 'checking' ||
+                          item.raw.status === 'restoring' ||
+                          item.raw.id >= 4294957296);
                       return (
                         <tr
                           key={item.key}
                           onClick={() => {
                             setSelectedKey(item.key);
                             if (item.kind === 'torrent') {
-                              void openTorrentDetails(item.raw.id);
+                              if (isInit) {
+                                showToast('Torrent metadata is still initializing...');
+                              } else {
+                                void openTorrentDetails(item.raw.id);
+                              }
                             } else {
                               setPropertiesItem(item.raw);
                             }
@@ -1855,16 +2979,28 @@ export default function App() {
                           </td>
                           <td className="px-2 py-2">
                             <div className="flex items-center gap-2">
-                              <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-slate-800">
-                                <div
-                                  className={`h-full w-full origin-left transition-transform duration-150 ${
-                                    item.kind === 'torrent' ? 'bg-purple-500' : 'bg-emerald-500'
-                                  }`}
-                                  style={{ transform: `scaleX(${pct / 100})` }}
-                                />
+                              <div className="relative h-1.5 flex-1 overflow-hidden rounded-full bg-slate-800">
+                                {isInit ? (
+                                  <div className="adm-indeterminate absolute inset-y-0 left-0 w-1/3 rounded-full bg-emerald-400" />
+                                ) : (
+                                  <div
+                                    className={`h-full rounded-full transition-[width] duration-300 ${
+                                      norm === 'failed'
+                                        ? 'bg-rose-500'
+                                        : norm === 'paused'
+                                          ? 'bg-amber-400'
+                                          : item.kind === 'torrent'
+                                            ? 'bg-purple-500'
+                                            : 'bg-emerald-500'
+                                    }`}
+                                    style={{ width: `${pct}%` }}
+                                  />
+                                )}
                               </div>
                               <span className="w-9 text-right text-[11px] text-slate-400 tabular-nums">
-                                {pct.toFixed(0)}%
+                                {isInit && (item.raw.metadataBytesTotal ?? 0) === 0
+                                  ? '…'
+                                  : `${pct.toFixed(0)}%`}
                               </span>
                             </div>
                           </td>
@@ -1874,26 +3010,42 @@ export default function App() {
                                 item.status
                               )}`}
                             >
-                              {item.status}
+                              {isInit
+                                ? item.raw.status === 'checking' || item.raw.status === 'restoring'
+                                  ? 'checking files'
+                                  : 'initializing'
+                                : item.status}
                             </span>
                           </td>
                           <td className="px-2 py-2 font-medium text-emerald-400 tabular-nums">
-                            {norm === 'completed' || item.speedBytesPerSecond <= 0
-                              ? '0 B/s'
-                              : `${formatBytes(item.speedBytesPerSecond)}/s`}
+                            {isInit
+                              ? '—'
+                              : norm === 'completed' || item.speedBytesPerSecond <= 0
+                                ? '0 B/s'
+                                : `${formatBytes(item.speedBytesPerSecond)}/s`}
                           </td>
                           <td className="px-2 py-2 text-slate-400 tabular-nums">
-                            {norm === 'completed' ? 'Completed' : formatEta(item.etaSeconds)}
+                            {isInit
+                              ? (item.raw.metadataBytesTotal ?? 0) > 0
+                                ? `${formatBytes(item.raw.metadataBytesReceived ?? 0)} / ${formatBytes(item.raw.metadataBytesTotal ?? 0)} · ${pct.toFixed(0)}%`
+                                : 'Initializing'
+                              : norm === 'completed'
+                                ? 'Completed'
+                                : norm === 'paused'
+                                  ? 'Paused'
+                                  : item.etaSeconds !== undefined
+                                    ? formatEta(item.etaSeconds)
+                                    : '—'}
                           </td>
                           <td
                             className="px-2 py-2 text-right"
                             onClick={(e) => e.stopPropagation()}
                           >
-                            <div className="inline-flex gap-1">
+                            <div className="inline-flex flex-wrap justify-end gap-1">
                               {item.kind === 'http' && norm === 'completed' && (
                                 <button
                                   onClick={() => handleOpenCompletedFile(item.raw)}
-                                  className="rounded bg-emerald-500 px-2 py-0.5 text-[11px] font-semibold text-slate-950 hover:bg-emerald-400"
+                                  className="rounded-md bg-emerald-500 px-2 py-0.5 text-[11px] font-semibold text-white hover:bg-emerald-400"
                                 >
                                   {isPlayable ? 'Play' : 'Open'}
                                 </button>
@@ -1901,37 +3053,57 @@ export default function App() {
                               {item.kind === 'http' && (
                                 <button
                                   onClick={() => setPropertiesItem(item.raw)}
-                                  className="rounded border border-slate-700 px-1.5 py-0.5 text-[11px] text-slate-200 hover:bg-slate-800"
+                                  className="rounded-md border border-[#1E292B] px-1.5 py-0.5 text-[11px] text-neutral-200 hover:bg-[#1E292B]"
                                 >
                                   Info
                                 </button>
                               )}
-                              {(norm === 'downloading' || (item.kind === 'http' && norm === 'queued')) && (
+                              {!isInit && (norm === 'downloading' || (item.kind === 'http' && norm === 'queued')) && (
                                 <button
                                   onClick={() => handlePauseTransfer(item)}
-                                  className="rounded border border-slate-700 px-1.5 py-0.5 text-[11px] hover:bg-slate-800"
+                                  className="rounded-md border border-amber-500/30 px-1.5 py-0.5 text-[11px] text-amber-300 hover:bg-amber-500/10"
                                 >
                                   Pause
                                 </button>
                               )}
-                              {(norm === 'paused' || norm === 'failed') && (
+                              {!isInit && (norm === 'paused' || norm === 'failed') && (
                                 <button
                                   onClick={() => handleResumeTransfer(item)}
-                                  className="rounded bg-emerald-600 px-1.5 py-0.5 text-[11px] text-white hover:bg-emerald-500"
+                                  className="rounded-md bg-emerald-600 px-1.5 py-0.5 text-[11px] text-white hover:bg-emerald-500"
                                 >
                                   Resume
                                 </button>
                               )}
+                              {item.kind === 'http' && (
+                                <button
+                                  disabled={sendingKey === item.key}
+                                  onClick={() => handleSendToPc(item)}
+                                  className="rounded-md border border-sky-500/30 px-1.5 py-0.5 text-[11px] text-sky-300 hover:bg-sky-500/10 disabled:opacity-40"
+                                  title="Send to paired PC"
+                                >
+                                  {sendingKey === item.key ? 'Sending…' : 'Send'}
+                                </button>
+                              )}
                               <button
                                 onClick={() => handleRemoveTransfer(item)}
-                                className="rounded border border-slate-700 px-1.5 py-0.5 text-[11px] text-rose-400 hover:bg-slate-800"
+                                className="rounded-md border border-[#1E292B] px-1.5 py-0.5 text-[11px] text-rose-400 hover:bg-rose-500/10"
                               >
                                 Del
                               </button>
                               {item.kind === 'torrent' && (
                                 <>
                                   <button
-                                    disabled={item.raw.status === 'initializing' || item.raw.id >= 4294957296}
+                                    disabled={isInit}
+                                    onClick={() => {
+                                      if (isInit) return;
+                                      void openTorrentDetails(item.raw.id);
+                                    }}
+                                    className="rounded-md border border-purple-500/30 px-1.5 py-0.5 text-[11px] text-purple-300 hover:bg-purple-500/10 disabled:opacity-40"
+                                  >
+                                    Details
+                                  </button>
+                                  <button
+                                    disabled={isInit}
                                     onClick={async () => {
                                       try {
                                         const files = await invoke<TorrentFileInfo[]>('list_torrent_files', {
@@ -1946,13 +3118,13 @@ export default function App() {
                                         setErrorMsg(String(e));
                                       }
                                     }}
-                                    className="rounded border border-neutral-700 px-1.5 py-0.5 text-[11px] text-neutral-200 hover:bg-neutral-800 disabled:opacity-40"
+                                    className="rounded-md border border-[#1E292B] px-1.5 py-0.5 text-[11px] text-neutral-200 hover:bg-[#1E292B] disabled:opacity-40"
                                   >
                                     Files
                                   </button>
                                   <button
                                     onClick={() => handleRemoveTransfer(item, true)}
-                                    className="rounded border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 text-[11px] text-rose-300 hover:bg-rose-500/20"
+                                    className="rounded-md border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 text-[11px] text-rose-300 hover:bg-rose-500/20"
                                   >
                                     Del+Files
                                   </button>
@@ -2079,8 +3251,11 @@ export default function App() {
                         </button>
                         {selectedTransfer.kind === 'http' && (
                           <button
-                            onClick={() => navigator.clipboard?.writeText(selectedTransfer.raw.destination)}
-                            className="rounded-md border border-neutral-700 px-3 py-1.5 text-neutral-200 hover:bg-neutral-800"
+                            onClick={async () => {
+                              const ok = await copyToClipboard(selectedTransfer.raw.destination);
+                              showToast(ok ? 'File path copied' : 'Could not copy file path');
+                            }}
+                            className="rounded-md border border-[#1E292B] px-3 py-1.5 text-neutral-200 hover:bg-[#1E292B]"
                           >
                             Copy File Path
                           </button>
@@ -2098,41 +3273,85 @@ export default function App() {
           </div>
         </div>
       ) : (
-        <div className="min-h-0 flex-1 overflow-y-auto p-5">
+        <div className="min-h-0 flex-1 overflow-y-auto p-3 pb-5 md:p-5">
           {view === 'media' && (
-            <div className="max-w-3xl space-y-5">
-              <form onSubmit={handleAnalyzeMedia} className="flex gap-2">
-                <input
-                  type="url"
-                  value={mediaUrl}
-                  onChange={(e) => setMediaUrl(e.target.value)}
-                  placeholder="Paste HLS (.m3u8) or DASH (.mpd) manifest URL..."
-                  className="min-w-0 flex-1 rounded-lg border border-neutral-700 bg-neutral-900 px-3 py-2 text-sm"
-                />
+            <div className="mx-auto w-full max-w-3xl space-y-4">
+              <div className="flex items-start gap-3">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-emerald-500/30 bg-emerald-500/10 text-emerald-400">
+                  <Icon name="media" className="h-5 w-5" />
+                </div>
+                <div>
+                  <h2 className="text-lg font-semibold tracking-tight text-neutral-100">Media Grabber</h2>
+                  <p className="text-xs text-neutral-400">
+                    Paste an HLS (.m3u8) or DASH (.mpd) stream link to inspect qualities and download.
+                  </p>
+                </div>
+              </div>
+              <form
+                onSubmit={handleAnalyzeMedia}
+                className="flex flex-col gap-2 rounded-2xl border border-[#1E292B] bg-[#12181A] p-3 sm:flex-row sm:items-center"
+              >
+                <div className="flex min-w-0 flex-1 items-center gap-2 rounded-xl border border-[#1E292B] bg-[#0B0F10] px-3 focus-within:border-emerald-500/60">
+                  <Icon name="link" className="h-4 w-4 shrink-0 text-neutral-500" />
+                  <input
+                    type="url"
+                    value={mediaUrl}
+                    onChange={(e) => setMediaUrl(e.target.value)}
+                    placeholder="https://example.com/master.m3u8"
+                    className="min-w-0 flex-1 bg-transparent py-2.5 text-sm text-neutral-100 outline-none placeholder:text-neutral-500"
+                  />
+                  {mediaUrl && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMediaUrl('');
+                        setMediaAnalysis(null);
+                        setMediaStatusMsg(null);
+                      }}
+                      className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-neutral-500 hover:bg-[#1E292B] hover:text-neutral-200"
+                      aria-label="Clear media URL"
+                    >
+                      <Icon name="x" className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
                 <button
                   type="submit"
-                  disabled={mediaBusy}
-                  className="rounded-lg bg-cyan-600 px-4 py-2 text-sm font-semibold text-white hover:bg-cyan-500 disabled:opacity-50"
+                  disabled={mediaBusy || !mediaUrl.trim()}
+                  className="flex min-h-[42px] shrink-0 items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-400 disabled:opacity-50"
                 >
-                  {mediaBusy ? 'Analyzing...' : 'Analyze Stream'}
+                  {mediaBusy ? 'Analyzing…' : 'Analyze Stream'}
                 </button>
               </form>
 
               {mediaStatusMsg && (
-                <div className="rounded-lg border border-cyan-500/30 bg-cyan-500/10 p-3 text-sm text-cyan-300">
+                <div className="flex items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-sm text-emerald-300">
+                  <Icon name="check" className="h-4 w-4 shrink-0" />
                   {mediaStatusMsg}
                 </div>
               )}
 
               {mediaAnalysis && (
-                <div className="space-y-4 rounded-xl border border-neutral-800 bg-neutral-900 p-5">
-                  <div className="flex items-center justify-between">
-                    <div className="text-sm font-semibold">
-                      Stream Type: <span className="text-cyan-400">{mediaAnalysis.kind}</span>
+                <div className="space-y-4 rounded-2xl border border-[#1E292B] bg-[#12181A] p-4 sm:p-5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-sm font-semibold text-neutral-100">
+                      Stream Type: <span className="text-emerald-400">{mediaAnalysis.kind}</span>
                     </div>
-                    <span className="rounded-full bg-neutral-800 px-3 py-1 text-xs text-neutral-300">
+                    <span
+                      className={`rounded-full px-3 py-1 text-xs font-medium tabular-nums ${
+                        mediaAnalysis.protection.status === 'drm_protected_media'
+                          ? 'bg-amber-500/15 text-amber-300'
+                          : 'bg-[#1E292B] text-neutral-300'
+                      }`}
+                    >
                       DRM: {mediaAnalysis.protection.status}
                     </span>
+                  </div>
+                  <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-neutral-400 tabular-nums">
+                    <span>{mediaAnalysis.qualities.length} quality option(s)</span>
+                    <span>{mediaAnalysis.segmentsCount} segments</span>
+                    {mediaAnalysis.durationSecs ? <span>{formatEta(Math.round(mediaAnalysis.durationSecs))} duration</span> : null}
+                    {mediaAnalysis.estimatedSizeBytes ? <span>≈ {formatBytes(mediaAnalysis.estimatedSizeBytes)}</span> : null}
                   </div>
 
                   {mediaAnalysis.protection.status === 'drm_protected_media' && (
@@ -2147,7 +3366,7 @@ export default function App() {
                       <select
                         value={selectedQualityIdx}
                         onChange={(e) => setSelectedQualityIdx(Number(e.target.value))}
-                        className="mt-1 w-full rounded-lg border border-neutral-700 bg-neutral-950 px-3 py-2 text-sm"
+                        className="mt-1 w-full rounded-xl border border-[#1E292B] bg-[#0B0F10] px-3 py-2 text-sm outline-none focus:border-emerald-500/60"
                       >
                         {mediaAnalysis.qualities.map((q, i) => (
                           <option key={q.id} value={i}>
@@ -2161,7 +3380,7 @@ export default function App() {
                       <select
                         value={selectedAudioIdx}
                         onChange={(e) => setSelectedAudioIdx(Number(e.target.value))}
-                        className="mt-1 w-full rounded-lg border border-neutral-700 bg-neutral-950 px-3 py-2 text-sm"
+                        className="mt-1 w-full rounded-xl border border-[#1E292B] bg-[#0B0F10] px-3 py-2 text-sm outline-none focus:border-emerald-500/60"
                       >
                         <option value={-1}>Default / Muxed</option>
                         {mediaAnalysis.audioTracks.map((a, i) => (
@@ -2173,14 +3392,14 @@ export default function App() {
                     </div>
                   </div>
 
-                  <div className="flex items-end gap-3">
+                  <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
                     <div className="min-w-0 flex-1">
                       <label className="text-xs text-neutral-400">Output Filename</label>
                       <input
                         type="text"
                         value={mediaFilename}
                         onChange={(e) => setMediaFilename(e.target.value)}
-                        className="mt-1 w-full rounded-lg border border-neutral-700 bg-neutral-950 px-3 py-2 text-sm"
+                        className="mt-1 w-full rounded-xl border border-[#1E292B] bg-[#0B0F10] px-3 py-2 text-sm outline-none focus:border-emerald-500/60"
                       />
                     </div>
                     <button
@@ -2190,9 +3409,10 @@ export default function App() {
                         mediaAnalysis.protection.status === 'drm_protected_media' ||
                         mediaAnalysis.protection.status === 'encrypted_media'
                       }
-                      className="rounded-lg bg-emerald-600 px-5 py-2 text-sm font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
+                      className="flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-5 py-2 text-sm font-semibold text-white hover:bg-emerald-400 disabled:opacity-40"
                     >
-                      Download Stream
+                      <Icon name="download" className="h-4 w-4" />
+                      {mediaBusy ? 'Starting…' : 'Download Stream'}
                     </button>
                   </div>
                 </div>
@@ -2232,16 +3452,19 @@ export default function App() {
                     }`}
                   >
                     <span
-                      className={`shrink-0 text-xs ${
+                      className={`shrink-0 ${
                         browserUrl.startsWith('https://')
                           ? 'text-emerald-400'
                           : browserUrl.startsWith('http://')
                             ? 'text-amber-400'
                             : 'text-neutral-500'
                       }`}
-                      title={browserUrl.startsWith('https://') ? 'Secure (HTTPS)' : 'Address'}
+                      title={browserUrl.startsWith('https://') ? 'Secure (HTTPS)' : 'Search or address'}
                     >
-                      {browserUrl.startsWith('https://') ? '🔒' : '🌐'}
+                      <Icon
+                        name={browserUrl.startsWith('https://') ? 'lock' : 'browser'}
+                        className="h-3.5 w-3.5"
+                      />
                     </span>
                     <input
                       type="text"
@@ -2253,14 +3476,36 @@ export default function App() {
                         resolvedTheme === 'light' ? 'text-slate-900' : 'text-neutral-100'
                       }`}
                     />
+                    {browserUrl && (
+                      <button
+                        type="button"
+                        onClick={() => setBrowserUrl('')}
+                        className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-neutral-500 hover:bg-neutral-800 hover:text-neutral-200"
+                        aria-label="Clear address bar"
+                        title="Clear address"
+                      >
+                        <Icon name="x" className="h-3 w-3" />
+                      </button>
+                    )}
                   </div>
                   <button
                     type="submit"
-                    disabled={scanning}
-                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-neutral-700 bg-neutral-950 text-sm text-neutral-200 hover:bg-neutral-800"
-                    title={scanning ? 'Loading...' : 'Go / Reload'}
+                    onClick={(e) => {
+                      if (scanning) {
+                        e.preventDefault();
+                        setScanning(false);
+                        showToast('Navigation cancelled');
+                      }
+                    }}
+                    className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border text-sm text-neutral-200 ${
+                      scanning
+                        ? 'border-rose-500/40 bg-rose-500/10 text-rose-300'
+                        : 'border-[#1E292B] bg-[#0B0F10] hover:bg-[#1E292B]'
+                    }`}
+                    title={scanning ? 'Stop loading' : 'Go / Reload'}
+                    aria-label={scanning ? 'Stop loading' : 'Go or reload'}
                   >
-                    {scanning ? '✕' : '↻'}
+                    {scanning ? <Icon name="x" className="h-4 w-4" /> : <Icon name="refresh" className="h-4 w-4" />}
                   </button>
                   <button
                     type="button"
@@ -2277,9 +3522,13 @@ export default function App() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => setShowBrowserMenu((v) => !v)}
-                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-neutral-700 bg-neutral-950 text-sm text-neutral-300 hover:bg-neutral-800"
+                    onClick={() => {
+                      setBrowserMenuPanel('menu');
+                      setShowBrowserMenu((v) => !v);
+                    }}
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[#1E292B] bg-[#0B0F10] text-sm text-neutral-300 hover:bg-[#1E292B]"
                     title="Browser Menu"
+                    aria-label="Browser menu"
                   >
                     ⋮
                   </button>
@@ -2300,24 +3549,18 @@ export default function App() {
                     value={findQuery}
                     onChange={(e) => setFindQuery(e.target.value)}
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter' && findQuery.trim()) {
-                        (window as unknown as { find?: (q: string) => boolean }).find?.(findQuery.trim());
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleFindInPage();
                       }
                     }}
                     placeholder="Find in page..."
-                    className="min-w-0 flex-1 bg-transparent text-neutral-100 outline-none"
+                    className="min-w-0 flex-1 bg-transparent text-neutral-100 outline-none placeholder:text-neutral-500"
                   />
                   <button
                     type="button"
-                    onClick={() => {
-                      if (findQuery.trim()) {
-                        const found = (window as unknown as { find?: (q: string) => boolean }).find?.(findQuery.trim());
-                        if (!found) {
-                          showToast('Embedded WebView content is isolated — open in external browser for full-page Find');
-                        }
-                      }
-                    }}
-                    className="rounded bg-emerald-600 px-2 py-0.5 text-[11px] font-semibold text-white"
+                    onClick={handleFindInPage}
+                    className="rounded-md bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
                   >
                     Find
                   </button>
@@ -2401,329 +3644,599 @@ export default function App() {
 
               {/* Right-Side Slide-Over Browser Drawer (⋮) */}
               {showBrowserMenu && (
-                <div className="fixed inset-0 z-50 flex justify-end bg-black/60 backdrop-blur-sm">
+                <div
+                  className="fixed inset-0 z-50 flex justify-end bg-black/60 backdrop-blur-sm"
+                  onClick={() => {
+                    setShowBrowserMenu(false);
+                    setBrowserMenuPanel('menu');
+                  }}
+                >
                   <div
-                    className={`flex h-full w-80 max-w-[88vw] flex-col border-l p-4 shadow-2xl overflow-y-auto text-xs ${
+                    onClick={(e) => e.stopPropagation()}
+                    className={`flex h-full w-80 max-w-[88vw] flex-col overflow-y-auto border-l p-4 text-xs shadow-2xl ${
                       resolvedTheme === 'light'
                         ? 'border-slate-200 bg-white text-slate-900'
-                        : 'border-neutral-800 bg-neutral-900 text-neutral-100'
+                        : 'border-[#1E292B] bg-[#12181A] text-neutral-100'
                     }`}
                   >
-                    <div className="mb-3 flex items-center justify-between border-b border-neutral-800/40 pb-2.5">
-                      <span
-                        className={`text-sm font-bold ${
-                          resolvedTheme === 'light' ? 'text-slate-900' : 'text-neutral-100'
-                        }`}
-                      >
-                        Browser Menu
-                      </span>
+                    <div className="mb-3 flex items-center justify-between border-b border-[#1E292B] pb-2.5">
+                      <div className="flex items-center gap-2">
+                        {browserMenuPanel !== 'menu' && (
+                          <button
+                            type="button"
+                            onClick={() => setBrowserMenuPanel('menu')}
+                            className="flex h-8 w-8 items-center justify-center rounded-lg text-neutral-400 hover:bg-[#1E292B] hover:text-neutral-100"
+                            aria-label="Back to browser menu"
+                          >
+                            <Icon name="arrowLeft" className="h-4 w-4" />
+                          </button>
+                        )}
+                        <span
+                          className={`text-sm font-bold ${
+                            resolvedTheme === 'light' ? 'text-slate-900' : 'text-neutral-100'
+                          }`}
+                        >
+                          {browserMenuPanel === 'menu'
+                            ? 'Browser Menu'
+                            : browserMenuPanel === 'bookmarks'
+                              ? `Bookmarks (${bookmarks.length})`
+                              : `History (${history.length})`}
+                        </span>
+                      </div>
                       <button
                         type="button"
-                        onClick={() => setShowBrowserMenu(false)}
-                        className="rounded-lg px-2 py-1 text-neutral-400 hover:bg-neutral-800 hover:text-neutral-100"
+                        onClick={() => {
+                          setShowBrowserMenu(false);
+                          setBrowserMenuPanel('menu');
+                        }}
+                        className="flex h-8 w-8 items-center justify-center rounded-lg text-neutral-400 hover:bg-[#1E292B] hover:text-neutral-100"
+                        aria-label="Close browser menu"
                       >
-                        ✕
+                        <Icon name="x" className="h-4 w-4" />
                       </button>
                     </div>
 
-                    {/* Quick-action icon row */}
-                    <div className="mb-3 grid grid-cols-6 gap-1 rounded-xl border border-neutral-800 bg-neutral-950 p-1.5 text-center">
-                      <button
-                        type="button"
-                        onClick={() => { isTauri && invoke('browser_control', { action: 'back' }).catch(() => {}); setShowBrowserMenu(false); }}
-                        className="rounded-lg py-1.5 text-sm hover:bg-neutral-800"
-                        title="Back"
-                      >←</button>
-                      <button
-                        type="button"
-                        onClick={() => { isTauri && invoke('browser_control', { action: 'forward' }).catch(() => {}); setShowBrowserMenu(false); }}
-                        className="rounded-lg py-1.5 text-sm hover:bg-neutral-800"
-                        title="Forward"
-                      >→</button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (browserUrl) {
-                            setBookmarks((prev) => prev.includes(browserUrl) ? prev : [...prev, browserUrl]);
-                            if (isTauri) invoke('add_bookmark', { url: browserUrl, title: formatTabTitle(browserUrl) }).catch(() => {});
-                            showToast('Bookmarked');
-                          }
-                          setShowBrowserMenu(false);
-                        }}
-                        className="rounded-lg py-1.5 text-sm text-amber-400 hover:bg-neutral-800"
-                        title="Bookmark"
-                      >★</button>
-                      <button
-                        type="button"
-                        onClick={() => { if (browserUrl) navigateBrowser(browserUrl); setShowBrowserMenu(false); }}
-                        className="rounded-lg py-1.5 text-sm hover:bg-neutral-800"
-                        title="Reload"
-                      >↻</button>
-                      <button
-                        type="button"
-                        onClick={() => { setShowBrowserMenu(false); setView('settings'); }}
-                        className="rounded-lg py-1.5 text-sm hover:bg-neutral-800"
-                        title="Settings"
-                      >⚙</button>
-                      <button
-                        type="button"
-                        onClick={() => { setShowBrowserMenu(false); setShowCapturedDrawer(true); }}
-                        className="rounded-lg py-1.5 text-sm text-emerald-400 hover:bg-neutral-800"
-                        title="Captured Files"
-                      >⬇</button>
-                    </div>
-
-                    {/* Tabs & Navigation */}
-                    <div className="mb-3 space-y-1.5">
-                      <div className="text-[10px] font-bold uppercase tracking-wider text-neutral-500">Tabs &amp; Navigation</div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const id = `tab-${Date.now()}`;
-                          setTabs((prev) => [...prev, { id, title: 'Start', url: '' }]);
-                          setActiveTabId(id);
-                          setBrowserUrl('');
-                          setBrowseResult(null);
-                          setBrowserPaneActive(false);
-                          setShowBrowserMenu(false);
-                        }}
-                        className="flex w-full items-center justify-between rounded-lg border border-neutral-800 bg-neutral-950 px-3 py-2 hover:bg-neutral-800"
-                      >
-                        <span>+ New Tab</span>
-                        <span className="text-neutral-500">{tabs.length}</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setPrivateMode((v) => !v);
-                          showToast(!privateMode ? 'Private Incognito ON' : 'Private Incognito OFF');
-                        }}
-                        className={`flex w-full items-center justify-between rounded-lg border px-3 py-2 ${
-                          privateMode ? 'border-amber-500/40 bg-amber-500/15 text-amber-300' : 'border-neutral-800 bg-neutral-950 text-neutral-300'
-                        }`}
-                      >
-                        <span>🕵 Private / Incognito</span>
-                        <span>{privateMode ? 'ON' : 'OFF'}</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setBrowseResult(null);
-                          setBrowserPaneActive(false);
-                          if (isTauri) invoke('browser_control', { action: 'close' }).catch(() => {});
-                          setShowBrowserMenu(false);
-                          showToast(`Bookmarks (${bookmarks.length})`);
-                        }}
-                        className="flex w-full items-center justify-between rounded-lg border border-neutral-800 bg-neutral-950 px-3 py-2 hover:bg-neutral-800"
-                      >
-                        <span>★ Bookmarks</span>
-                        <span className="text-neutral-500">{bookmarks.length}</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setBrowseResult(null);
-                          setBrowserPaneActive(false);
-                          if (isTauri) invoke('browser_control', { action: 'close' }).catch(() => {});
-                          setShowBrowserMenu(false);
-                          showToast(`History (${history.length})`);
-                        }}
-                        className="flex w-full items-center justify-between rounded-lg border border-neutral-800 bg-neutral-950 px-3 py-2 hover:bg-neutral-800"
-                      >
-                        <span>🕒 History</span>
-                        <span className="text-neutral-500">{history.length}</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => { setShowBrowserMenu(false); setView('transfers'); }}
-                        className="flex w-full items-center justify-between rounded-lg border border-neutral-800 bg-neutral-950 px-3 py-2 hover:bg-neutral-800"
-                      >
-                        <span>← Return to ADM Transfers</span>
-                      </button>
-                    </div>
-
-                    {/* Ad-Blocker */}
-                    <div className="mb-3 space-y-1.5">
-                      <div className="text-[10px] font-bold uppercase tracking-wider text-neutral-500">Ad-Blocker &amp; Privacy</div>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          const next = !shieldsEnabled;
-                          setAdblockState((prev) => ({ ...prev, shieldsEnabled: next }));
-                          if (isTauri) {
-                            try {
-                              const updated = await invoke<AdblockState>('set_shields_enabled', { enabled: next });
-                              setAdblockState(updated);
-                            } catch (e) { setErrorMsg(String(e)); }
-                          }
-                        }}
-                        className={`flex w-full items-center justify-between rounded-lg border px-3 py-2 font-medium ${
-                          shieldsEnabled ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300' : 'border-neutral-800 bg-neutral-950 text-neutral-400'
-                        }`}
-                      >
-                        <span>🛡 Block Ads</span>
-                        <span>{shieldsEnabled ? `ON (${shieldsBlocked})` : 'OFF'}</span>
-                      </button>
-                      {browserUrl && (
+                    {browserMenuPanel === 'bookmarks' && (
+                      <div className="space-y-1.5">
                         <button
                           type="button"
                           onClick={async () => {
-                            try {
-                              const host = new URL(browserUrl).hostname;
-                              if (isTauri && host) {
-                                const updated = await invoke<AdblockState>('toggle_site_allowlist', { host });
-                                setAdblockState(updated);
-                                showToast(`Toggled Shields on ${host}`);
+                            if (!browserUrl || !/^https?:\/\//i.test(browserUrl)) {
+                              showToast('Open a web page first');
+                              return;
+                            }
+                            setBookmarks((prev) => (prev.includes(browserUrl) ? prev : [...prev, browserUrl]));
+                            if (isTauri) {
+                              try {
+                                await invoke('add_bookmark', { url: browserUrl, title: formatTabTitle(browserUrl) });
+                                showToast('Bookmark added');
+                              } catch (e) {
+                                setErrorMsg(String(e));
+                                showToast('Could not save bookmark');
                               }
-                            } catch {}
+                            } else {
+                              showToast('Bookmark added');
+                            }
                           }}
-                          className="flex w-full items-center justify-between rounded-lg border border-neutral-800 bg-neutral-950 px-3 py-2 text-neutral-300 hover:bg-neutral-800"
+                          className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2.5 font-medium text-emerald-300 hover:bg-emerald-500/20"
                         >
-                          <span>Allow ads on this site</span>
+                          <Icon name="plus" className="h-3.5 w-3.5" /> Bookmark current page
                         </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => { setShowFiltersModal(true); setShowBrowserMenu(false); }}
-                        className="flex w-full items-center justify-between rounded-lg border border-purple-500/30 bg-purple-500/10 px-3 py-2 text-purple-300 hover:bg-purple-500/20"
-                      >
-                        <span>Hosts &amp; Custom Filters</span>
-                      </button>
-                    </div>
+                        {bookmarks.length === 0 ? (
+                          <div className="rounded-xl border border-dashed border-[#1E292B] px-3 py-8 text-center text-neutral-500">
+                            No bookmarks saved yet.
+                          </div>
+                        ) : (
+                          bookmarks.map((bm) => (
+                            <div
+                              key={bm}
+                              className="flex items-center gap-1.5 rounded-xl border border-[#1E292B] bg-[#0B0F10] px-2.5 py-2"
+                            >
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setShowBrowserMenu(false);
+                                  navigateBrowser(bm);
+                                }}
+                                className="min-w-0 flex-1 text-left"
+                                title={bm}
+                              >
+                                <div className="truncate font-medium text-neutral-200">{formatTabTitle(bm)}</div>
+                                <div className="truncate text-[10px] text-neutral-500">{bm}</div>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  setBookmarks((prev) => prev.filter((x) => x !== bm));
+                                  if (isTauri) {
+                                    try {
+                                      await invoke('remove_bookmark', { url: bm });
+                                      showToast('Bookmark removed');
+                                    } catch (e) {
+                                      setErrorMsg(String(e));
+                                    }
+                                  }
+                                }}
+                                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-neutral-500 hover:bg-rose-500/10 hover:text-rose-400"
+                                aria-label="Remove bookmark"
+                              >
+                                <Icon name="trash" className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    )}
 
-                    {/* Granular What to Capture */}
-                    <div className="mb-3 space-y-1.5">
-                      <div className="text-[10px] font-bold uppercase tracking-wider text-neutral-500">What to Capture</div>
-                      <div className="grid grid-cols-2 gap-1.5">
-                        {([
-                          ['video', 'Video'],
-                          ['audio', 'Audio'],
-                          ['documents', 'Documents'],
-                          ['subtitles', 'Subtitles'],
-                          ['torrents', 'Torrents'],
-                        ] as const).map(([key, label]) => (
-                          <label key={key} className="flex cursor-pointer items-center justify-between rounded-lg border border-neutral-800 bg-neutral-950 px-2.5 py-1.5">
-                            <span>{label}</span>
-                            <input
-                              type="checkbox"
-                              checked={captureEnabledTypes[key]}
-                              onChange={(e) => {
-                                const next = { ...captureEnabledTypes, [key]: e.target.checked };
-                                setCaptureEnabledTypes(next);
-                                try { localStorage.setItem('adm_capture_types', JSON.stringify(next)); } catch {}
+                    {browserMenuPanel === 'history' && (
+                      <div className="space-y-1.5">
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="text"
+                            value={historySearch}
+                            onChange={(e) => setHistorySearch(e.target.value)}
+                            placeholder="Search history..."
+                            className="min-w-0 flex-1 rounded-xl border border-[#1E292B] bg-[#0B0F10] px-3 py-2 text-xs outline-none placeholder:text-neutral-500 focus:border-emerald-500/60"
+                          />
+                          <button
+                            type="button"
+                            disabled={history.length === 0}
+                            onClick={async () => {
+                              if (!window.confirm('Clear all browsing history?')) return;
+                              setHistory([]);
+                              try {
+                                if (isTauri) await invoke('clear_history');
+                                showToast('History cleared');
+                              } catch (e) {
+                                setErrorMsg(String(e));
+                              }
+                            }}
+                            className="shrink-0 rounded-xl border border-rose-500/30 bg-rose-500/10 px-2.5 py-2 text-[11px] font-medium text-rose-300 disabled:opacity-40"
+                          >
+                            Clear
+                          </button>
+                        </div>
+                        {(() => {
+                          const q = historySearch.trim().toLowerCase();
+                          const rows = history.filter((h) => !q || h.toLowerCase().includes(q));
+                          if (rows.length === 0) {
+                            return (
+                              <div className="rounded-xl border border-dashed border-[#1E292B] px-3 py-8 text-center text-neutral-500">
+                                {history.length === 0 ? 'No browsing history yet.' : 'No history entries match your search.'}
+                              </div>
+                            );
+                          }
+                          return rows.map((h) => (
+                            <div
+                              key={h}
+                              className="flex items-center gap-1.5 rounded-xl border border-[#1E292B] bg-[#0B0F10] px-2.5 py-2"
+                            >
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setShowBrowserMenu(false);
+                                  navigateBrowser(h);
+                                }}
+                                className="min-w-0 flex-1 text-left"
+                                title={h}
+                              >
+                                <div className="truncate font-medium text-neutral-200">{formatTabTitle(h)}</div>
+                                <div className="truncate text-[10px] text-neutral-500">{h}</div>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const ok = await copyToClipboard(h);
+                                  showToast(ok ? 'Link copied' : 'Could not copy link');
+                                }}
+                                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-neutral-500 hover:bg-[#1E292B] hover:text-neutral-200"
+                                aria-label="Copy history link"
+                              >
+                                <Icon name="copy" className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          ));
+                        })()}
+                      </div>
+                    )}
+
+                    {browserMenuPanel === 'menu' && (
+                      <>
+                        {/* Quick-action icon row */}
+                        <div className="mb-3 grid grid-cols-6 gap-1 rounded-xl border border-[#1E292B] bg-[#0B0F10] p-1.5 text-center">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (isTauri) invoke('browser_control', { action: 'back' }).catch((e) => showToast(String(e)));
+                              setShowBrowserMenu(false);
+                            }}
+                            className="flex flex-col items-center gap-1 rounded-lg py-1.5 text-neutral-300 hover:bg-[#1E292B]"
+                            title="Back"
+                          >
+                            <Icon name="arrowLeft" className="h-4 w-4" />
+                            <span className="text-[9px]">Back</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (isTauri) invoke('browser_control', { action: 'forward' }).catch((e) => showToast(String(e)));
+                              setShowBrowserMenu(false);
+                            }}
+                            className="flex flex-col items-center gap-1 rounded-lg py-1.5 text-neutral-300 hover:bg-[#1E292B]"
+                            title="Forward"
+                          >
+                            <Icon name="arrowRight" className="h-4 w-4" />
+                            <span className="text-[9px]">Fwd</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              if (!browserUrl || !/^https?:\/\//i.test(browserUrl)) {
+                                showToast('Open a web page first');
+                                return;
+                              }
+                              setBookmarks((prev) => (prev.includes(browserUrl) ? prev : [...prev, browserUrl]));
+                              if (isTauri) {
+                                try {
+                                  await invoke('add_bookmark', { url: browserUrl, title: formatTabTitle(browserUrl) });
+                                  showToast('Bookmarked');
+                                } catch (e) {
+                                  setErrorMsg(String(e));
+                                  showToast('Could not save bookmark');
+                                }
+                              } else {
+                                showToast('Bookmarked');
+                              }
+                              setShowBrowserMenu(false);
+                            }}
+                            className="flex flex-col items-center gap-1 rounded-lg py-1.5 text-amber-400 hover:bg-[#1E292B]"
+                            title="Bookmark"
+                          >
+                            <Icon name="star" className="h-4 w-4" />
+                            <span className="text-[9px]">Save</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (browserUrl) navigateBrowser(browserUrl);
+                              setShowBrowserMenu(false);
+                            }}
+                            className="flex flex-col items-center gap-1 rounded-lg py-1.5 text-neutral-300 hover:bg-[#1E292B]"
+                            title="Reload"
+                          >
+                            <Icon name="refresh" className="h-4 w-4" />
+                            <span className="text-[9px]">Reload</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowBrowserMenu(false);
+                              setView('settings');
+                            }}
+                            className="flex flex-col items-center gap-1 rounded-lg py-1.5 text-neutral-300 hover:bg-[#1E292B]"
+                            title="Settings"
+                          >
+                            <Icon name="settings" className="h-4 w-4" />
+                            <span className="text-[9px]">Settings</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowBrowserMenu(false);
+                              setShowCapturedDrawer(true);
+                            }}
+                            className="flex flex-col items-center gap-1 rounded-lg py-1.5 text-emerald-400 hover:bg-[#1E292B]"
+                            title="Captured Files"
+                          >
+                            <Icon name="download" className="h-4 w-4" />
+                            <span className="text-[9px]">Capture</span>
+                          </button>
+                        </div>
+
+                        {/* Tabs & Navigation */}
+                        <div className="mb-3 space-y-1.5">
+                          <div className="text-[10px] font-bold uppercase tracking-wider text-neutral-500">Tabs &amp; Navigation</div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const id = `tab-${Date.now()}`;
+                              setTabs((prev) => [...prev, { id, title: 'Start', url: '' }]);
+                              setActiveTabId(id);
+                              setBrowserUrl('');
+                              setBrowseResult(null);
+                              setBrowserPaneActive(false);
+                              setShowBrowserMenu(false);
+                            }}
+                            className="flex w-full items-center justify-between rounded-xl border border-[#1E292B] bg-[#0B0F10] px-3 py-2.5 hover:bg-[#1E292B]"
+                          >
+                            <span className="flex items-center gap-2"><Icon name="plus" className="h-3.5 w-3.5" /> New Tab</span>
+                            <span className="text-neutral-500 tabular-nums">{tabs.length}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPrivateMode((v) => !v);
+                              showToast(!privateMode ? 'Private Incognito ON' : 'Private Incognito OFF');
+                            }}
+                            className={`flex w-full items-center justify-between rounded-xl border px-3 py-2.5 ${
+                              privateMode
+                                ? 'border-amber-500/40 bg-amber-500/15 text-amber-300'
+                                : 'border-[#1E292B] bg-[#0B0F10] text-neutral-300'
+                            }`}
+                          >
+                            <span>Private / Incognito</span>
+                            <span className="tabular-nums">{privateMode ? 'ON' : 'OFF'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setBrowserMenuPanel('bookmarks')}
+                            className="flex w-full items-center justify-between rounded-xl border border-[#1E292B] bg-[#0B0F10] px-3 py-2.5 hover:bg-[#1E292B]"
+                          >
+                            <span className="flex items-center gap-2"><Icon name="star" className="h-3.5 w-3.5 text-amber-400" /> Bookmarks</span>
+                            <span className="flex items-center gap-1 text-neutral-500 tabular-nums">{bookmarks.length} <Icon name="chevronRight" className="h-3.5 w-3.5" /></span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setBrowserMenuPanel('history')}
+                            className="flex w-full items-center justify-between rounded-xl border border-[#1E292B] bg-[#0B0F10] px-3 py-2.5 hover:bg-[#1E292B]"
+                          >
+                            <span className="flex items-center gap-2"><Icon name="clock" className="h-3.5 w-3.5 text-sky-400" /> History</span>
+                            <span className="flex items-center gap-1 text-neutral-500 tabular-nums">{history.length} <Icon name="chevronRight" className="h-3.5 w-3.5" /></span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowBrowserMenu(false);
+                              setView('transfers');
+                            }}
+                            className="flex w-full items-center justify-between rounded-xl border border-[#1E292B] bg-[#0B0F10] px-3 py-2.5 hover:bg-[#1E292B]"
+                          >
+                            <span className="flex items-center gap-2"><Icon name="transfers" className="h-3.5 w-3.5 text-emerald-400" /> Return to ADM Transfers</span>
+                          </button>
+                        </div>
+
+                        {/* Ad-Blocker */}
+                        <div className="mb-3 space-y-1.5">
+                          <div className="text-[10px] font-bold uppercase tracking-wider text-neutral-500">Ad-Blocker &amp; Privacy</div>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const next = !shieldsEnabled;
+                              setAdblockState((prev) => ({ ...prev, shieldsEnabled: next }));
+                              if (isTauri) {
+                                try {
+                                  const updated = await invoke<AdblockState>('set_shields_enabled', { enabled: next });
+                                  setAdblockState(updated);
+                                  showToast(next ? 'Shields ON' : 'Shields OFF');
+                                } catch (e) {
+                                  setAdblockState((prev) => ({ ...prev, shieldsEnabled: !next }));
+                                  setErrorMsg(String(e));
+                                }
+                              }
+                            }}
+                            className={`flex w-full items-center justify-between rounded-xl border px-3 py-2.5 font-medium ${
+                              shieldsEnabled
+                                ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                                : 'border-[#1E292B] bg-[#0B0F10] text-neutral-400'
+                            }`}
+                          >
+                            <span className="flex items-center gap-2"><Icon name="shield" className="h-3.5 w-3.5" /> Block Ads</span>
+                            <span className="tabular-nums">{shieldsEnabled ? `ON · ${shieldsBlocked.toLocaleString()} blocked` : 'OFF'}</span>
+                          </button>
+                          {browserUrl && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                try {
+                                  const host = new URL(browserUrl).hostname;
+                                  if (isTauri && host) {
+                                    const updated = await invoke<AdblockState>('toggle_site_allowlist', { host });
+                                    setAdblockState(updated);
+                                    const nowAllowed = updated.allowlistedSites.some(
+                                      (d) => host === d || host.endsWith(`.${d}`)
+                                    );
+                                    showToast(nowAllowed ? `Ads allowed on ${host}` : `Ads blocked on ${host}`);
+                                  }
+                                } catch (e) {
+                                  setErrorMsg(String(e));
+                                }
                               }}
-                              className="accent-emerald-500"
-                            />
-                          </label>
-                        ))}
-                      </div>
-                    </div>
+                              className="flex w-full items-center justify-between rounded-xl border border-[#1E292B] bg-[#0B0F10] px-3 py-2.5 text-neutral-300 hover:bg-[#1E292B]"
+                            >
+                              <span>Allow ads on this site</span>
+                              <span className="text-[11px] text-neutral-500">
+                                {(() => {
+                                  try {
+                                    const host = new URL(browserUrl).hostname.toLowerCase();
+                                    return adblockState.allowlistedSites.some((d) => host === d || host.endsWith(`.${d}`)) ? 'ON' : 'OFF';
+                                  } catch {
+                                    return '';
+                                  }
+                                })()}
+                              </span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowFiltersModal(true);
+                              setShowBrowserMenu(false);
+                            }}
+                            className="flex w-full items-center justify-between rounded-xl border border-purple-500/30 bg-purple-500/10 px-3 py-2.5 text-purple-300 hover:bg-purple-500/20"
+                          >
+                            <span className="flex items-center gap-2"><Icon name="sliders" className="h-3.5 w-3.5" /> Hosts &amp; Custom Filters</span>
+                            <span className="text-[11px] tabular-nums">{adblockState.customDomains.length} custom</span>
+                          </button>
+                        </div>
 
-                    {/* Power Tools */}
-                    <div className="mb-3 space-y-1.5">
-                      <div className="text-[10px] font-bold uppercase tracking-wider text-neutral-500">Power Tools</div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const next = !desktopSite;
-                          setDesktopSite(next);
-                          if (isTauri) {
-                            invoke('browser_control', { action: next ? 'desktop_on' : 'desktop_off' }).catch(() => {});
-                          }
-                          showToast(next ? 'Desktop site UA enabled' : 'Mobile site UA enabled');
-                        }}
-                        className={`flex w-full items-center justify-between rounded-lg border px-3 py-2 ${
-                          desktopSite ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300' : 'border-neutral-800 bg-neutral-950 text-neutral-300'
-                        }`}
-                      >
-                        <span>🖥 Desktop Site</span>
-                        <span>{desktopSite ? 'ON' : 'OFF'}</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => { setShowFindInPage(true); setShowBrowserMenu(false); }}
-                        className="flex w-full items-center justify-between rounded-lg border border-neutral-800 bg-neutral-950 px-3 py-2 hover:bg-neutral-800"
-                      >
-                        <span>🔍 Find in page</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const target = browserUrl.trim() || 'https://www.google.com';
-                          if (navigator.share) {
-                            navigator.share({ title: formatTabTitle(target), url: target }).catch(() => {});
-                          } else {
-                            navigator.clipboard?.writeText(target).catch(() => {});
-                            showToast('Page URL copied');
-                          }
-                          setShowBrowserMenu(false);
-                        }}
-                        className="flex w-full items-center justify-between rounded-lg border border-neutral-800 bg-neutral-950 px-3 py-2 hover:bg-neutral-800"
-                      >
-                        <span>📤 Share page URL</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const target = browserUrl.trim() || 'https://www.google.com';
-                          if (isTauri) invoke('open_external_url', { url: target }).catch((err) => setErrorMsg(String(err)));
-                          setShowBrowserMenu(false);
-                        }}
-                        className="flex w-full items-center justify-between rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-3 py-2 text-cyan-300 hover:bg-cyan-500/20"
-                      >
-                        <span>↗ Open in external browser</span>
-                      </button>
-                      <div className="grid grid-cols-2 gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            showToast('Cookies are isolated inside the native WebView session');
-                            setShowBrowserMenu(false);
-                          }}
-                          className="rounded-lg border border-neutral-800 bg-neutral-950 px-2 py-1.5 text-[11px] text-neutral-300 hover:bg-neutral-800"
-                        >
-                          Export Cookies
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            showToast('Use Request Headers in Add Download or external browser for custom cookies');
-                            setShowBrowserMenu(false);
-                          }}
-                          className="rounded-lg border border-neutral-800 bg-neutral-950 px-2 py-1.5 text-[11px] text-neutral-300 hover:bg-neutral-800"
-                        >
-                          Import Cookies
-                        </button>
-                      </div>
-                    </div>
+                        {/* Granular What to Capture */}
+                        <div className="mb-3 space-y-1.5">
+                          <div className="text-[10px] font-bold uppercase tracking-wider text-neutral-500">What to Capture</div>
+                          <div className="grid grid-cols-2 gap-1.5">
+                            {([
+                              ['video', 'Video'],
+                              ['audio', 'Audio'],
+                              ['documents', 'Documents'],
+                              ['subtitles', 'Subtitles'],
+                              ['torrents', 'Torrents'],
+                            ] as const).map(([key, label]) => (
+                              <label
+                                key={key}
+                                className="flex cursor-pointer items-center justify-between rounded-xl border border-[#1E292B] bg-[#0B0F10] px-2.5 py-2 text-neutral-300"
+                              >
+                                <span>{label}</span>
+                                <input
+                                  type="checkbox"
+                                  checked={captureEnabledTypes[key]}
+                                  onChange={(e) => {
+                                    const next = { ...captureEnabledTypes, [key]: e.target.checked };
+                                    setCaptureEnabledTypes(next);
+                                    try {
+                                      localStorage.setItem('adm_capture_types', JSON.stringify(next));
+                                    } catch {
+                                      // ignore storage errors
+                                    }
+                                  }}
+                                  className="h-4 w-4 accent-emerald-500"
+                                />
+                              </label>
+                            ))}
+                          </div>
+                        </div>
 
-                    {/* Session */}
-                    <div className="mt-auto space-y-1.5 border-t border-neutral-800 pt-3">
-                      <button
-                        type="button"
-                        onClick={() => { setShowBrowserMenu(false); setView('transfers'); showToast('Tabs remembered'); }}
-                        className="w-full rounded-lg border border-neutral-700 bg-neutral-800 py-2 font-medium text-neutral-200 hover:bg-neutral-700"
-                      >
-                        Remember tabs &amp; Return to ADM
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const id = `tab-${Date.now()}`;
-                          setTabs([{ id, title: 'Start', url: '' }]);
-                          setActiveTabId(id);
-                          setBrowserUrl('');
-                          setBrowseResult(null);
-                          setBrowserPaneActive(false);
-                          if (isTauri) invoke('browser_control', { action: 'close' }).catch(() => {});
-                          setShowBrowserMenu(false);
-                          setView('transfers');
-                        }}
-                        className="w-full rounded-lg border border-rose-500/30 bg-rose-500/10 py-2 font-medium text-rose-300 hover:bg-rose-500/20"
-                      >
-                        Close all tabs &amp; Exit Browser
-                      </button>
-                    </div>
+                        {/* Power Tools */}
+                        <div className="mb-3 space-y-1.5">
+                          <div className="text-[10px] font-bold uppercase tracking-wider text-neutral-500">Power Tools</div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const next = !desktopSite;
+                              setDesktopSite(next);
+                              if (isTauri) {
+                                invoke('browser_control', { action: next ? 'desktop_on' : 'desktop_off' }).catch((e) =>
+                                  setErrorMsg(String(e))
+                                );
+                              }
+                              showToast(next ? 'Desktop site UA enabled' : 'Mobile site UA enabled');
+                            }}
+                            className={`flex w-full items-center justify-between rounded-xl border px-3 py-2.5 ${
+                              desktopSite
+                                ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                                : 'border-[#1E292B] bg-[#0B0F10] text-neutral-300'
+                            }`}
+                          >
+                            <span className="flex items-center gap-2"><Icon name="monitor" className="h-3.5 w-3.5" /> Desktop Site</span>
+                            <span className="tabular-nums">{desktopSite ? 'ON' : 'OFF'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowFindInPage(true);
+                              setShowBrowserMenu(false);
+                            }}
+                            className="flex w-full items-center justify-between rounded-xl border border-[#1E292B] bg-[#0B0F10] px-3 py-2.5 text-neutral-300 hover:bg-[#1E292B]"
+                          >
+                            <span className="flex items-center gap-2"><Icon name="search" className="h-3.5 w-3.5" /> Find in page</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const target = browserUrl.trim() || 'https://www.google.com';
+                              if (navigator.share) {
+                                try {
+                                  await navigator.share({ title: formatTabTitle(target), url: target });
+                                } catch {
+                                  // user cancelled share sheet
+                                }
+                              } else {
+                                const ok = await copyToClipboard(target);
+                                showToast(ok ? 'Page URL copied' : 'Could not copy URL');
+                              }
+                              setShowBrowserMenu(false);
+                            }}
+                            className="flex w-full items-center justify-between rounded-xl border border-[#1E292B] bg-[#0B0F10] px-3 py-2.5 text-neutral-300 hover:bg-[#1E292B]"
+                          >
+                            <span className="flex items-center gap-2"><Icon name="send" className="h-3.5 w-3.5" /> Share page URL</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const target = browserUrl.trim() || 'https://www.google.com';
+                              if (isTauri) {
+                                invoke('open_external_url', { url: target }).catch((err) => setErrorMsg(String(err)));
+                              }
+                              setShowBrowserMenu(false);
+                            }}
+                            className="flex w-full items-center justify-between rounded-xl border border-sky-500/30 bg-sky-500/10 px-3 py-2.5 text-sky-300 hover:bg-sky-500/20"
+                          >
+                            <span className="flex items-center gap-2"><Icon name="external" className="h-3.5 w-3.5" /> Open in external browser</span>
+                          </button>
+                          <div className="grid grid-cols-2 gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                showToast('Cookies stay isolated inside the native WebView sandbox');
+                                setShowBrowserMenu(false);
+                              }}
+                              className="rounded-xl border border-[#1E292B] bg-[#0B0F10] px-2 py-2 text-[11px] text-neutral-300 hover:bg-[#1E292B]"
+                            >
+                              Cookies Info
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (isTauri) invoke('browser_control', { action: 'reload' }).catch((e) => showToast(String(e)));
+                                setShowBrowserMenu(false);
+                              }}
+                              className="rounded-xl border border-[#1E292B] bg-[#0B0F10] px-2 py-2 text-[11px] text-neutral-300 hover:bg-[#1E292B]"
+                            >
+                              Reload Page
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* Session */}
+                        <div className="mt-auto space-y-1.5 border-t border-[#1E292B] pt-3">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              try {
+                                localStorage.setItem('adm_browser_tabs', JSON.stringify(tabs));
+                                localStorage.setItem('adm_browser_active_tab', activeTabId);
+                              } catch {
+                                // ignore storage errors
+                              }
+                              setShowBrowserMenu(false);
+                              setView('transfers');
+                              showToast(`Tabs saved (${tabs.length})`);
+                            }}
+                            className="w-full rounded-xl border border-[#1E292B] bg-[#1E292B] py-2.5 font-medium text-neutral-200 hover:bg-[#1E292B]/80"
+                          >
+                            Remember tabs &amp; Return to ADM
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (!window.confirm('Close all tabs and exit the browser?')) return;
+                              const id = `tab-${Date.now()}`;
+                              setTabs([{ id, title: 'Start', url: '' }]);
+                              setActiveTabId(id);
+                              setBrowserUrl('');
+                              setBrowseResult(null);
+                              setBrowserPaneActive(false);
+                              setBrowserMenuPanel('menu');
+                              if (isTauri) invoke('browser_control', { action: 'close' }).catch((e) => setErrorMsg(String(e)));
+                              setShowBrowserMenu(false);
+                              setView('transfers');
+                              showToast('All tabs closed');
+                            }}
+                            className="w-full rounded-xl border border-rose-500/30 bg-rose-500/10 py-2.5 font-medium text-rose-300 hover:bg-rose-500/20"
+                          >
+                            Close all tabs &amp; Exit Browser
+                          </button>
+                        </div>
+                      </>
+                    )}
                   </div>
                 </div>
               )}
@@ -2845,22 +4358,38 @@ export default function App() {
                             type="button"
                             onClick={async () => {
                               const picked = visibleItems.filter((x) => selectedCapturedUrls.includes(x.url));
+                              if (picked.length === 0) {
+                                showToast('Select at least one captured item first');
+                                return;
+                              }
                               if (picked.length === 1) {
                                 await openAddSheetFromCapture(picked[0]).catch((err) => setErrorMsg(String(err)));
                               } else {
+                                let queued = 0;
+                                let failed = 0;
                                 for (const item of picked) {
-                                  await invoke('download_captured_item', {
-                                    url: item.url,
-                                    filename: item.filename || null,
-                                    kind: item.kind,
-                                    headers: item.headers || {},
-                                  }).catch(() => {});
+                                  try {
+                                    await invoke('download_captured_item', {
+                                      url: item.url,
+                                      filename: item.filename || null,
+                                      kind: item.kind,
+                                      headers: item.headers || {},
+                                    });
+                                    queued += 1;
+                                  } catch {
+                                    failed += 1;
+                                  }
                                 }
                                 setSelectedCapturedUrls([]);
                                 setShowCapturedDrawer(false);
                                 setView('transfers');
                                 await refreshDownloads();
-                                showToast(`Queued ${picked.length} items`);
+                                await refreshTorrents();
+                                showToast(
+                                  failed > 0
+                                    ? `Queued ${queued} item(s), ${failed} failed`
+                                    : `Queued ${queued} item(s)`
+                                );
                               }
                             }}
                             className="rounded bg-emerald-600 px-2 py-0.5 font-semibold text-white hover:bg-emerald-500"
@@ -2884,10 +4413,15 @@ export default function App() {
                         {scannedLinks.length > 0 && (
                           <button
                             type="button"
-                            onClick={() => {
+                            onClick={async () => {
                               setScannedLinks([]);
                               setSelectedCapturedUrls([]);
-                              if (isTauri) invoke('clear_captured_media').catch(() => {});
+                              try {
+                                if (isTauri) await invoke('clear_captured_media');
+                                showToast('Captured list cleared');
+                              } catch (e) {
+                                setErrorMsg(String(e));
+                              }
                             }}
                             className="text-neutral-400 hover:text-neutral-200"
                           >
@@ -2898,7 +4432,13 @@ export default function App() {
                     </div>
 
                     {/* Category Tabs */}
-                    <div className="mb-2.5 flex gap-1 overflow-x-auto pb-1 text-[11px]">
+                    <div
+                      className="no-scrollbar mb-2.5 flex scroll-smooth gap-1 overflow-x-auto pb-1 pr-6 text-[11px]"
+                      style={{
+                        maskImage: 'linear-gradient(to right, #000 0, #000 calc(100% - 20px), transparent 100%)',
+                        WebkitMaskImage: 'linear-gradient(to right, #000 0, #000 calc(100% - 20px), transparent 100%)',
+                      }}
+                    >
                       {([
                         ['all', `All (${catCounts.all})`],
                         ['video', `Video (${catCounts.video})`],
@@ -2928,11 +4468,14 @@ export default function App() {
                       <div className="max-h-64 space-y-1.5 overflow-y-auto pr-1">
                         {visibleItems.map((l) => {
                           const isRec = l.url === bestVideoUrl;
-                          const subLang = l.kind === 'subtitle' ? inferLangLabel(l.url, l.filename || '') : null;
+                          const safeFilename = cleanMetaText(l.filename);
+                          const safeHost = cleanMetaText(l.host);
+                          const safeQuality = cleanMetaText(l.quality);
+                          const subLang = l.kind === 'subtitle' ? inferLangLabel(l.url, safeFilename) : null;
                           const displayName =
-                            ['hls', 'dash'].includes(l.kind) && !/\.(mp4|mkv)$/i.test(l.filename || '')
-                              ? `${(l.filename || 'stream').replace(/\.(m3u8|mpd)$/i, '')}.mp4`
-                              : l.filename || l.url;
+                            ['hls', 'dash'].includes(l.kind) && !/\.(mp4|mkv)$/i.test(safeFilename)
+                              ? `${(safeFilename || 'stream').replace(/\.(m3u8|mpd)$/i, '')}.mp4`
+                              : safeFilename || l.url;
                           const isChecked = selectedCapturedUrls.includes(l.url);
                           return (
                             <div
@@ -2964,9 +4507,9 @@ export default function App() {
                                   <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-semibold uppercase text-emerald-300">
                                     {l.kind}
                                   </span>
-                                  {l.quality && (
+                                  {safeQuality && (
                                     <span className="rounded bg-purple-500/15 px-1.5 py-0.5 font-semibold text-purple-300">
-                                      {l.quality}
+                                      {safeQuality}
                                     </span>
                                   )}
                                   {subLang && (
@@ -2975,7 +4518,7 @@ export default function App() {
                                     </span>
                                   )}
                                   {l.sizeBytes ? <span>{formatBytes(l.sizeBytes)}</span> : null}
-                                  {l.host && <span className="truncate">{l.host}</span>}
+                                  {safeHost && <span className="truncate">{safeHost}</span>}
                                 </div>
                               </div>
                               <div className="flex shrink-0 items-center gap-1">
@@ -2994,9 +4537,9 @@ export default function App() {
                                 )}
                                 <button
                                   type="button"
-                                  onClick={() => {
-                                    navigator.clipboard?.writeText(l.url).catch(() => {});
-                                    showToast('Link copied');
+                                  onClick={async () => {
+                                    const ok = await copyToClipboard(l.url);
+                                    showToast(ok ? 'Link copied' : 'Could not copy link');
                                   }}
                                   className="rounded border border-neutral-800 px-1.5 py-1 text-[10px] text-neutral-400 hover:text-neutral-200"
                                   title="Copy Link"
@@ -3024,33 +4567,203 @@ export default function App() {
                 );
               })()}
 
+              {/* Quality Picker Modal for HLS/DASH streams */}
+              {qualityPickerItem && qualityPickerAnalysis && (
+                <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+                  <div className="w-full max-w-2xl rounded-2xl border border-emerald-500/30 bg-[#12181A] p-4 shadow-2xl overflow-hidden">
+                    <div className="mb-3 flex items-center justify-between border-b border-[#1E292B] pb-2">
+                      <span className="text-sm font-semibold text-neutral-100">Select Quality</span>
+                      <button
+                        type="button"
+                        onClick={cancelQualityPicker}
+                        className="rounded-lg p-1.5 text-neutral-400 hover:bg-[#1E292B] hover:text-neutral-200"
+                      >
+                        <Icon name="x" className="h-5 w-5" />
+                      </button>
+                    </div>
+                    <div className="mb-3 text-xs text-neutral-400">
+                      <div className="truncate font-medium text-neutral-200">
+                        {qualityPickerItem.filename || qualityPickerItem.url.split('/').pop() || 'stream'}
+                      </div>
+                      <div className="text-[10px]">{qualityPickerItem.url}</div>
+                    </div>
+                    <div className="max-h-64 overflow-y-auto space-y-2">
+                      {qualityPickerAnalysis.qualities.map((q, idx) => (
+                        <button
+                          key={q.id}
+                          type="button"
+                          onClick={() => setQpSelectedQualityIdx(idx)}
+                          className={`w-full text-left rounded-lg border p-2 transition-colors ${
+                            qpSelectedQualityIdx === idx
+                              ? 'border-emerald-500 bg-emerald-500/10'
+                              : 'border-[#1E292B] bg-[#0B0F10] hover:border-emerald-500/30'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between">
+                            <span className="font-medium text-neutral-100">{q.label}</span>
+                            {qpSelectedQualityIdx === idx && (
+                              <span className="text-emerald-400">✓</span>
+                            )}
+                          </div>
+                          <div className="mt-0.5 flex flex-wrap gap-1.5 text-[10px] text-neutral-400">
+                            {q.width && q.height && (
+                              <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-semibold text-emerald-300">
+                                {q.width}x{q.height}
+                              </span>
+                            )}
+                            {q.bandwidth && (
+                              <span className="rounded bg-blue-500/15 px-1.5 py-0.5 font-semibold text-blue-300">
+                                {(q.bandwidth / 1_000_000).toFixed(1)} Mbps
+                              </span>
+                            )}
+                            {q.codecs && (
+                              <span className="rounded bg-purple-500/15 px-1.5 py-0.5 font-semibold text-purple-300 truncate max-w-[120px]">
+                                {q.codecs}
+                              </span>
+                            )}
+                            {q.segmentsCount && (
+                              <span className="rounded bg-neutral-500/15 px-1.5 py-0.5 font-semibold text-neutral-300">
+                                {q.segmentsCount} segments
+                              </span>
+                            )}
+                            {q.estimatedSizeBytes && (
+                              <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-semibold text-amber-300">
+                                ~{(q.estimatedSizeBytes / 1_048_576).toFixed(1)} MB
+                              </span>
+                            )}
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                    {qualityPickerAnalysis.audioTracks.length > 0 && (
+                      <div className="mt-3 space-y-1.5 border-t border-[#1E292B] pt-3">
+                        <div className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-emerald-400">
+                          <Icon name="music" className="h-3.5 w-3.5" />
+                          Audio Tracks
+                        </div>
+                        <div className="grid gap-1 sm:grid-cols-2">
+                          {qualityPickerAnalysis.audioTracks.map((a, idx) => (
+                            <label
+                              key={a.id}
+                              className={`flex items-center gap-1.5 rounded-lg border p-1.5 cursor-pointer ${
+                                qpSelectedAudioIdx === idx
+                                  ? 'border-emerald-500 bg-emerald-500/10'
+                                  : 'border-[#1E292B] bg-[#0B0F10] hover:border-emerald-500/30'
+                              }`}
+                            >
+                              <input
+                                type="radio"
+                                name="quality-audio"
+                                checked={qpSelectedAudioIdx === idx}
+                                onChange={() => setQpSelectedAudioIdx(idx)}
+                                className="accent-emerald-500"
+                              />
+                              <span className="text-xs text-neutral-200 truncate">{a.name} — {a.language}</span>
+                            </label>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                    {qualityPickerAnalysis.subtitleTracks.length > 0 && (
+                      <div className="mt-3 space-y-1.5 border-t border-[#1E292B] pt-3">
+                        <div className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-amber-400">
+                          <Icon name="file" className="h-3.5 w-3.5" />
+                          Subtitles (multi-select)
+                        </div>
+                        <div className="grid gap-1 sm:grid-cols-2">
+                          {qualityPickerAnalysis.subtitleTracks.map((s, idx) => (
+                            <label
+                              key={s.id}
+                              className={`flex items-center gap-1.5 rounded-lg border p-1.5 cursor-pointer ${
+                                qpSelectedSubtitleIdxs.includes(idx)
+                                  ? 'border-amber-500 bg-amber-500/10'
+                                  : 'border-[#1E292B] bg-[#0B0F10] hover:border-amber-500/30'
+                              }`}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={qpSelectedSubtitleIdxs.includes(idx)}
+                                onChange={(e) =>
+                                  setQpSelectedSubtitleIdxs((prev) =>
+                                    e.target.checked ? [...prev, idx] : prev.filter((i) => i !== idx)
+                                  )
+                                }
+                                className="accent-amber-500"
+                              />
+                              <span className="text-xs text-neutral-200 truncate">{s.name} — {s.language}</span>
+                            </label>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                    <div className="mt-4 flex gap-2 border-t border-[#1E292B] pt-3">
+                      <button
+                        type="button"
+                        onClick={cancelQualityPicker}
+                        className="flex-1 rounded-lg border border-neutral-700 bg-[#0B0F10] py-2 font-semibold text-neutral-300 hover:bg-neutral-800"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        onClick={confirmQualityPicker}
+                        className="flex-1 rounded-lg bg-emerald-600 py-2 font-semibold text-white hover:bg-emerald-500"
+                      >
+                        Confirm & Download
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
               {/* Main Browser Content: Start Page (2nd Search Bar) OR Live Results/Page */}
               {!browseResult ? (
                 <div
                   ref={browserPaneRef}
-                  className="flex flex-1 flex-col items-center justify-center rounded-xl border border-neutral-800 bg-neutral-900/50 px-4 py-8 overflow-y-auto"
+                  className="flex flex-1 flex-col items-center justify-center overflow-y-auto rounded-2xl border border-[#1E292B] bg-[#12181A]/60 px-4 py-8"
                 >
-                  <div className="mb-5 text-3xl font-bold tracking-tight text-neutral-100">
+                  <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl border border-emerald-500/30 bg-emerald-500/10 text-emerald-400">
+                    <Icon name="search" className="h-5 w-5" />
+                  </div>
+                  <div className="text-2xl font-semibold tracking-tight text-neutral-100">
                     Search &amp; Grab
+                  </div>
+                  <div className="mb-5 mt-1 text-center text-xs text-neutral-400">
+                    Search the web, enter an address, or paste a magnet link.
                   </div>
                   <form
                     onSubmit={handleBrowserNavigate}
-                    className="flex w-full max-w-md items-center gap-2 rounded-full border border-neutral-700 bg-neutral-950 px-4 py-2 shadow-lg"
+                    className="flex w-full max-w-md items-center gap-2 rounded-full border border-[#1E292B] bg-[#0B0F10] px-4 py-1.5 shadow-lg focus-within:border-emerald-500/60"
                   >
-                    <span className="text-neutral-400">🔍</span>
+                    <Icon name="search" className="h-4 w-4 shrink-0 text-neutral-500" />
                     <input
                       type="text"
                       value={browserUrl}
                       onChange={(e) => setBrowserUrl(e.target.value)}
                       placeholder="Keywords, URL, or magnet:?..."
-                      className="min-w-0 flex-1 bg-transparent text-sm text-neutral-100 outline-none"
+                      className="min-w-0 flex-1 bg-transparent py-1.5 text-sm text-neutral-100 outline-none placeholder:text-neutral-500"
                     />
+                    {browserUrl && (
+                      <button
+                        type="button"
+                        onClick={() => setBrowserUrl('')}
+                        className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-neutral-500 hover:bg-[#1E292B] hover:text-neutral-200"
+                        aria-label="Clear search"
+                      >
+                        <Icon name="x" className="h-3.5 w-3.5" />
+                      </button>
+                    )}
                     <button
                       type="submit"
-                      disabled={scanning}
-                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-emerald-600 text-sm font-bold text-white hover:bg-emerald-500"
+                      disabled={scanning || !browserUrl.trim()}
+                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-emerald-500 text-white hover:bg-emerald-400 disabled:opacity-50"
+                      aria-label="Go"
                     >
-                      {scanning ? '…' : '→'}
+                      {scanning ? (
+                        <span className="adm-pulse-dot text-xs">…</span>
+                      ) : (
+                        <Icon name="arrowRight" className="h-4 w-4" />
+                      )}
                     </button>
                   </form>
                   <div className="mt-6 flex flex-wrap justify-center gap-2 text-xs">
@@ -3065,7 +4778,7 @@ export default function App() {
                         key={label}
                         type="button"
                         onClick={() => navigateBrowser(target)}
-                        className="rounded-lg border border-neutral-800 bg-neutral-900 px-3 py-1.5 text-neutral-300 hover:border-emerald-500/40 hover:text-white"
+                        className="rounded-full border border-[#1E292B] bg-[#12181A] px-3.5 py-1.5 text-neutral-300 hover:border-emerald-500/40 hover:text-white"
                       >
                         {label}
                       </button>
@@ -3073,32 +4786,41 @@ export default function App() {
                   </div>
                   {bookmarks.length > 0 && (
                     <div className="mt-6 w-full max-w-md">
-                      <div className="mb-1.5 text-[10px] font-bold tracking-wider text-neutral-500 uppercase">
+                      <div className="mb-2 text-[10px] font-bold tracking-wider text-neutral-500 uppercase">
                         Bookmarks
                       </div>
                       <div className="flex flex-wrap gap-1.5 text-[11px]">
                         {bookmarks.slice(0, 8).map((bm) => (
                           <div
                             key={bm}
-                            className="flex max-w-[200px] items-center gap-1 rounded-md border border-neutral-800 bg-neutral-950 px-2 py-1 text-neutral-300 hover:border-emerald-500/40"
+                            className="flex max-w-[210px] items-center gap-1 rounded-lg border border-[#1E292B] bg-[#0B0F10] py-1 pl-2 pr-1 text-neutral-300 hover:border-emerald-500/40"
                           >
                             <button
                               type="button"
                               onClick={() => navigateBrowser(bm)}
-                              className="min-w-0 flex-1 truncate text-left"
+                              className="flex min-w-0 flex-1 items-center gap-1 truncate text-left"
                             >
-                              ★ {bm.replace(/^https?:\/\//, '')}
+                              <Icon name="star" className="h-3 w-3 shrink-0 text-amber-400" />
+                              <span className="truncate">{formatTabTitle(bm)}</span>
                             </button>
                             <button
                               type="button"
-                              onClick={() => {
+                              onClick={async () => {
                                 setBookmarks((prev) => prev.filter((x) => x !== bm));
-                                if (isTauri) invoke('remove_bookmark', { url: bm }).catch(() => {});
+                                if (isTauri) {
+                                  try {
+                                    await invoke('remove_bookmark', { url: bm });
+                                    showToast('Bookmark removed');
+                                  } catch (e) {
+                                    setErrorMsg(String(e));
+                                  }
+                                }
                               }}
-                              className="shrink-0 text-neutral-500 hover:text-rose-400"
+                              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-neutral-500 hover:bg-rose-500/10 hover:text-rose-400"
                               title="Delete Bookmark"
+                              aria-label="Delete bookmark"
                             >
-                              ×
+                              <Icon name="x" className="h-3 w-3" />
                             </button>
                           </div>
                         ))}
@@ -3107,15 +4829,21 @@ export default function App() {
                   )}
                   {history.length > 0 && (
                     <div className="mt-4 w-full max-w-md">
-                      <div className="mb-1.5 flex items-center justify-between text-[10px] font-bold tracking-wider text-neutral-500 uppercase">
+                      <div className="mb-2 flex items-center justify-between text-[10px] font-bold tracking-wider text-neutral-500 uppercase">
                         <span>Recent History</span>
                         <button
                           type="button"
-                          onClick={() => {
+                          onClick={async () => {
+                            if (!window.confirm('Clear all browsing history?')) return;
                             setHistory([]);
-                            if (isTauri) invoke('clear_history').catch(() => {});
+                            try {
+                              if (isTauri) await invoke('clear_history');
+                              showToast('History cleared');
+                            } catch (e) {
+                              setErrorMsg(String(e));
+                            }
                           }}
-                          className="text-neutral-400 hover:text-neutral-200"
+                          className="font-semibold text-neutral-400 hover:text-rose-400"
                         >
                           Clear
                         </button>
@@ -3126,9 +4854,10 @@ export default function App() {
                             key={h}
                             type="button"
                             onClick={() => navigateBrowser(h)}
-                            className="max-w-[180px] truncate rounded-md border border-neutral-800 bg-neutral-950 px-2.5 py-1 text-neutral-400 hover:text-neutral-200"
+                            className="flex max-w-[200px] items-center gap-1 truncate rounded-lg border border-[#1E292B] bg-[#0B0F10] px-2.5 py-1 text-neutral-400 hover:text-neutral-200"
                           >
-                            {h.replace(/^https?:\/\//, '')}
+                            <Icon name="clock" className="h-3 w-3 shrink-0" />
+                            <span className="truncate">{formatTabTitle(h)}</span>
                           </button>
                         ))}
                       </div>
@@ -3192,510 +4921,41 @@ export default function App() {
           )}
 
           {view === 'settings' && (
-            <div className="max-w-2xl space-y-4 rounded-xl border border-neutral-800 bg-neutral-900 p-6">
-              <div>
-                <label className="text-xs text-neutral-400">Default Download Folder</label>
-                <div className="mt-1 flex gap-2">
-                  <input
-                    type="text"
-                    value={settings.defaultDestination}
-                    onChange={(e) => {
-                      setSettings({ ...settings, defaultDestination: e.target.value });
-                      setDestError(null);
-                    }}
-                    placeholder={isAndroid ? 'e.g. /storage/emulated/0/Download/ADM' : 'e.g. C:\\Users\\...\\Downloads'}
-                    className="flex-1 rounded-lg border border-neutral-700 bg-neutral-950 px-3 py-2 text-sm"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setFolderPickerOpen(true)}
-                    className="rounded-lg border border-neutral-700 bg-neutral-800 px-3 py-2 text-sm text-neutral-300 hover:bg-neutral-700"
-                  >
-                    Browse
-                  </button>
-                </div>
-                {destError && (
-                  <p className="mt-1 text-xs text-red-400">{destError}</p>
-                )}
-                {isAndroid && (
-                  <p className="mt-1 text-xs text-neutral-500">
-                    Examples: <code className="text-emerald-400">/storage/emulated/0/Download/ADM</code>,{' '}
-                    <code className="text-emerald-400">/storage/emulated/0/Download</code>
+            <div className="mx-auto w-full max-w-3xl space-y-4 pb-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-lg font-semibold tracking-tight text-neutral-100">Settings</h2>
+                  <p className="text-xs text-neutral-400">
+                    Downloads, speed, appearance, storage, and device transfer.
                   </p>
-                )}
-              </div>
-              <div className="grid grid-cols-2 gap-4">
-                <div>
-                  <label className="text-xs text-neutral-400">Max Concurrent Downloads (1–10)</label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={10}
-                    value={settings.maxConcurrentDownloads}
-                    onChange={(e) =>
-                      setSettings({ ...settings, maxConcurrentDownloads: Number(e.target.value) })
-                    }
-                    className="mt-1 w-full rounded-lg border border-neutral-700 bg-neutral-950 px-3 py-2 text-sm"
-                  />
                 </div>
-                <div>
-                  <label className="text-xs text-neutral-400">Default Connections (Segments)</label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={32}
-                    value={settings.defaultConnections}
-                    onChange={(e) =>
-                      setSettings({ ...settings, defaultConnections: Number(e.target.value) })
-                    }
-                    className="mt-1 w-full rounded-lg border border-neutral-700 bg-neutral-950 px-3 py-2 text-sm"
-                  />
-                </div>
-              </div>
-              <div>
-                <label className="text-xs text-neutral-400">Global Speed Limit (Bytes/sec, 0 = unlimited)</label>
-                <input
-                  type="number"
-                  min={0}
-                  value={settings.globalSpeedLimitBps}
-                  onChange={(e) =>
-                    setSettings({ ...settings, globalSpeedLimitBps: Number(e.target.value) })
-                  }
-                  className="mt-1 w-full rounded-lg border border-neutral-700 bg-neutral-950 px-3 py-2 text-sm"
-                />
-              </div>
-              <div>
-                <label className="text-xs text-neutral-400">HTTP/SOCKS5 Proxy URL (optional)</label>
-                <input
-                  type="text"
-                  value={settings.proxyUrl || ''}
-                  onChange={(e) => setSettings({ ...settings, proxyUrl: e.target.value })}
-                  placeholder="http://127.0.0.1:8080"
-                  className="mt-1 w-full rounded-lg border border-neutral-700 bg-neutral-950 px-3 py-2 text-sm"
-                />
-              </div>
-              <div>
-                <label className="text-xs text-neutral-400">Appearance (Theme)</label>
-                <div className="mt-1.5 flex gap-2">
-                  {(
-                    [
-                      ['system', '🌓 System'],
-                      ['dark', '🌙 Dark'],
-                      ['light', '☀ Light'],
-                    ] as const
-                  ).map(([mode, label]) => (
-                    <button
-                      key={mode}
-                      type="button"
-                      onClick={() => setThemeMode(mode)}
-                      className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
-                        themeMode === mode
-                          ? 'border-emerald-500 bg-emerald-600 text-white'
-                          : 'border-neutral-700 bg-neutral-950 text-neutral-300 hover:bg-neutral-800'
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-              <div className="rounded-xl border border-neutral-800 bg-neutral-950/60 p-4 space-y-3">
-                <div className="text-xs font-semibold text-neutral-200">
-                  Background Engine &amp; Notifications
-                </div>
-                <label className="flex cursor-pointer items-center justify-between gap-3 text-xs text-neutral-300">
-                  <div>
-                    <div className="font-medium text-neutral-200">Background Downloads</div>
-                    <div className="text-[11px] text-neutral-500">
-                      Keep active downloads &amp; torrents running when switching apps
-                    </div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={settings.backgroundDownloadsEnabled ?? true}
-                    onChange={(e) =>
-                      setSettings({
-                        ...settings,
-                        backgroundDownloadsEnabled: e.target.checked,
-                      })
-                    }
-                    className="h-4 w-4 accent-emerald-500"
-                  />
-                </label>
-                <label className="flex cursor-pointer items-center justify-between gap-3 text-xs text-neutral-300">
-                  <div>
-                    <div className="font-medium text-neutral-200">Live Progress Notification</div>
-                    <div className="text-[11px] text-neutral-500">
-                      Show ongoing progress &amp; speed in the status bar while downloading
-                    </div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={settings.liveProgressNotifications ?? true}
-                    onChange={(e) =>
-                      setSettings({
-                        ...settings,
-                        liveProgressNotifications: e.target.checked,
-                      })
-                    }
-                    className="h-4 w-4 accent-emerald-500"
-                  />
-                </label>
-                <label className="flex cursor-pointer items-center justify-between gap-3 text-xs text-neutral-300">
-                  <div>
-                    <div className="font-medium text-neutral-200">Completion Notifications</div>
-                    <div className="text-[11px] text-neutral-500">
-                      Notify when a download or torrent finishes
-                    </div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={settings.completionNotifications ?? true}
-                    onChange={(e) =>
-                      setSettings({
-                        ...settings,
-                        completionNotifications: e.target.checked,
-                      })
-                    }
-                    className="h-4 w-4 accent-emerald-500"
-                  />
-                </label>
-                <label className="flex cursor-pointer items-center justify-between gap-3 text-xs text-neutral-300">
-                  <div>
-                    <div className="font-medium text-neutral-200">Wi-Fi Only Downloads</div>
-                    <div className="text-[11px] text-neutral-500">
-                      Pause/queue HTTP &amp; media downloads on cellular data
-                    </div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={settings.wifiOnly ?? false}
-                    onChange={(e) =>
-                      setSettings({
-                        ...settings,
-                        wifiOnly: e.target.checked,
-                      })
-                    }
-                    className="h-4 w-4 accent-emerald-500"
-                  />
-                </label>
-              </div>
-              <div className="rounded-xl border border-neutral-800 bg-neutral-950/60 p-4 space-y-3">
-                <div className="text-xs font-semibold text-neutral-200">
-                  Speed Preset (Parallel Chunks &amp; Segments)
-                </div>
-                <div className="grid grid-cols-3 gap-2">
-                  {(
-                    [
-                      ['turbo', 'Turbo', 24],
-                      ['balanced', 'Balanced', 16],
-                      ['saver', 'Saver', 4],
-                    ] as const
-                  ).map(([preset, label, conns]) => (
-                    <button
-                      key={preset}
-                      type="button"
-                      onClick={() => {
-                        const nextSettings = {
-                          ...settings,
-                          speedPreset: preset,
-                          defaultConnections: conns,
-                        };
-                        setSettings(nextSettings);
-                        if (isTauri) {
-                          invoke('save_settings', { settings: nextSettings }).catch(() => {});
-                        }
-                        showToast(`Speed preset: ${label}`);
-                      }}
-                      className={`rounded-lg border px-3 py-2 text-xs font-medium transition-colors ${
-                        (settings.speedPreset ?? 'balanced') === preset
-                          ? 'border-emerald-500 bg-emerald-600 text-white'
-                          : 'border-neutral-700 bg-neutral-950 text-neutral-300 hover:bg-neutral-800'
-                      }`}
-                    >
-                      {label} ({conns})
-                    </button>
-                  ))}
-                </div>
-              </div>
-              <div className="rounded-xl border border-neutral-800 bg-neutral-950/60 p-4 space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <div className="text-xs font-semibold text-neutral-200">
-                    Storage &amp; Cache Manager
-                  </div>
+                <div className="flex items-center gap-2">
+                  {savedNotice && (
+                    <span className="flex items-center gap-1 text-xs font-medium text-emerald-400">
+                      <Icon name="check" className="h-3.5 w-3.5" /> Saved
+                    </span>
+                  )}
                   <button
                     type="button"
-                    onClick={refreshStorageStats}
-                    className="rounded border border-neutral-700 px-2 py-1 text-[11px] text-neutral-300 hover:bg-neutral-800"
+                    onClick={handleSaveSettings}
+                    className="flex min-h-[40px] items-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-400 active:scale-[0.98]"
                   >
-                    Refresh
+                    <Icon name="check" className="h-4 w-4" /> Save Settings
                   </button>
                 </div>
-                {storageStats ? (
-                  <div className="grid grid-cols-3 gap-2 text-[11px] tabular-nums">
-                    <div className="rounded-lg bg-neutral-900 p-2">
-                      <div className="text-neutral-500">Device Free</div>
-                      <div className="font-semibold text-emerald-400">
-                        {storageStats.totalBytes > 0
-                          ? `${formatBytes(storageStats.freeBytes)} / ${formatBytes(storageStats.totalBytes)}`
-                          : 'N/A'}
-                      </div>
-                    </div>
-                    <div className="rounded-lg bg-neutral-900 p-2">
-                      <div className="text-neutral-500">ADM Folder</div>
-                      <div className="font-semibold text-neutral-200">
-                        {formatBytes(storageStats.admBytes)}
-                      </div>
-                    </div>
-                    <div className="rounded-lg bg-neutral-900 p-2">
-                      <div className="text-neutral-500">Temp .part</div>
-                      <div className="font-semibold text-amber-300">
-                        {storageStats.tempFilesCount} ({formatBytes(storageStats.tempBytes)})
-                      </div>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="text-[11px] text-neutral-500">
-                    Click Refresh to inspect ADM folder &amp; temp `.part` usage.
-                  </div>
-                )}
-                <button
-                  type="button"
-                  onClick={handleCleanTempFiles}
-                  className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/20"
-                >
-                  Clean temp / failed .part files
-                </button>
               </div>
 
-              {/* Data Usage Tracker */}
-              <div className="rounded-xl border border-neutral-800 bg-neutral-950/60 p-4 space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <div className="text-xs font-semibold text-neutral-200">Data Usage (Wi-Fi vs Cellular)</div>
-                  <div className="flex gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (isTauri) invoke<typeof dataUsage>('get_data_usage').then(setDataUsage).catch(() => {});
-                      }}
-                      className="rounded border border-neutral-700 px-2 py-1 text-[11px] text-neutral-300 hover:bg-neutral-800"
-                    >
-                      Refresh
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (isTauri) invoke<typeof dataUsage>('reset_data_usage').then(setDataUsage).catch(() => {});
-                      }}
-                      className="rounded border border-neutral-700 px-2 py-1 text-[11px] text-neutral-400 hover:bg-neutral-800"
-                    >
-                      Reset
-                    </button>
-                  </div>
-                </div>
-                {dataUsage ? (
-                  <div className="grid grid-cols-2 gap-2 text-[11px] tabular-nums">
-                    <div className="rounded-lg bg-neutral-900 p-2">
-                      <div className="text-neutral-500">Wi-Fi (Today / Month)</div>
-                      <div className="font-semibold text-emerald-400">
-                        {formatBytes(dataUsage.wifiBytesToday)} / {formatBytes(dataUsage.wifiBytesMonth)}
-                      </div>
-                    </div>
-                    <div className="rounded-lg bg-neutral-900 p-2">
-                      <div className="text-neutral-500">Cellular (Today / Month)</div>
-                      <div className="font-semibold text-amber-300">
-                        {formatBytes(dataUsage.cellularBytesToday)} / {formatBytes(dataUsage.cellularBytesMonth)}
-                      </div>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="text-[11px] text-neutral-500">Click Refresh to view Wi-Fi vs Cellular usage.</div>
-                )}
-              </div>
-
-              {/* Phone <-> PC Handoff */}
-              <div className="rounded-xl border border-neutral-800 bg-neutral-950/60 p-4 space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <div className="text-xs font-semibold text-neutral-200">Phone ↔ PC Handoff</div>
-                    <div className="text-[11px] text-neutral-500">
-                      Send downloads from phone to your PC on the same Wi-Fi (off by default).
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      if (!isTauri) return;
-                      const next = !(handoffStatus?.enabled ?? false);
-                      try {
-                        const res = await invoke<typeof handoffStatus>('set_handoff_enabled', { enabled: next });
-                        setHandoffStatus(res);
-                        showToast(next ? 'PC Handoff receiver enabled' : 'PC Handoff receiver stopped');
-                      } catch (err) {
-                        setErrorMsg(String(err));
-                      }
-                    }}
-                    className={`rounded-lg border px-3 py-1.5 text-xs font-semibold ${
-                      handoffStatus?.enabled
-                        ? 'border-emerald-500/40 bg-emerald-500/20 text-emerald-300'
-                        : 'border-neutral-700 bg-neutral-900 text-neutral-300'
-                    }`}
-                  >
-                    {handoffStatus?.enabled ? 'Receiver: ON' : 'Enable Receiver'}
-                  </button>
-                </div>
-                {handoffStatus?.enabled && (
-                  <div className="rounded-lg border border-emerald-500/25 bg-neutral-900 p-2.5 text-[11px] text-neutral-300">
-                    <div>
-                      IP: <span className="font-mono text-emerald-300">{handoffStatus.localIps[0] || '0.0.0.0'}:{handoffStatus.port}</span>
-                    </div>
-                    <div>
-                      Pairing Token: <span className="font-mono text-emerald-300">{handoffStatus.token}</span>
-                    </div>
-                  </div>
-                )}
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  <input
-                    type="text"
-                    value={pcTargetHost}
-                    onChange={(e) => {
-                      setPcTargetHost(e.target.value);
-                      try { localStorage.setItem('adm_pc_handoff_target', e.target.value); } catch {}
-                    }}
-                    placeholder="Paired PC IP:47832"
-                    className="rounded-lg border border-neutral-700 bg-neutral-950 px-3 py-1.5 text-xs text-neutral-100"
-                  />
-                  <input
-                    type="text"
-                    value={pcTargetToken}
-                    onChange={(e) => {
-                      setPcTargetToken(e.target.value);
-                      try { localStorage.setItem('adm_pc_handoff_token', e.target.value); } catch {}
-                    }}
-                    placeholder="PC Pairing Token"
-                    className="rounded-lg border border-neutral-700 bg-neutral-950 px-3 py-1.5 text-xs text-neutral-100"
-                  />
-                </div>
-              </div>
-
-              {/* About Card */}
-              <div
-                className={`rounded-xl border p-4 space-y-2 ${
-                  resolvedTheme === 'light'
-                    ? 'border-slate-200 bg-slate-50 text-slate-900'
-                    : 'border-neutral-800 bg-neutral-950/60'
-                }`}
+              {/* Downloads */}
+              <SettingsCard
+                icon="folder"
+                title="Downloads"
+                subtitle="Where files are saved and how many run in parallel"
               >
-                <div className="flex items-center justify-between">
-                  <div>
-                    <div
-                      className={`text-xs font-semibold ${
-                        resolvedTheme === 'light' ? 'text-slate-900' : 'text-neutral-200'
-                      }`}
-                    >
-                      About Advanced DM
-                    </div>
-                    <div className="text-[11px] text-neutral-400">
-                      v0.1.0 • {isAndroid ? 'Android' : 'Desktop'} • HTTP Range + HLS/DASH + librqbit 9.1.0
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const diag = [
-                        `App: Advanced DM v0.1.0 (${isAndroid ? 'Android' : 'Desktop'})`,
-                        `Destination: ${settings.defaultDestination}`,
-                        `Speed Preset: ${settings.speedPreset ?? 'balanced'} (${settings.defaultConnections} conns)`,
-                        `Wi-Fi Only: ${settings.wifiOnly ? 'true' : 'false'}`,
-                        `Shields: ${shieldsEnabled ? 'ON' : 'OFF'} (blocked=${shieldsBlocked})`,
-                        `Storage Free: ${storageStats ? formatBytes(storageStats.freeBytes) : 'unknown'}`,
-                      ].join('\n');
-                      navigator.clipboard?.writeText(diag).catch(() => {});
-                      showToast('Diagnostics copied');
-                    }}
-                    className="rounded-lg border border-neutral-700 bg-neutral-900 px-2.5 py-1 text-[11px] font-medium text-neutral-300 hover:bg-neutral-800"
-                  >
-                    Copy diagnostics
-                  </button>
-                </div>
-                <div className="truncate text-[10px] text-neutral-500">
-                  Storage: {settings.defaultDestination}
-                </div>
-              </div>
-              <div className="flex items-center gap-3 pt-2">
-                <button
-                  onClick={handleSaveSettings}
-                  className="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-500"
-                >
-                  Save Settings
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setSettings({
-                      ...settings,
-                      maxConcurrentDownloads: 3,
-                      defaultConnections: 16,
-                      globalSpeedLimitBps: 0,
-                      proxyUrl: '',
-                      backgroundDownloadsEnabled: true,
-                      liveProgressNotifications: true,
-                      completionNotifications: true,
-                      wifiOnly: false,
-                      speedPreset: 'balanced',
-                    })
-                  }
-                  className="rounded-lg border border-neutral-700 bg-neutral-950 px-4 py-2 text-sm text-neutral-300 hover:bg-neutral-800"
-                >
-                  Reset Defaults
-                </button>
-                {savedNotice && <span className="text-sm text-emerald-400">Saved!</span>}
-              </div>
-            </div>
-          )}
-          
-          {/* Folder Picker Modal */}
-          {folderPickerOpen && (
-            <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
-              <div className="flex max-h-[85vh] w-full max-w-lg flex-col rounded-xl border border-neutral-800 bg-neutral-900 p-4 shadow-2xl">
-                <div className="mb-2 flex items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="text-sm font-semibold text-neutral-100">Select Download Folder</div>
-                    <div className="truncate text-[11px] text-neutral-500">
-                      Choose where downloaded files are saved
-                    </div>
-                  </div>
-                  <button
-                    onClick={() => setFolderPickerOpen(false)}
-                    className="rounded border border-neutral-700 px-2 py-1 text-xs text-neutral-300 hover:bg-neutral-800"
-                  >
-                    Close
-                  </button>
-                </div>
-                <div className="overflow-y-auto max-h-[60vh] space-y-1">
-                  {isAndroid &&
-                    [
-                      ['/storage/emulated/0/Download/ADM', 'ADM (Public Downloads)'],
-                      ['/storage/emulated/0/Download', 'Download'],
-                      ['/storage/emulated/0/Movies', 'Movies'],
-                      ['/storage/emulated/0/Music', 'Music'],
-                      ['/storage/emulated/0/Documents', 'Documents'],
-                    ].map(([path, label]) => (
-                      <button
-                        key={path}
-                        type="button"
-                        onClick={() => {
-                          setSettings({ ...settings, defaultDestination: path });
-                          setFolderPickerOpen(false);
-                        }}
-                        className="w-full text-left rounded-lg border border-neutral-700 bg-neutral-950 px-3 py-2 text-sm text-neutral-300 hover:bg-neutral-800 hover:border-emerald-500/50"
-                      >
-                        <div className="font-medium">{label}</div>
-                        <div className="text-[10px] text-neutral-500">{path}</div>
-                      </button>
-                    ))}
-                  <div className="mt-3 pt-3 border-t border-neutral-800">
-                    <div className="text-xs font-semibold text-neutral-400 mb-2">Or type a custom path:</div>
+                <div>
+                  <label className="text-[11px] font-medium uppercase tracking-wide text-neutral-500">
+                    Default Download Folder
+                  </label>
+                  <div className="mt-1.5 flex gap-2">
                     <input
                       type="text"
                       value={settings.defaultDestination}
@@ -3703,49 +4963,565 @@ export default function App() {
                         setSettings({ ...settings, defaultDestination: e.target.value });
                         setDestError(null);
                       }}
-                      className="w-full rounded-lg border border-neutral-700 bg-neutral-950 px-3 py-2 text-sm"
+                      placeholder={isAndroid ? 'e.g. /storage/emulated/0/Download/ADM' : 'e.g. C:\\Users\\...\\Downloads'}
+                      className="min-w-0 flex-1 rounded-xl border border-[#1E292B] bg-[#0B0F10] px-3 py-2.5 text-sm outline-none placeholder:text-neutral-500 focus:border-emerald-500/60"
+                    />
+                    <button
+                      type="button"
+                      onClick={handlePickFolder}
+                      className="flex min-h-[42px] shrink-0 items-center gap-1.5 rounded-xl border border-[#1E292B] bg-[#1E292B]/60 px-3 py-2 text-sm text-neutral-200 hover:bg-[#1E292B] active:scale-95"
+                    >
+                      <Icon name="folder" className="h-4 w-4" /> Select Location
+                    </button>
+                  </div>
+                  {destError && (
+                    <p className="mt-1.5 break-words text-xs text-rose-400">{destError}</p>
+                  )}
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="text-[11px] font-medium uppercase tracking-wide text-neutral-500">
+                      Max Concurrent
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={10}
+                      inputMode="numeric"
+                      value={settings.maxConcurrentDownloads}
+                      onChange={(e) =>
+                        setSettings({ ...settings, maxConcurrentDownloads: Number(e.target.value) })
+                      }
+                      className="mt-1.5 w-full rounded-xl border border-[#1E292B] bg-[#0B0F10] px-3 py-2.5 text-sm tabular-nums outline-none focus:border-emerald-500/60"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[11px] font-medium uppercase tracking-wide text-neutral-500">
+                      Segments (1–32)
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={32}
+                      inputMode="numeric"
+                      value={settings.defaultConnections}
+                      onChange={(e) =>
+                        setSettings({ ...settings, defaultConnections: Number(e.target.value) })
+                      }
+                      className="mt-1.5 w-full rounded-xl border border-[#1E292B] bg-[#0B0F10] px-3 py-2.5 text-sm tabular-nums outline-none focus:border-emerald-500/60"
                     />
                   </div>
                 </div>
+              </SettingsCard>
+
+              {/* Speed & Engine */}
+              <SettingsCard
+                icon="sliders"
+                title="Speed & Engine"
+                subtitle="Bandwidth limits, parallel chunks, and proxy"
+              >
+                <div>
+                  <label className="text-[11px] font-medium uppercase tracking-wide text-neutral-500">
+                    Global Speed Limit (Bytes/sec, 0 = unlimited)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    inputMode="numeric"
+                    value={settings.globalSpeedLimitBps}
+                    onChange={(e) =>
+                      setSettings({ ...settings, globalSpeedLimitBps: Number(e.target.value) })
+                    }
+                    className="mt-1.5 w-full rounded-xl border border-[#1E292B] bg-[#0B0F10] px-3 py-2.5 text-sm tabular-nums outline-none focus:border-emerald-500/60"
+                  />
+                  <p className="mt-1 text-[11px] text-neutral-500 tabular-nums">
+                    {Number(settings.globalSpeedLimitBps) > 0
+                      ? `Cap: ${formatBytes(Number(settings.globalSpeedLimitBps))}/s`
+                      : 'Unlimited — uses full available bandwidth'}
+                  </p>
+                </div>
+                <div>
+                  <div className="text-[11px] font-medium uppercase tracking-wide text-neutral-500">
+                    Speed Preset (Parallel Chunks &amp; Segments)
+                  </div>
+                  <div className="mt-1.5 grid grid-cols-3 gap-2">
+                    {(
+                      [
+                        ['turbo', 'Turbo', 24],
+                        ['balanced', 'Balanced', 16],
+                        ['saver', 'Saver', 4],
+                      ] as const
+                    ).map(([preset, label, conns]) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={async () => {
+                          const nextSettings: AppSettings = {
+                            ...settings,
+                            speedPreset: preset,
+                            defaultConnections: conns,
+                          };
+                          setSettings(nextSettings);
+                          try {
+                            if (isTauri) await invoke('save_settings', { settings: nextSettings });
+                            showToast(`Speed preset: ${label} (${conns} segments) — saved`);
+                          } catch (e) {
+                            setErrorMsg(String(e));
+                            showToast('Could not save speed preset');
+                          }
+                        }}
+                        className={`min-h-[40px] rounded-xl border px-3 py-2 text-xs font-medium transition-colors active:scale-95 ${
+                          (settings.speedPreset ?? 'balanced') === preset
+                            ? 'border-emerald-500 bg-emerald-500 text-white'
+                            : 'border-[#1E292B] bg-[#0B0F10] text-neutral-300 hover:bg-[#1E292B]'
+                        }`}
+                      >
+                        {label} ({conns})
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div>
+                  <label className="text-[11px] font-medium uppercase tracking-wide text-neutral-500">
+                    HTTP/SOCKS5 Proxy URL (optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={settings.proxyUrl || ''}
+                    onChange={(e) => setSettings({ ...settings, proxyUrl: e.target.value })}
+                    placeholder="http://127.0.0.1:8080"
+                    className="mt-1.5 w-full rounded-xl border border-[#1E292B] bg-[#0B0F10] px-3 py-2.5 text-sm outline-none placeholder:text-neutral-500 focus:border-emerald-500/60"
+                  />
+                </div>
+              </SettingsCard>
+
+              {/* Background & Notifications */}
+              <SettingsCard
+                icon="download"
+                title="Background Engine &amp; Notifications"
+                subtitle="Keep transfers alive when the app is in the background"
+              >
+                <ToggleRow
+                  title="Background Downloads"
+                  subtitle="Keep active downloads & torrents running when switching apps"
+                  checked={settings.backgroundDownloadsEnabled ?? true}
+                  onChange={(v) => setSettings({ ...settings, backgroundDownloadsEnabled: v })}
+                />
+                <ToggleRow
+                  title="Live Progress Notification"
+                  subtitle="Show ongoing progress & speed in the status bar while downloading"
+                  checked={settings.liveProgressNotifications ?? true}
+                  onChange={(v) => setSettings({ ...settings, liveProgressNotifications: v })}
+                />
+                <ToggleRow
+                  title="Completion Notifications"
+                  subtitle="Notify when a download or torrent finishes"
+                  checked={settings.completionNotifications ?? true}
+                  onChange={(v) => setSettings({ ...settings, completionNotifications: v })}
+                />
+                <ToggleRow
+                  title="Wi-Fi Only Downloads"
+                  subtitle="Pause/queue HTTP & media downloads on cellular data"
+                  checked={settings.wifiOnly ?? false}
+                  onChange={(v) => setSettings({ ...settings, wifiOnly: v })}
+                />
+              </SettingsCard>
+
+              {/* Appearance */}
+              <SettingsCard
+                icon="sun"
+                title="Appearance"
+                subtitle="Theme for the app interface"
+              >
+                <div className="grid grid-cols-3 gap-2">
+                  {(
+                    [
+                      ['system', 'System', 'auto'],
+                      ['dark', 'Dark', 'moon'],
+                      ['light', 'Light', 'sun'],
+                    ] as const
+                  ).map(([mode, label, icon]) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      onClick={() => {
+                        setThemeMode(mode);
+                        showToast(`Theme: ${label}`);
+                      }}
+                      className={`flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-medium transition-colors active:scale-95 ${
+                        themeMode === mode
+                          ? 'border-emerald-500 bg-emerald-500 text-white'
+                          : 'border-[#1E292B] bg-[#0B0F10] text-neutral-300 hover:bg-[#1E292B]'
+                      }`}
+                    >
+                      <Icon name={icon} className="h-4 w-4" /> {label}
+                    </button>
+                  ))}
+                </div>
+              </SettingsCard>
+
+              {/* Storage & Cache */}
+              <SettingsCard
+                icon="database"
+                title="Storage &amp; Cache"
+                subtitle="Inspect device space and remove temporary .part files"
+                action={
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const ok = await refreshStorageStats();
+                      if (ok) showToast('Storage stats refreshed');
+                    }}
+                    className="flex min-h-[34px] items-center gap-1.5 rounded-lg border border-[#1E292B] px-2.5 py-1.5 text-[11px] text-neutral-300 hover:bg-[#1E292B]"
+                  >
+                    <Icon name="refresh" className="h-3.5 w-3.5" /> Refresh
+                  </button>
+                }
+              >
+                {storageStats ? (
+                  <div className="grid grid-cols-3 gap-2 text-[11px] tabular-nums">
+                    <div className="rounded-xl border border-[#1E292B] bg-[#0B0F10]/60 p-2.5">
+                      <div className="text-neutral-500">Device Free</div>
+                      <div className="mt-0.5 font-semibold text-emerald-400">
+                        {storageStats.totalBytes > 0
+                          ? `${formatBytes(storageStats.freeBytes)} / ${formatBytes(storageStats.totalBytes)}`
+                          : 'N/A'}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-[#1E292B] bg-[#0B0F10]/60 p-2.5">
+                      <div className="text-neutral-500">ADM Folder</div>
+                      <div className="mt-0.5 font-semibold text-neutral-200">
+                        {formatBytes(storageStats.admBytes)}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-[#1E292B] bg-[#0B0F10]/60 p-2.5">
+                      <div className="text-neutral-500">Temp .part</div>
+                      <div className="mt-0.5 font-semibold text-amber-300">
+                        {storageStats.tempFilesCount} ({formatBytes(storageStats.tempBytes)})
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="rounded-xl border border-dashed border-[#1E292B] px-3 py-3 text-[11px] text-neutral-500">
+                    Tap Refresh to inspect ADM folder &amp; temp `.part` usage.
+                  </div>
+                )}
+                <button
+                  type="button"
+                  onClick={handleCleanTempFiles}
+                  className="flex min-h-[40px] items-center gap-1.5 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-300 hover:bg-amber-500/20 active:scale-95"
+                >
+                  <Icon name="trash" className="h-3.5 w-3.5" /> Clean temp / failed .part files
+                </button>
+              </SettingsCard>
+
+              {/* Data Usage */}
+              <SettingsCard
+                icon="activity"
+                title="Data Usage"
+                subtitle="Wi-Fi vs Cellular transfer usage"
+                action={
+                  <div className="flex gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => refreshDataUsage(true)}
+                      className="flex min-h-[34px] items-center gap-1.5 rounded-lg border border-[#1E292B] px-2.5 py-1.5 text-[11px] text-neutral-300 hover:bg-[#1E292B]"
+                    >
+                      <Icon name="refresh" className="h-3.5 w-3.5" /> Refresh
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleResetDataUsage}
+                      className="min-h-[34px] rounded-lg border border-rose-500/30 px-2.5 py-1.5 text-[11px] text-rose-300 hover:bg-rose-500/10"
+                    >
+                      Reset
+                    </button>
+                  </div>
+                }
+              >
+                {dataUsage ? (
+                  <div className="grid grid-cols-2 gap-2 text-[11px] tabular-nums">
+                    <div className="rounded-xl border border-[#1E292B] bg-[#0B0F10]/60 p-2.5">
+                      <div className="flex items-center gap-1.5 text-neutral-500">
+                        <Icon name="wifi" className="h-3.5 w-3.5 text-emerald-400" /> Wi-Fi (Today / Month)
+                      </div>
+                      <div className="mt-1 font-semibold text-emerald-400">
+                        {formatBytes(dataUsage.wifiBytesToday)} / {formatBytes(dataUsage.wifiBytesMonth)}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-[#1E292B] bg-[#0B0F10]/60 p-2.5">
+                      <div className="flex items-center gap-1.5 text-neutral-500">
+                        <Icon name="activity" className="h-3.5 w-3.5 text-amber-400" /> Cellular (Today / Month)
+                      </div>
+                      <div className="mt-1 font-semibold text-amber-300">
+                        {formatBytes(dataUsage.cellularBytesToday)} / {formatBytes(dataUsage.cellularBytesMonth)}
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="rounded-xl border border-dashed border-[#1E292B] px-3 py-3 text-[11px] text-neutral-500">
+                    Tap Refresh to view Wi-Fi vs Cellular usage.
+                  </div>
+                )}
+              </SettingsCard>
+
+              {/* Device Transfer (Phone <-> PC Handoff) */}
+              <SettingsCard
+                icon="route"
+                title="Device Transfer"
+                subtitle="Send files to your PC or receive transfers on this device over the same Wi-Fi"
+                action={
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={!!handoffStatus?.enabled}
+                    onClick={async () => {
+                      if (!isTauri) {
+                        showToast('Device transfer requires the desktop or Android app');
+                        return;
+                      }
+                      const next = !(handoffStatus?.enabled ?? false);
+                      try {
+                        const res = await invoke<typeof handoffStatus>('set_handoff_enabled', { enabled: next });
+                        setHandoffStatus(res);
+                        showToast(next ? 'Receive enabled' : 'Receive turned off');
+                      } catch (err) {
+                        setErrorMsg(String(err));
+                        showToast('Could not update receiver');
+                      }
+                    }}
+                    className="flex min-h-[38px] items-center gap-2 rounded-xl border border-[#1E292B] bg-[#0B0F10] px-3 py-1.5 text-xs font-semibold text-neutral-200 active:scale-95"
+                  >
+                    <span>Receive {handoffStatus?.enabled ? 'ON' : 'OFF'}</span>
+                    <span
+                      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                        handoffStatus?.enabled ? 'bg-emerald-500' : 'bg-neutral-700'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-4 w-4 rounded-full bg-white shadow transition-transform ${
+                          handoffStatus?.enabled ? 'translate-x-[18px]' : 'translate-x-0.5'
+                        }`}
+                      />
+                    </span>
+                  </button>
+                }
+              >
+                {handoffStatus?.enabled && (
+                  <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-500/25 bg-[#0B0F10]/60 p-3">
+                    <div className="min-w-0 space-y-1">
+                      <div className="text-[10px] font-semibold uppercase tracking-wide text-neutral-500">
+                        LAN IP &amp; Pairing Code
+                      </div>
+                      <div className="break-all font-mono text-xs text-emerald-300 tabular-nums">
+                        {(handoffStatus.localIps && handoffStatus.localIps[0]) || '0.0.0.0'}:{handoffStatus.port}
+                      </div>
+                      <div className="break-all font-mono text-[11px] text-neutral-200">{handoffStatus.token}</div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const ip = (handoffStatus.localIps && handoffStatus.localIps[0]) || '0.0.0.0';
+                        const ok = await copyToClipboard(`${ip}:${handoffStatus.port}\n${handoffStatus.token}`);
+                        showToast(ok ? 'IP and pairing code copied' : 'Could not copy');
+                      }}
+                      className="flex min-h-[36px] shrink-0 items-center gap-1 rounded-lg border border-[#1E292B] bg-[#12181A] px-3 py-1.5 text-[11px] font-medium text-neutral-200 hover:bg-[#1E292B] active:scale-95"
+                    >
+                      <Icon name="copy" className="h-3.5 w-3.5" /> Copy
+                    </button>
+                  </div>
+                )}
+                <div className="space-y-2">
+                  <div className="text-[11px] font-medium uppercase tracking-wide text-neutral-500">
+                    Send to paired PC
+                  </div>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <input
+                      type="text"
+                      value={pcTargetHost}
+                      onChange={(e) => {
+                        setPcTargetHost(e.target.value);
+                        try {
+                          localStorage.setItem('adm_pc_handoff_target', e.target.value);
+                        } catch {
+                          // ignore storage errors
+                        }
+                      }}
+                      placeholder="PC IP:47832"
+                      className="min-w-0 rounded-xl border border-[#1E292B] bg-[#0B0F10] px-3 py-2.5 text-xs outline-none placeholder:text-neutral-500 focus:border-emerald-500/60"
+                    />
+                    <input
+                      type="text"
+                      value={pcTargetToken}
+                      onChange={(e) => {
+                        setPcTargetToken(e.target.value);
+                        try {
+                          localStorage.setItem('adm_pc_handoff_token', e.target.value);
+                        } catch {
+                          // ignore storage errors
+                        }
+                      }}
+                      placeholder="Pairing code"
+                      className="min-w-0 rounded-xl border border-[#1E292B] bg-[#0B0F10] px-3 py-2.5 text-xs outline-none placeholder:text-neutral-500 focus:border-emerald-500/60"
+                    />
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      disabled={sendingLocalFiles}
+                      onClick={() => sendFileInputRef.current?.click()}
+                      className="flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs font-semibold text-sky-300 hover:bg-sky-500/20 disabled:opacity-50 active:scale-95"
+                    >
+                      <Icon name="file" className="h-3.5 w-3.5" /> {sendingLocalFiles ? 'Sending…' : 'Send File'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={sendingLocalFiles}
+                      onClick={() => sendFolderInputRef.current?.click()}
+                      className="flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50 active:scale-95"
+                    >
+                      <Icon name="folder" className="h-3.5 w-3.5" /> Send Folder
+                    </button>
+                  </div>
+                  <input
+                    ref={sendFileInputRef}
+                    type="file"
+                    multiple
+                    className="hidden"
+                    onChange={(e) => {
+                      const picked = e.target.files;
+                      void handleSendLocalFiles(picked);
+                      e.target.value = '';
+                    }}
+                  />
+                  <input
+                    ref={sendFolderInputRef}
+                    type="file"
+                    multiple
+                    className="hidden"
+                    {...({ webkitdirectory: 'true', directory: 'true' } as Record<string, string>)}
+                    onChange={(e) => {
+                      const picked = e.target.files;
+                      void handleSendLocalFiles(picked);
+                      e.target.value = '';
+                    }}
+                  />
+                  <p className="text-[11px] text-neutral-500">
+                    {pcTargetHost.trim() && pcTargetToken.trim()
+                      ? `Ready to send to ${pcTargetHost.trim()}`
+                      : 'Enter the LAN IP and pairing code shown on the receiving device.'}
+                  </p>
+                </div>
+              </SettingsCard>
+
+              {/* About */}
+              <SettingsCard icon="info" title="About Advanced DM" subtitle="Version, engine, and diagnostics">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-[11px] text-neutral-400">
+                    v0.1.0 • {isAndroid ? 'Android' : 'Desktop'} • HTTP Range + HLS/DASH + librqbit 9.1.0
+                  </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const diag = [
+                        `App: Advanced DM v0.1.0 (${isAndroid ? 'Android' : 'Desktop'})`,
+                        `Destination: ${friendlyDestination(settings.defaultDestination)}`,
+                        `Speed Preset: ${settings.speedPreset ?? 'balanced'} (${settings.defaultConnections} conns)`,
+                        `Wi-Fi Only: ${settings.wifiOnly ? 'true' : 'false'}`,
+                        `Shields: ${shieldsEnabled ? 'ON' : 'OFF'} (blocked=${shieldsBlocked})`,
+                        `Storage Free: ${storageStats ? formatBytes(storageStats.freeBytes) : 'unknown'}`,
+                      ].join('\n');
+                      const ok = await copyToClipboard(diag);
+                      showToast(ok ? 'Diagnostics copied' : 'Could not copy diagnostics');
+                    }}
+                    className="flex min-h-[34px] items-center gap-1.5 rounded-lg border border-[#1E292B] bg-[#0B0F10] px-2.5 py-1.5 text-[11px] font-medium text-neutral-300 hover:bg-[#1E292B]"
+                  >
+                    <Icon name="copy" className="h-3.5 w-3.5" /> Copy diagnostics
+                  </button>
+                </div>
+                <div className="break-all rounded-xl border border-[#1E292B] bg-[#0B0F10]/60 px-3 py-2 text-[11px] text-neutral-500">
+                  Storage: {friendlyDestination(settings.defaultDestination)}
+                </div>
+              </SettingsCard>
+
+              {/* Sticky-style save bar */}
+              <div className="flex flex-wrap items-center gap-3 rounded-2xl border border-[#1E292B] bg-[#12181A] px-4 py-3">
+                <button
+                  type="button"
+                  onClick={handleSaveSettings}
+                  className="flex min-h-[42px] items-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-400 active:scale-[0.98]"
+                >
+                  <Icon name="check" className="h-4 w-4" /> Save Settings
+                </button>
+                <button
+                  type="button"
+                  disabled={resettingSettings}
+                  onClick={handleResetDefaults}
+                  className="flex min-h-[42px] items-center gap-1.5 rounded-xl border border-[#1E292B] bg-[#0B0F10] px-4 py-2 text-sm text-neutral-300 hover:bg-[#1E292B] disabled:opacity-50"
+                >
+                  <Icon name="retry" className="h-4 w-4" /> {resettingSettings ? 'Resetting…' : 'Reset Defaults'}
+                </button>
+                {savedNotice && (
+                  <span className="flex items-center gap-1 text-sm font-medium text-emerald-400">
+                    <Icon name="check" className="h-4 w-4" /> Saved!
+                  </span>
+                )}
               </div>
             </div>
           )}
-          
         </div>
       )}
 
       {/* Mobile Bottom Navigation Bar */}
-      <nav className="flex shrink-0 items-center justify-around border-t border-neutral-800 bg-neutral-900/95 px-1 py-2 pb-[max(env(safe-area-inset-bottom),0.65rem)] md:hidden">
+      <nav className="flex shrink-0 items-stretch justify-around border-t border-[#1E292B] bg-[#12181A] px-1 pb-[max(env(safe-area-inset-bottom),0.35rem)] pt-1 md:hidden">
         {([
-          ['transfers', 'Transfers'],
-          ['media', 'Media'],
-          ['browser', 'Browser'],
-          ['settings', 'Settings'],
-        ] as [WorkspaceView, string][]).map(([key, label]) => (
-          <button
-            key={key}
-            onClick={() => setView(key)}
-            className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
-              view === key
-                ? 'bg-emerald-600 text-white'
-                : 'text-neutral-400 hover:text-neutral-100'
-            }`}
-          >
-            {label}
-          </button>
-        ))}
+          ['transfers', 'Transfers', 'transfers'],
+          ['media', 'Media', 'media'],
+          ['browser', 'Browser', 'browser'],
+          ['settings', 'Settings', 'settings'],
+        ] as [WorkspaceView, string, IconName][]).map(([key, label, icon]) => {
+          const active = view === key;
+          const badge = key === 'transfers' && counts.downloading > 0 ? counts.downloading : 0;
+          return (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setView(key)}
+              aria-current={active ? 'page' : undefined}
+              className={`flex min-h-[52px] flex-1 flex-col items-center justify-center gap-0.5 rounded-xl px-1 py-1 transition-colors active:scale-95 ${
+                active ? 'text-emerald-300' : 'text-neutral-400'
+              }`}
+            >
+              <span
+                className={`relative flex h-7 w-12 items-center justify-center rounded-full transition-colors ${
+                  active ? 'bg-emerald-500/15 text-emerald-300' : 'text-neutral-400'
+                }`}
+              >
+                <Icon name={icon} className="h-[18px] w-[18px]" />
+                {badge > 0 && (
+                  <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-emerald-500 px-1 text-[9px] font-bold text-white tabular-nums">
+                    {badge > 99 ? '99+' : badge}
+                  </span>
+                )}
+              </span>
+              <span className={`text-[10px] leading-none ${active ? 'font-semibold' : 'font-medium'}`}>
+                {label}
+              </span>
+            </button>
+          );
+        })}
       </nav>
 
       {/* Bottom Status Bar (Desktop) */}
-      <footer className="hidden shrink-0 items-center justify-between border-t border-neutral-800 bg-neutral-900/95 px-3 py-1 text-[11px] text-neutral-400 md:flex">
-        <div className="flex items-center gap-4">
+      <footer className="hidden shrink-0 items-center justify-between border-t border-[#1E292B] bg-[#12181A] px-4 py-1.5 text-[11px] text-neutral-400 md:flex">
+        <div className="flex items-center gap-4 tabular-nums">
           <span>Transfers: {counts.all}</span>
           <span>Active: {counts.downloading}</span>
           <span>Torrents: {counts.torrent}</span>
-          <span>Shields Blocked: {shieldsBlocked}</span>
+          <span>Shields Blocked: {shieldsBlocked.toLocaleString()}</span>
         </div>
-        <div className="font-semibold text-emerald-400">
-          ↓ {formatBytes(totalSpeed)}/s
+        <div className="flex items-center gap-1.5 font-semibold text-emerald-400 tabular-nums">
+          <Icon name="download" className="h-3 w-3" /> {formatBytes(totalSpeed)}/s
         </div>
       </footer>
 
@@ -3943,8 +5719,18 @@ export default function App() {
                 Download Location
               </div>
               <div className="truncate rounded-lg border border-neutral-800 bg-neutral-900 px-2.5 py-1.5 text-[11px] text-neutral-300">
-                {customDest.trim() || settings.defaultDestination}
+                {friendlyDestination(customDest.trim() || settings.defaultDestination)}
               </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setCustomDest('');
+                  void handlePickFolder();
+                }}
+                className="mt-2 flex min-h-[36px] w-full items-center justify-center gap-1.5 rounded-lg border border-neutral-800 bg-neutral-900 px-2.5 py-1.5 text-[11px] font-medium text-neutral-200 hover:bg-neutral-800 active:scale-95"
+              >
+                <Icon name="folder" className="h-3.5 w-3.5" /> Select Location
+              </button>
 
               <div className="mt-4">
                 <div className="flex justify-between text-xs text-neutral-300">
@@ -4008,7 +5794,37 @@ export default function App() {
         isAndroid={isAndroid}
         storageStats={storageStats}
         onClose={() => setAddSheetData(null)}
+        onPickFolder={async () => {
+          if (!isTauri) return null;
+          const res = await invoke<string>('pick_folder');
+          if (!res || res === 'pending' || res === 'android_saf') return null;
+          applyPickedFolder(res);
+          return res;
+        }}
         onSubmit={async (payload) => {
+          const trimmedUrl = payload.url.trim();
+          const isTorrentLink =
+            /^magnet:/i.test(trimmedUrl) || /\.torrent(\?|$)/i.test(trimmedUrl);
+          if (isTorrentLink && isTauri) {
+            try {
+              await invoke<TorrentProgress>('add_torrent', {
+                source: trimmedUrl,
+                destination: payload.destination?.trim() || null,
+              });
+              await refreshTorrents();
+              setAddSheetData(null);
+              setShowCapturedDrawer(false);
+              setUrlInput('');
+              setView('transfers');
+              setEngineFilter('torrent');
+              showToast('Torrent added');
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              setErrorMsg(msg);
+              throw new Error(msg);
+            }
+            return;
+          }
           try {
             await invoke('queue_download_from_sheet', {
               params: {
@@ -4034,13 +5850,14 @@ export default function App() {
             await refreshDownloads();
             showToast(payload.startImmediately ? 'Download started' : 'Added to Transfers');
           } catch (err) {
-            setErrorMsg(String(err));
-            throw err;
+            const msg = err instanceof Error ? err.message : String(err);
+            setErrorMsg(msg);
+            throw new Error(msg);
           }
         }}
-        onCopy={(t) => {
-          navigator.clipboard?.writeText(t).catch(() => {});
-          showToast('Copied to clipboard');
+        onCopy={async (t) => {
+          const ok = await copyToClipboard(t);
+          showToast(ok ? 'Copied to clipboard' : 'Could not copy to clipboard');
         }}
         onPreview={(u) => {
           setAddSheetData(null);
@@ -4073,9 +5890,9 @@ export default function App() {
       <DownloadPropertiesModal
         item={propertiesItem}
         onClose={() => setPropertiesItem(null)}
-        onCopy={(t) => {
-          navigator.clipboard?.writeText(t).catch(() => {});
-          showToast('Copied to clipboard');
+        onCopy={async (t) => {
+          const ok = await copyToClipboard(t);
+          showToast(ok ? 'Copied to clipboard' : 'Could not copy to clipboard');
         }}
         onOpenFile={handleOpenCompletedFile}
         onToggleWifiOnly={async (id, wifiOnly) => {
@@ -4092,7 +5909,7 @@ export default function App() {
       />
 
       {toastMsg && (
-        <div className="fixed bottom-20 left-1/2 z-[60] -translate-x-1/2 rounded-full border border-emerald-500/40 bg-neutral-900/95 px-4 py-1.5 text-xs font-medium text-emerald-300 shadow-lg backdrop-blur">
+        <div className="pointer-events-none fixed bottom-20 left-1/2 z-[60] -translate-x-1/2 rounded-full border border-emerald-500/40 bg-neutral-900/95 px-4 py-1.5 text-xs font-medium text-emerald-300 shadow-lg backdrop-blur">
           {toastMsg}
         </div>
       )}

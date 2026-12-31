@@ -1,11 +1,12 @@
 use download_engine::DownloadEngine;
 #[cfg(not(target_os = "android"))]
 use media_engine::download_and_mux_with_ffmpeg_with_headers;
+#[cfg(not(target_os = "android"))]
+use media_engine::download_hls_to_file_with_headers;
 use media_engine::{
     analyze_media_url_with_headers, download_dash_to_file_resumable_with_concurrency,
-    download_hls_to_file_resumable_with_concurrency, download_hls_to_file_with_headers,
-    extract_browse_result, scan_page_links, BrowsePageResult, MediaAnalysis, MediaKind,
-    ProtectionStatus, ScannedLink,
+    download_hls_to_file_resumable_with_concurrency, extract_browse_result, scan_page_links,
+    BrowsePageResult, MediaAnalysis, MediaKind, ProtectionStatus, ScannedLink,
 };
 use security::{safe_destination_path, validate_download_url};
 use shared_types::{
@@ -140,6 +141,39 @@ const DEFAULT_AD_HOSTS: &[&str] = &[
     "inmobi.com",
 ];
 
+/// Small set of well-known popup / popunder ad networks merged into the compact
+/// JS-side shield list only (the native engine additionally enforces the full
+/// cached filter-list HashSet). Kept short so the per-page injected script stays small.
+const POPUP_AD_HOSTS: &[&str] = &[
+    "clickadu.com",
+    "adcash.com",
+    "clickaine.com",
+    "popunder.net",
+    "popunder.ru",
+    "poponclick.com",
+    "popmyads.com",
+    "popads.net",
+    "popcash.net",
+    "propellerads.com",
+    "onclickads.net",
+    "acint.net",
+    "ad-maven.com",
+    "admaven.com",
+    "galaksion.com",
+    "kadam.net",
+    "evadav.com",
+    "adskeeper.com",
+    "zeropark.com",
+    "pushnami.com",
+    "trafficstars.com",
+    "adsterra.com",
+    "hilltopads.net",
+    "realsrv.com",
+    "exoclick.com",
+    "juicyads.com",
+    "trafficjunky.com",
+];
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CapturedMediaItem {
@@ -261,9 +295,17 @@ fn enrich_download(mut d: DownloadProgress, meta: Option<&DownloadMeta>) -> Down
 
 fn is_on_wifi(data_dir: &Path) -> bool {
     if cfg!(target_os = "android") {
-        let p = data_dir.join("adm_wifi_state.txt");
-        if let Ok(raw) = std::fs::read_to_string(p) {
-            return raw.trim() != "metered";
+        // Tauri's Android app_data_dir resolves to Context.getDataDir(); Kotlin
+        // writes the network state there. Also accept the legacy filesDir path.
+        let candidates = [
+            data_dir.join("adm_wifi_state.txt"),
+            data_dir.join("files").join("adm_wifi_state.txt"),
+        ];
+        for p in candidates {
+            if let Ok(raw) = std::fs::read_to_string(p) {
+                let state = raw.trim().to_ascii_lowercase();
+                return state != "metered" && state != "cellular";
+            }
         }
     }
     true
@@ -306,6 +348,146 @@ struct HandoffPayload {
     is_torrent: Option<bool>,
 }
 
+fn head_is_file_transfer_hint(buf: &[u8]) -> bool {
+    let head = String::from_utf8_lossy(&buf[..buf.len().min(2048)]);
+    head.to_ascii_lowercase().contains("x-adm-kind: files")
+}
+
+fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' | b'\r' | b'\n' | b' ' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OutgoingLocalFile {
+    relative_path: String,
+    data_base64: String,
+}
+
+#[tauri::command]
+async fn send_files_to_pc(
+    target_host: String,
+    token: String,
+    files: Vec<OutgoingLocalFile>,
+) -> Result<usize, String> {
+    if files.is_empty() {
+        return Err("No files selected".into());
+    }
+    let clean = target_host.trim().trim_end_matches('/');
+    let endpoint = if clean.starts_with("http://") || clean.starts_with("https://") {
+        if clean.ends_with("/handoff") {
+            clean.to_string()
+        } else {
+            format!("{clean}/handoff")
+        }
+    } else if clean.contains(':') {
+        format!("http://{clean}/handoff")
+    } else {
+        format!("http://{clean}:47832/handoff")
+    };
+    let body_json = serde_json::to_string(&serde_json::json!({
+        "kind": "files",
+        "files": files,
+    }))
+    .map_err(|e| e.to_string())?;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(180))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .post(&endpoint)
+        .header("X-ADM-Token", token.trim())
+        .header("X-ADM-Kind", "files")
+        .header("Content-Type", "application/json")
+        .body(body_json)
+        .send()
+        .await
+        .map_err(|e| format!("PC transfer failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("PC rejected transfer (HTTP {})", resp.status()));
+    }
+    let n = resp.text().await.ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0);
+    Ok(n)
+}
+
+// Device Transfer protocol types
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TransferFileInfo {
+    relative_path: String,
+    size_bytes: u64,
+    is_empty_dir: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TransferOffer {
+    session_id: String,
+    sender_name: String,
+    files: Vec<TransferFileInfo>,
+    empty_dirs: Vec<String>,
+    total_bytes: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TransferResponse {
+    session_id: String,
+    accepted: bool,
+    destination_path: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TransferProgressUpdate {
+    session_id: String,
+    bytes_transferred: u64,
+    speed_bps: u64,
+    status: String, // "transferring", "completed", "failed", "cancelled"
+    error: Option<String>,
+}
+
+// Pending transfer session on receiver side
+#[derive(Clone)]
+struct PendingTransferSession {
+    session_id: String,
+    sender_name: String,
+    files: Vec<TransferFileInfo>,
+    empty_dirs: Vec<String>,
+    total_bytes: u64,
+    destination_path: Option<String>,
+    started_at: std::time::Instant,
+}
+
+#[derive(Clone)]
+struct PendingTorrent {
+    id: usize,
+    name: String,
+    source: String,
+    destination: String,
+    started_at: std::time::Instant,
+}
+
 struct AppState {
     engine: Arc<DownloadEngine>,
     torrents: Arc<TorrentEngine>,
@@ -318,7 +500,7 @@ struct AppState {
     mobile_incognito: std::sync::atomic::AtomicBool,
     adblock_config: Arc<tokio::sync::RwLock<AdblockConfig>>,
     captured_items: Arc<tokio::sync::Mutex<Vec<CapturedMediaItem>>>,
-    pending_torrents: Arc<tokio::sync::Mutex<Vec<(usize, String)>>>,
+    pending_torrents: Arc<tokio::sync::Mutex<Vec<PendingTorrent>>>,
     pending_next_id: std::sync::atomic::AtomicUsize,
     download_meta: Arc<tokio::sync::RwLock<HashMap<String, DownloadMeta>>>,
     media_pause_flags: Arc<tokio::sync::Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>>,
@@ -326,6 +508,7 @@ struct AppState {
     handoff_token: String,
     handoff_port: u16,
     handoff_task: Arc<tokio::sync::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>>,
+    pending_transfer_sessions: Arc<tokio::sync::Mutex<HashMap<String, PendingTransferSession>>>,
     data_usage: Arc<tokio::sync::RwLock<DataUsageStats>>,
 }
 
@@ -1514,19 +1697,100 @@ fn save_data_usage(data_dir: &Path, stats: &DataUsageStats) {
     }
 }
 
+fn is_usable_lan_ip(ip: &std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            if v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast() {
+                return false;
+            }
+            // 192.0.0.0/24 is IETF protocol assignment (not a LAN address).
+            if o[0] == 192 && o[1] == 0 && o[2] == 0 {
+                return false;
+            }
+            true
+        }
+        std::net::IpAddr::V6(v6) => {
+            !v6.is_loopback() && !v6.is_unspecified() && !v6.is_unicast_link_local()
+        }
+    }
+}
+
+/// Lower score = more preferred for phone <-> PC handoff on the same Wi-Fi.
+fn lan_ip_preference(ip: &std::net::IpAddr) -> u8 {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            if o[0] == 192 && o[1] == 168 {
+                0
+            } else if o[0] == 10 {
+                1
+            } else if o[0] == 172 && (16..=31).contains(&o[1]) {
+                2
+            } else {
+                5
+            }
+        }
+        std::net::IpAddr::V6(_) => 20,
+    }
+}
+
 fn detect_local_ips() -> Vec<String> {
-    let mut out = Vec::new();
+    let mut out: Vec<std::net::IpAddr> = Vec::new();
+    // Primary egress route (Wi-Fi on phones, LAN on PCs).
     if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
         if sock.connect("8.8.8.8:80").is_ok() {
             if let Ok(addr) = sock.local_addr() {
-                let ip = addr.ip().to_string();
-                if !ip.starts_with("127.") {
+                let ip = addr.ip();
+                if is_usable_lan_ip(&ip) {
                     out.push(ip);
                 }
             }
         }
     }
-    out
+    // On Android, also ask the OS for non-cellular interfaces (wlan0 etc.), skipping
+    // rmnet (mobile data) and other virtual interfaces.
+    #[cfg(target_os = "android")]
+    {
+        if let Ok(ifaces) = std::fs::read_to_string("/proc/net/if_inet6") {
+            for line in ifaces.lines() {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() < 6 {
+                    continue;
+                }
+                let name = cols[5];
+                if name.starts_with("rmnet") || name == "lo" || name.starts_with("dummy") {
+                    continue;
+                }
+                let hex = cols[0];
+                if hex.len() == 32 {
+                    let mut segs = [0u16; 8];
+                    let mut ok = true;
+                    for i in 0..8 {
+                        match u16::from_str_radix(&hex[i * 4..i * 4 + 4], 16) {
+                            Ok(v) => segs[i] = v,
+                            Err(_) => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        let ip = std::net::IpAddr::V6(std::net::Ipv6Addr::new(
+                            segs[0], segs[1], segs[2], segs[3], segs[4], segs[5], segs[6],
+                            segs[7],
+                        ));
+                        if is_usable_lan_ip(&ip) && !out.contains(&ip) {
+                            out.push(ip);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.sort_by_key(lan_ip_preference);
+    out.dedup();
+    out.into_iter().map(|ip| ip.to_string()).collect()
 }
 
 #[tauri::command]
@@ -1656,12 +1920,18 @@ async fn set_handoff_enabled(
                     let mut tmp = [0u8; 4096];
                     let mut header_end: Option<usize> = None;
                     let mut content_len: usize = 0;
-                    let read_deadline =
+                    let mut read_deadline =
                         tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+                    let is_file_transfer = head_is_file_transfer_hint(&buf);
+                    if is_file_transfer {
+                        read_deadline =
+                            tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+                    }
+                    let max_body: usize = 128 * 1024 * 1024;
                     loop {
                         let rem =
                             read_deadline.saturating_duration_since(tokio::time::Instant::now());
-                        if rem.is_zero() || buf.len() >= 131_072 {
+                        if rem.is_zero() || buf.len() >= max_body {
                             break;
                         }
                         let Ok(Ok(n)) = tokio::time::timeout(rem, stream.read(&mut tmp)).await
@@ -1681,6 +1951,10 @@ async fn set_handoff_enabled(
                                     if let Some((k, v)) = line.split_once(':') {
                                         if k.trim().eq_ignore_ascii_case("content-length") {
                                             content_len = v.trim().parse().unwrap_or(0);
+                                            if content_len > 131_072 {
+                                                read_deadline = tokio::time::Instant::now()
+                                                    + std::time::Duration::from_secs(120);
+                                            }
                                         }
                                     }
                                 }
@@ -1716,6 +1990,69 @@ async fn set_handoff_enabled(
                             .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
                             .await;
                         return;
+                    }
+                    // Direct file / folder transfer from another ADM device.
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(body.trim()) {
+                        if val.get("kind").and_then(|v| v.as_str()) == Some("files") {
+                            let st = app_req.state::<AppState>();
+                            let settings =
+                                st.engine.storage.get_settings(&st.default_dest).await.ok();
+                            let dest_root = std::path::PathBuf::from(
+                                settings
+                                    .map(|s| s.default_destination)
+                                    .unwrap_or_else(|| st.default_dest.clone()),
+                            );
+                            let mut saved = 0usize;
+                            if let Some(arr) = val.get("files").and_then(|v| v.as_array()) {
+                                for f in arr {
+                                    let rel = f
+                                        .get("relativePath")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .replace('\\', "/");
+                                    let safe_rel: std::path::PathBuf = rel
+                                        .split('/')
+                                        .filter(|seg| {
+                                            !seg.is_empty() && *seg != "." && *seg != ".."
+                                        })
+                                        .collect();
+                                    if safe_rel.as_os_str().is_empty() {
+                                        continue;
+                                    }
+                                    if let Some(b64) =
+                                        f.get("dataBase64").and_then(|v| v.as_str())
+                                    {
+                                        if let Some(bytes) = base64_decode(b64) {
+                                            let target = dest_root.join(&safe_rel);
+                                            if let Some(parent) = target.parent() {
+                                                let _ = std::fs::create_dir_all(parent);
+                                            }
+                                            if std::fs::write(&target, &bytes).is_ok() {
+                                                saved += 1;
+                                            }
+                                        }
+                                    } else if f
+                                        .get("isDir")
+                                        .and_then(|v| v.as_bool())
+                                        .unwrap_or(false)
+                                    {
+                                        let _ = std::fs::create_dir_all(dest_root.join(&safe_rel));
+                                    }
+                                }
+                            }
+                            let _ = app_req.emit("transfer-files-received", saved);
+                            let _ = stream
+                                .write_all(
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                                        saved.to_string().len(),
+                                        saved
+                                    )
+                                    .as_bytes(),
+                                )
+                                .await;
+                            return;
+                        }
                     }
                     if let Ok(payload) = serde_json::from_str::<HandoffPayload>(body.trim()) {
                         let _ = app_req.emit("handoff-received", payload.clone());
@@ -1805,6 +2142,100 @@ async fn send_to_pc_handoff(
 }
 
 #[tauri::command]
+async fn transfer_send_offer(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    sender_name: String,
+    files: Vec<TransferFileInfo>,
+    empty_dirs: Vec<String>,
+    total_bytes: u64,
+) -> Result<TransferOffer, String> {
+    let offer = TransferOffer {
+        session_id: session_id.clone(),
+        sender_name: sender_name.clone(),
+        files: files.clone(),
+        empty_dirs: empty_dirs.clone(),
+        total_bytes,
+    };
+    let mut sessions = state.pending_transfer_sessions.lock().await;
+    sessions.insert(session_id.clone(), PendingTransferSession {
+        session_id: session_id.clone(),
+        sender_name: sender_name.clone(),
+        files,
+        empty_dirs,
+        total_bytes,
+        destination_path: None,
+        started_at: std::time::Instant::now(),
+    });
+    let _ = app.emit("transfer-offer-sent", &offer);
+    Ok(offer)
+}
+
+#[tauri::command]
+async fn transfer_accept(
+    state: State<'_, AppState>,
+    session_id: String,
+    destination_path: String,
+) -> Result<TransferResponse, String> {
+    let mut sessions = state.pending_transfer_sessions.lock().await;
+    if let Some(session) = sessions.get_mut(&session_id) {
+        session.destination_path = Some(destination_path.clone());
+        let response = TransferResponse {
+            session_id: session_id.clone(),
+            accepted: true,
+            destination_path: Some(destination_path),
+        };
+        Ok(response)
+    } else {
+        Err("Transfer session not found".to_string())
+    }
+}
+
+#[tauri::command]
+async fn transfer_decline(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<TransferResponse, String> {
+    let mut sessions = state.pending_transfer_sessions.lock().await;
+    sessions.remove(&session_id);
+    Ok(TransferResponse {
+        session_id,
+        accepted: false,
+        destination_path: None,
+    })
+}
+
+#[tauri::command]
+async fn transfer_cancel(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<(), String> {
+    let mut sessions = state.pending_transfer_sessions.lock().await;
+    sessions.remove(&session_id);
+    Ok(())
+}
+
+#[tauri::command]
+async fn transfer_status(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<TransferProgressUpdate, String> {
+    let sessions = state.pending_transfer_sessions.lock().await;
+    if let Some(session) = sessions.get(&session_id) {
+        Ok(TransferProgressUpdate {
+            session_id: session.session_id.clone(),
+            bytes_transferred: 0,
+            speed_bps: 0,
+            status: if session.destination_path.is_some() { "accepted" } else { "pending" }.to_string(),
+            error: None,
+        })
+    } else {
+        Err("Transfer session not found".to_string())
+    }
+}
+
+#[tauri::command]
 async fn pause_all_transfers(state: State<'_, AppState>) -> Result<(), String> {
     let _ = state.engine.pause_all().await;
     let _ = state.torrents.pause_all().await;
@@ -1886,14 +2317,30 @@ async fn remove_bookmark(state: State<'_, AppState>, url: String) -> Result<(), 
         .map_err(|e| e.to_string())
 }
 
+// Popunder/ad-redirect URL patterns that must never end up in browser history.
+fn is_popunder_url(url: &str) -> bool {
+    let low = url.trim().to_ascii_lowercase();
+    low.contains("/afu.php") || low.contains("zoneid=") || low.contains("propellerads")
+}
+
+fn is_clean_history_url(url: &str) -> bool {
+    let low = url.trim().to_ascii_lowercase();
+    (low.starts_with("http://") || low.starts_with("https://")) && !is_popunder_url(url)
+}
+
 #[tauri::command]
 async fn list_history(state: State<'_, AppState>) -> Result<Vec<(String, String)>, String> {
-    state
+    let rows = state
         .engine
         .storage
         .list_history()
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    // Hide legacy ad-redirect/popunder entries that were saved before filtering existed.
+    Ok(rows
+        .into_iter()
+        .filter(|(u, _)| is_clean_history_url(u))
+        .collect())
 }
 
 #[tauri::command]
@@ -1902,6 +2349,9 @@ async fn add_history(state: State<'_, AppState>, url: String, title: String) -> 
         .mobile_incognito
         .load(std::sync::atomic::Ordering::Relaxed)
     {
+        return Ok(());
+    }
+    if !is_clean_history_url(&url) {
         return Ok(());
     }
     let parsed = validate_download_url(&url).map_err(|e| e.to_string())?;
@@ -2401,6 +2851,9 @@ async fn add_torrent(
     destination: Option<String>,
 ) -> Result<TorrentProgress, String> {
     torrent_engine::validate_torrent_source(&source).map_err(|e| e.to_string())?;
+    // Keep the Android foreground service alive from the very start of
+    // INITIALIZING so the OS does not freeze metadata/peer discovery.
+    start_android_foreground_service();
 
     let settings = state
         .engine
@@ -2419,9 +2872,17 @@ async fn add_torrent(
     let pending_id = state
         .pending_next_id
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let started_at = std::time::Instant::now();
+    let display_name = torrent_source_display_name(&source);
     {
         let mut p = state.pending_torrents.lock().await;
-        p.push((pending_id, "Fetching torrent metadata...".into()));
+        p.push(PendingTorrent {
+            id: pending_id,
+            name: display_name.clone(),
+            source: source.clone(),
+            destination: dest.clone(),
+            started_at,
+        });
     }
     let src_bg = source.clone();
     let dest_bg = dest.clone();
@@ -2431,11 +2892,13 @@ async fn add_torrent(
     let app_outer = app.clone();
     tauri::async_runtime::spawn(async move {
         let inner = tauri::async_runtime::spawn(async move {
-            let res = torrents.add_torrent_to_dir(&src_bg, Some(&dest_bg)).await;
+            let res = torrents
+                .add_torrent_to_dir_started(&src_bg, Some(&dest_bg), Some(started_at))
+                .await;
             let still_pending = {
                 let mut p = pending_ref.lock().await;
-                let existed = p.iter().any(|(k, _)| *k == pending_id);
-                p.retain(|(k, _)| *k != pending_id);
+                let existed = p.iter().any(|t| t.id == pending_id);
+                p.retain(|t| t.id != pending_id);
                 existed
             };
             match res {
@@ -2464,7 +2927,7 @@ async fn add_torrent(
         if let Err(join_err) = inner.await {
             {
                 let mut p = pending_ref_outer.lock().await;
-                p.retain(|(k, _)| *k != pending_id);
+                p.retain(|t| t.id != pending_id);
             }
             let _ = app_outer.emit(
                 "torrent-error",
@@ -2475,17 +2938,49 @@ async fn add_torrent(
 
     Ok(TorrentProgress {
         id: pending_id,
-        name: "Fetching torrent metadata...".into(),
+        name: display_name,
         info_hash: String::new(),
         downloaded_bytes: 0,
         total_bytes: 0,
         speed_bytes_per_second: 0,
         upload_speed_bytes_per_second: 0,
         peers_connected: 0,
+        peers_seen: 0,
+        peers_live: 0,
+        seeders: 0,
         percentage: 0.0,
         status: "initializing".into(),
         error: None,
+        elapsed_seconds: 0,
+        metadata_bytes_received: 0,
+        metadata_bytes_total: 0,
     })
+}
+
+/// Human-readable name for a pending torrent before librqbit has metadata:
+/// magnet `dn` parameter, or the `.torrent` file name from the URL.
+fn torrent_source_display_name(source: &str) -> String {
+    if let Ok(u) = url::Url::parse(source.trim()) {
+        if u.scheme().eq_ignore_ascii_case("magnet") {
+            if let Some(dn) = u
+                .query_pairs()
+                .find(|(k, _)| k.eq_ignore_ascii_case("dn"))
+                .map(|(_, v)| v.into_owned())
+            {
+                let trimmed = dn.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.chars().take(160).collect();
+                }
+            }
+        } else if let Some(seg) = u.path_segments().and_then(|s| s.last()) {
+            let seg = seg.trim();
+            let cleaned = seg.strip_suffix(".torrent").unwrap_or(seg).trim();
+            if !cleaned.is_empty() {
+                return cleaned.chars().take(160).collect();
+            }
+        }
+    }
+    "Fetching torrent metadata...".to_string()
 }
 
 fn is_pending_torrent_id(id: usize) -> bool {
@@ -2500,21 +2995,27 @@ async fn list_torrents(state: State<'_, AppState>) -> Result<Vec<TorrentProgress
         .await
         .map_err(|e| e.to_string())?;
     let pending = state.pending_torrents.lock().await;
-    for (id, name) in pending.iter().rev() {
+    for p in pending.iter().rev() {
         list.insert(
             0,
             TorrentProgress {
-                id: *id,
-                name: name.clone(),
+                id: p.id,
+                name: p.name.clone(),
                 info_hash: String::new(),
                 downloaded_bytes: 0,
                 total_bytes: 0,
                 speed_bytes_per_second: 0,
                 upload_speed_bytes_per_second: 0,
                 peers_connected: 0,
+                peers_seen: 0,
+                peers_live: 0,
+                seeders: 0,
                 percentage: 0.0,
                 status: "initializing".into(),
                 error: None,
+                elapsed_seconds: p.started_at.elapsed().as_secs(),
+                metadata_bytes_received: 0,
+                metadata_bytes_total: 0,
             },
         );
     }
@@ -2590,17 +3091,18 @@ async fn get_torrent_details(
     let id = parse_torrent_id(id)?;
     if is_pending_torrent_id(id) {
         let pending = state.pending_torrents.lock().await;
-        let name = pending
+        let pt = pending
             .iter()
-            .find(|(k, _)| *k == id)
-            .map(|(_, n)| n.clone())
+            .find(|t| t.id == id)
+            .cloned()
             .ok_or_else(|| format!("torrent {id} not found"))?;
+        let elapsed_seconds = pt.started_at.elapsed().as_secs();
         return Ok(shared_types::TorrentDetails {
             id,
-            name,
+            name: pt.name,
             info_hash: String::new(),
-            source: None,
-            output_folder: state.default_dest.clone(),
+            source: Some(pt.source),
+            output_folder: pt.destination,
             status: "initializing".into(),
             error: None,
             finished: false,
@@ -2614,9 +3116,13 @@ async fn get_torrent_details(
             peers_seen: 0,
             peers_queued: 0,
             peers_connecting: 0,
+            seeders: 0,
             file_count: 0,
             files: Vec::new(),
             trackers: Vec::new(),
+            elapsed_seconds,
+            metadata_bytes_received: 0,
+            metadata_bytes_total: 0,
         });
     }
     let mut details = state
@@ -2646,7 +3152,7 @@ async fn delete_torrent(
     let id = parse_torrent_id(id)?;
     if is_pending_torrent_id(id) {
         let mut pending = state.pending_torrents.lock().await;
-        pending.retain(|(k, _)| *k != id);
+        pending.retain(|t| t.id != id);
         return Ok(());
     }
     let info_hash = state
@@ -2726,6 +3232,7 @@ fn sync_android_bridge_file_with(
     if !cfg!(target_os = "android") {
         return;
     }
+    let ab_meta = load_adblock_cache_meta(data_dir);
     let bridge_info = serde_json::json!({
         "port": port,
         "token": token,
@@ -2734,11 +3241,440 @@ fn sync_android_bridge_file_with(
         "customDomains": cfg.custom_domains,
         "allowlist": cfg.allowlisted_sites,
         "adHosts": DEFAULT_AD_HOSTS,
+        // The injected JS list stays compact; the full filter-list engine lives in the
+        // on-disk cache (adblock_domains_cache.txt) and is loaded natively as a HashSet.
+        "adblockUpdatedAt": ab_meta.updated_at,
+        "adblockVersion": ab_meta.version,
+        "adblockCount": ab_meta.count,
     });
     let _ = std::fs::write(
         data_dir.join("adm_capture_bridge.json"),
         bridge_info.to_string(),
     );
+}
+
+// ---------------------------------------------------------------------------
+// Ad-block filter-list engine
+//
+// Downloads reputable public ad/tracker blocklists, parses hosts-file and
+// `||domain^` rules into a deduplicated lowercase domain cache on disk
+// (refreshed every 48h, with a 6h background check) and exposes the count /
+// version through the Android bridge. Native Android code loads the cache into
+// a HashSet and matches suffixes in O(1) per label, so nothing large is ever
+// injected into page JS.
+// ---------------------------------------------------------------------------
+
+const ADBLOCK_CACHE_FILE: &str = "adblock_domains_cache.txt";
+const ADBLOCK_META_FILE: &str = "adblock_cache_meta.json";
+const ADBLOCK_TTL_SECS: u64 = 48 * 3600;
+const ADBLOCK_MAX_LIST_BYTES: usize = 24 * 1024 * 1024;
+
+struct FilterSource {
+    key: &'static str,
+    urls: &'static [&'static str],
+}
+
+/// Public filter lists fetched by the background updater. Each entry lists a
+/// primary URL plus a mirror fallback where one is available.
+const FILTER_SOURCES: &[FilterSource] = &[
+    FilterSource {
+        // Peter Lowe's Ad and tracking server list (hosts format, ~3.5k domains).
+        key: "pgl",
+        urls: &["https://pgl.yoyo.org/adservers/serverlist.php?hostformat=hosts&showintro=0&mimetype=plaintext"],
+    },
+    FilterSource {
+        // StevenBlack unified hosts (adware + malware, includes several curated lists).
+        key: "stevenblack",
+        urls: &[
+            "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts",
+            "https://cdn.jsdelivr.net/gh/StevenBlack/hosts@master/hosts",
+        ],
+    },
+    FilterSource {
+        // EasyList (domain anchors only; path/element-hiding rules are skipped).
+        key: "easylist",
+        urls: &[
+            "https://easylist.to/easylist/easylist.txt",
+            "https://easylist-downloads.adblockplus.org/easylist.txt",
+        ],
+    },
+    FilterSource {
+        // EasyPrivacy (trackers; domain anchors only).
+        key: "easyprivacy",
+        urls: &[
+            "https://easylist.to/easylist/easyprivacy.txt",
+            "https://easylist-downloads.adblockplus.org/easyprivacy.txt",
+        ],
+    },
+];
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AdblockCacheMeta {
+    #[serde(default)]
+    updated_at: u64,
+    /// Monotonic-ish cache generation (epoch millis) used by Android to detect updates.
+    #[serde(default)]
+    version: u64,
+    #[serde(default)]
+    count: usize,
+    #[serde(default)]
+    exceptions: usize,
+    #[serde(default)]
+    source_status: std::collections::BTreeMap<String, String>,
+}
+
+fn load_adblock_cache_meta(data_dir: &Path) -> AdblockCacheMeta {
+    let path = data_dir.join(ADBLOCK_META_FILE);
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<AdblockCacheMeta>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_adblock_cache_meta(data_dir: &Path, meta: &AdblockCacheMeta) {
+    let path = data_dir.join(ADBLOCK_META_FILE);
+    let tmp = data_dir.join("adblock_cache_meta.json.tmp");
+    if let Ok(json) = serde_json::to_string(meta) {
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Validates a single hostname suitable for domain-level blocking. Rejects
+/// comments, URLs, wildcards, paths, raw IPs and malformed labels.
+fn is_valid_filter_domain(raw: &str) -> bool {
+    let d = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if d.is_empty() || d.len() > 253 || !d.contains('.') {
+        return false;
+    }
+    if d.split('.').any(|label| {
+        label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    }) {
+        return false;
+    }
+    // Raw IPv4 addresses are not useful as domain blocks.
+    if d.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return false;
+    }
+    match d.rsplit('.').next() {
+        Some(tld) => {
+            tld.len() >= 2
+                && (tld.bytes().all(|b| b.is_ascii_alphabetic()) || tld.starts_with("xn--"))
+        }
+        None => false,
+    }
+}
+
+/// Parses one list into `blocked` / `exceptions` sets. Understands:
+/// - hosts-file lines: `0.0.0.0 domain`, `127.0.0.1 domain [more] [# comment]`
+/// - Adblock domain anchors: `||domain^` and exception `@@||domain^`
+/// Invalid lines, comments and rules with options/paths/wildcards are skipped.
+fn parse_filter_text(
+    text: &str,
+    blocked: &mut std::collections::HashSet<String>,
+    exceptions: &mut std::collections::HashSet<String>,
+) {
+    for raw_line in text.lines() {
+        let line = raw_line.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
+            continue;
+        }
+        // Adblock domain rules.
+        let (is_exception, rest) = if let Some(r) = line.strip_prefix("@@||") {
+            (true, Some(r))
+        } else if let Some(r) = line.strip_prefix("||") {
+            (false, Some(r))
+        } else {
+            (false, None)
+        };
+        if let Some(r) = rest {
+            // Only pure domain anchors ending at '^' with no options/path/wildcards.
+            let Some(domain) = r.strip_suffix('^') else {
+                continue;
+            };
+            let domain = domain.trim();
+            if domain
+                .chars()
+                .any(|c| matches!(c, '$' | '/' | '*' | '|' | '^' | '?' | '=' | ',' | ' ') || c.is_whitespace())
+            {
+                continue;
+            }
+            if !is_valid_filter_domain(domain) {
+                continue;
+            }
+            let clean = domain.trim_end_matches('.').to_ascii_lowercase();
+            if is_exception {
+                exceptions.insert(clean);
+            } else {
+                blocked.insert(clean);
+            }
+            continue;
+        }
+        // Hosts-file lines.
+        let before_comment = line.split('#').next().unwrap_or("").trim();
+        let mut parts = before_comment.split_whitespace();
+        let Some(addr) = parts.next() else {
+            continue;
+        };
+        if !matches!(addr, "0.0.0.0" | "127.0.0.1" | "::" | "::1" | "0:0:0:0:0:0:0:0") {
+            continue;
+        }
+        for host in parts {
+            let h = host.trim_end_matches('.').to_ascii_lowercase();
+            // Skip hosts-file boilerplate and single-label names.
+            if matches!(
+                h.as_str(),
+                "localhost"
+                    | "localhost.localdomain"
+                    | "local"
+                    | "broadcasthost"
+                    | "ip6-localhost"
+                    | "ip6-loopback"
+                    | "ip6-localnet"
+                    | "ip6-mcastprefix"
+                    | "ip6-allnodes"
+                    | "ip6-allrouters"
+                    | "ip6-allhosts"
+                    | "0.0.0.0"
+            ) {
+                continue;
+            }
+            if is_valid_filter_domain(&h) {
+                blocked.insert(h);
+            }
+        }
+    }
+}
+
+/// True when `host` or any parent suffix of it is present in `set`.
+fn domain_or_parent_in_set(host: &str, set: &std::collections::HashSet<String>) -> bool {
+    if set.is_empty() {
+        return false;
+    }
+    if set.contains(host) {
+        return true;
+    }
+    let mut idx = host.find('.');
+    while let Some(i) = idx {
+        let suffix = &host[i + 1..];
+        if suffix.is_empty() {
+            break;
+        }
+        if set.contains(suffix) {
+            return true;
+        }
+        idx = host[i + 1..].find('.').map(|j| i + 1 + j);
+    }
+    false
+}
+
+fn adblock_update_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn adblock_http_client() -> Option<reqwest::Client> {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(6))
+        .timeout(std::time::Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::limited(6))
+        .user_agent("Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
+        .build()
+        .ok()
+}
+
+async fn fetch_filter_source(client: &reqwest::Client, source: &FilterSource) -> Result<String, String> {
+    let mut last_err = String::from("no source URL configured");
+    for url in source.urls {
+        let attempt = async {
+            let resp = client
+                .get(*url)
+                .send()
+                .await
+                .map_err(|e| format!("request failed: {e}"))?;
+            let status = resp.status();
+            if !status.is_success() {
+                return Err(format!("HTTP {}", status.as_u16()));
+            }
+            if let Some(len) = resp.content_length() {
+                if len as usize > ADBLOCK_MAX_LIST_BYTES {
+                    return Err(format!("list too large ({len} bytes)"));
+                }
+            }
+            let bytes = resp
+                .bytes()
+                .await
+                .map_err(|e| format!("read failed: {e}"))?;
+            if bytes.len() > ADBLOCK_MAX_LIST_BYTES {
+                return Err(format!("list too large ({} bytes)", bytes.len()));
+            }
+            Ok(String::from_utf8_lossy(&bytes).into_owned())
+        };
+        match tokio::time::timeout(std::time::Duration::from_secs(25), attempt).await {
+            Ok(Ok(text)) => return Ok(text),
+            Ok(Err(e)) => last_err = e,
+            Err(_) => last_err = "timed out".to_string(),
+        }
+    }
+    Err(last_err)
+}
+
+fn adblock_update_json(meta: &AdblockCacheMeta, refreshed: bool) -> serde_json::Value {
+    let any_ok = meta.source_status.values().any(|s| s.starts_with("ok"));
+    serde_json::json!({
+        "count": meta.count,
+        "updatedAt": meta.updated_at,
+        "exceptions": meta.exceptions,
+        "sourceStatus": meta.source_status,
+        "refreshed": refreshed,
+        "offline": !refreshed && !any_ok && meta.count > 0,
+    })
+}
+
+/// Refreshes the on-disk domain cache from the public filter lists. When
+/// `force` is false the existing cache is reused while it is younger than the
+/// TTL. On network failure the last good cache is kept untouched so blocking
+/// keeps working offline. Returns `(meta, refreshed_from_network)`.
+async fn refresh_adblock_cache(app: &AppHandle, force: bool) -> (AdblockCacheMeta, bool) {
+    let _guard = adblock_update_lock().lock().await;
+    let data_dir = app.state::<AppState>().data_dir.clone();
+    let existing = load_adblock_cache_meta(&data_dir);
+    let cache_path = data_dir.join(ADBLOCK_CACHE_FILE);
+    let cache_exists = cache_path.exists();
+    let now = now_unix_secs();
+    if !force
+        && existing.count > 0
+        && cache_exists
+        && now >= existing.updated_at
+        && now.saturating_sub(existing.updated_at) < ADBLOCK_TTL_SECS
+    {
+        return (existing, false);
+    }
+    let Some(client) = adblock_http_client() else {
+        return (existing, false);
+    };
+    let mut tasks = Vec::with_capacity(FILTER_SOURCES.len());
+    for source in FILTER_SOURCES {
+        let client = client.clone();
+        tasks.push(async move { (source.key, fetch_filter_source(&client, source).await) });
+    }
+    let results = futures_util::future::join_all(tasks).await;
+    let mut blocked = std::collections::HashSet::<String>::new();
+    let mut exceptions = std::collections::HashSet::<String>::new();
+    let mut status = std::collections::BTreeMap::<String, String>::new();
+    let mut ok_sources = 0usize;
+    for (key, res) in results {
+        match res {
+            Ok(text) => {
+                let before = blocked.len();
+                parse_filter_text(&text, &mut blocked, &mut exceptions);
+                ok_sources += 1;
+                let parsed = blocked.len().saturating_sub(before);
+                eprintln!("[adblock] source={key} ok parsed={parsed} bytes={}", text.len());
+                status.insert(key.to_string(), format!("ok ({parsed} domains)"));
+            }
+            Err(e) => {
+                eprintln!("[adblock] source={key} failed: {e}");
+                status.insert(key.to_string(), format!("error: {e}"));
+            }
+        }
+    }
+    if ok_sources == 0 {
+        // Offline or every source failed: keep serving the last good cache.
+        let mut meta = existing;
+        if meta.count == 0 && cache_exists {
+            meta.count = std::fs::read_to_string(&cache_path)
+                .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+                .unwrap_or(0);
+        }
+        meta.source_status = status;
+        return (meta, false);
+    }
+    // Honor `@@||domain^` exceptions: any blocked domain covered by an exception
+    // (exact match or subdomain) is dropped from the final block set.
+    let exception_count = exceptions.len();
+    let mut final_domains: Vec<String> = blocked
+        .into_iter()
+        .filter(|d| !domain_or_parent_in_set(d, &exceptions))
+        .collect();
+    final_domains.sort_unstable();
+    final_domains.dedup();
+    let count = final_domains.len();
+    let updated_at = now;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(updated_at.saturating_mul(1000));
+    let version = now_ms.max(existing.version.saturating_add(1));
+    // Write the domain cache atomically first, then the meta file, so Android
+    // never sees a new version before the matching domain file is on disk.
+    let cache_tmp = data_dir.join("adblock_domains_cache.txt.tmp");
+    let mut body = String::with_capacity(count * 18);
+    for d in &final_domains {
+        body.push_str(d);
+        body.push('\n');
+    }
+    if std::fs::write(&cache_tmp, body).is_ok() {
+        let _ = std::fs::rename(&cache_tmp, &cache_path);
+    } else {
+        eprintln!("[adblock] failed to write cache file {}", cache_path.display());
+    }
+    let meta = AdblockCacheMeta {
+        updated_at,
+        version,
+        count,
+        exceptions: exception_count,
+        source_status: status,
+    };
+    save_adblock_cache_meta(&data_dir, &meta);
+    eprintln!(
+        "[adblock] blocklist refreshed count={} exceptions={} sources_ok={}/{}",
+        meta.count,
+        meta.exceptions,
+        ok_sources,
+        FILTER_SOURCES.len()
+    );
+    // Rewrite the Android bridge file so the native matcher picks up the new version.
+    let state = app.state::<AppState>();
+    sync_android_bridge_from_state(&state).await;
+    (meta, true)
+}
+
+fn spawn_adblock_updater(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let (meta, refreshed) = refresh_adblock_cache(&app, false).await;
+            eprintln!(
+                "[adblock] background check: count={} refreshed={} updatedAt={}",
+                meta.count, refreshed, meta.updated_at
+            );
+            let nap = if meta.count == 0 || meta.updated_at == 0 {
+                15 * 60
+            } else {
+                6 * 3600
+            };
+            tokio::time::sleep(std::time::Duration::from_secs(nap)).await;
+        }
+    });
+}
+
+#[tauri::command]
+async fn update_adblock_blocklist(app: AppHandle) -> Result<serde_json::Value, String> {
+    let (meta, refreshed) = refresh_adblock_cache(&app, true).await;
+    Ok(adblock_update_json(&meta, refreshed))
 }
 
 async fn sync_android_bridge_from_state(state: &AppState) {
@@ -3006,6 +3942,52 @@ async fn push_captured_item(
     }
 }
 
+async fn build_browser_bridge_state_json(app: &AppHandle) -> String {
+    let state = app.state::<AppState>();
+    let cfg = state.adblock_config.read().await.clone();
+    let incognito = state
+        .mobile_incognito
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let bookmarks = state
+        .engine
+        .storage
+        .list_bookmarks()
+        .await
+        .unwrap_or_default();
+    let history = state
+        .engine
+        .storage
+        .list_history()
+        .await
+        .unwrap_or_default();
+    let ab_meta = load_adblock_cache_meta(&state.data_dir);
+    serde_json::json!({
+        "shields": cfg.shields_enabled,
+        "blockedCount": cfg.blocked_count,
+        "allowlist": cfg.allowlisted_sites,
+        "customDomains": cfg.custom_domains,
+        "incognito": incognito,
+        "bookmarks": bookmarks,
+        "history": history,
+        "blocklistCount": ab_meta.count,
+        "blocklistUpdatedAt": ab_meta.updated_at,
+        "blocklistVersion": ab_meta.version,
+        "blocklistExceptions": ab_meta.exceptions,
+        "blocklistSources": ab_meta.source_status,
+    })
+    .to_string()
+}
+
+async fn write_bridge_json(socket: &mut tokio::net::TcpStream, body: &str) {
+    use tokio::io::AsyncWriteExt;
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = socket.write_all(resp.as_bytes()).await;
+}
+
 async fn start_capture_bridge(
     app: AppHandle,
     expected_token: String,
@@ -3054,6 +4036,10 @@ async fn start_capture_bridge(
                 if let Ok(parsed) = url::Url::parse(&format!("http://127.0.0.1{path}")) {
                     let mut req_token = None;
                     let mut captured_url = None;
+                    let mut aux_url = None;
+                    let mut aux_title = None;
+                    let mut aux_host = None;
+                    let mut aux_enabled: Option<bool> = None;
                     let mut custom_name = None;
                     let mut ref_hdr = None;
                     let mut origin_hdr = None;
@@ -3069,7 +4055,15 @@ async fn start_capture_bridge(
                         if k == "token" {
                             req_token = Some(v.into_owned());
                         } else if k == "url" {
-                            captured_url = Some(v.into_owned());
+                            let owned = v.into_owned();
+                            captured_url = Some(owned.clone());
+                            aux_url = Some(owned);
+                        } else if k == "title" {
+                            aux_title = Some(v.into_owned());
+                        } else if k == "host" {
+                            aux_host = Some(v.into_owned());
+                        } else if k == "enabled" {
+                            aux_enabled = Some(v == "1" || v.eq_ignore_ascii_case("true"));
                         } else if k == "name" {
                             let trimmed = v.trim();
                             if !trimmed.is_empty() {
@@ -3136,6 +4130,128 @@ async fn start_capture_bridge(
                         );
                         let _ = socket.write_all(resp.as_bytes()).await;
                         return;
+                    } else if parsed.path() == "/browser/state" {
+                        let body = build_browser_bridge_state_json(&app).await;
+                        write_bridge_json(&mut socket, &body).await;
+                        return;
+                    } else if parsed.path() == "/browser/shields" {
+                        let enabled = aux_enabled.unwrap_or(true);
+                        {
+                            let state = app.state::<AppState>();
+                            state
+                                .mobile_shields
+                                .store(enabled, std::sync::atomic::Ordering::Relaxed);
+                            {
+                                let mut guard = state.adblock_config.write().await;
+                                guard.shields_enabled = enabled;
+                                save_adblock_config(&state.data_dir, &guard);
+                            }
+                            sync_android_bridge_from_state(&state).await;
+                        }
+                        let body = build_browser_bridge_state_json(&app).await;
+                        write_bridge_json(&mut socket, &body).await;
+                        return;
+                    } else if parsed.path() == "/browser/allowlist" {
+                        if let Some(host) = aux_host.clone() {
+                            let clean = host.trim().to_ascii_lowercase();
+                            if !clean.is_empty() {
+                                let state = app.state::<AppState>();
+                                {
+                                    let mut guard = state.adblock_config.write().await;
+                                    if let Some(pos) = guard
+                                        .allowlisted_sites
+                                        .iter()
+                                        .position(|h| h == &clean)
+                                    {
+                                        guard.allowlisted_sites.remove(pos);
+                                    } else {
+                                        guard.allowlisted_sites.push(clean);
+                                    }
+                                    save_adblock_config(&state.data_dir, &guard);
+                                }
+                                sync_android_bridge_from_state(&state).await;
+                            }
+                        }
+                        let body = build_browser_bridge_state_json(&app).await;
+                        write_bridge_json(&mut socket, &body).await;
+                        return;
+                    } else if parsed.path() == "/browser/incognito" {
+                        let enabled = aux_enabled.unwrap_or(false);
+                        {
+                            let state = app.state::<AppState>();
+                            state
+                                .mobile_incognito
+                                .store(enabled, std::sync::atomic::Ordering::Relaxed);
+                            sync_android_bridge_from_state(&state).await;
+                        }
+                        let body = build_browser_bridge_state_json(&app).await;
+                        write_bridge_json(&mut socket, &body).await;
+                        return;
+                    } else if parsed.path() == "/browser/bookmark" {
+                        if let Some(u) = aux_url.clone() {
+                            if let Ok(parsed_url) = validate_download_url(&u) {
+                                let title = aux_title
+                                    .clone()
+                                    .filter(|t| !t.trim().is_empty())
+                                    .unwrap_or_else(|| u.clone());
+                                let state = app.state::<AppState>();
+                                let _ = state
+                                    .engine
+                                    .storage
+                                    .add_bookmark(parsed_url.as_str(), &title)
+                                    .await;
+                            }
+                        }
+                        let body = build_browser_bridge_state_json(&app).await;
+                        write_bridge_json(&mut socket, &body).await;
+                        return;
+                    } else if parsed.path() == "/browser/history_add" {
+                        if let Some(u) = aux_url.clone() {
+                            let incognito = app
+                                .state::<AppState>()
+                                .mobile_incognito
+                                .load(std::sync::atomic::Ordering::Relaxed);
+                            if !incognito && is_clean_history_url(&u) {
+                                if let Ok(parsed_url) = validate_download_url(&u) {
+                                    let title = aux_title
+                                        .clone()
+                                        .filter(|t| !t.trim().is_empty())
+                                        .unwrap_or_else(|| u.clone());
+                                    let state = app.state::<AppState>();
+                                    let _ = state
+                                        .engine
+                                        .storage
+                                        .add_history(parsed_url.as_str(), &title)
+                                        .await;
+                                }
+                            }
+                        }
+                        let body = build_browser_bridge_state_json(&app).await;
+                        write_bridge_json(&mut socket, &body).await;
+                        return;
+                    } else if parsed.path() == "/browser/history_clear" {
+                        {
+                            let state = app.state::<AppState>();
+                            let _ = state.engine.storage.clear_history().await;
+                        }
+                        let body = build_browser_bridge_state_json(&app).await;
+                        write_bridge_json(&mut socket, &body).await;
+                        return;
+                    } else if parsed.path() == "/browser/reset_blocked" {
+                        {
+                            let state = app.state::<AppState>();
+                            let mut guard = state.adblock_config.write().await;
+                            guard.blocked_count = 0;
+                            save_adblock_config(&state.data_dir, &guard);
+                        }
+                        let body = build_browser_bridge_state_json(&app).await;
+                        write_bridge_json(&mut socket, &body).await;
+                        return;
+                    } else if parsed.path() == "/browser/adblock/update" {
+                        let (meta, refreshed) = refresh_adblock_cache(&app, true).await;
+                        let body = adblock_update_json(&meta, refreshed).to_string();
+                        write_bridge_json(&mut socket, &body).await;
+                        return;
                     } else if blocked_flag {
                         let state = app.state::<AppState>();
                         let total_blocked = {
@@ -3171,6 +4287,11 @@ async fn start_capture_bridge(
                                 Some(fwd_headers.clone())
                             };
                             if dl_flag {
+                                if is_torrent_src {
+                                    // Native browser magnet/.torrent path: kick the foreground
+                                    // service immediately so metadata discovery is not frozen.
+                                    start_android_foreground_service();
+                                }
                                 let app_dl = app.clone();
                                 let url_dl = target.clone();
                                 let name_dl = custom_name.clone();
@@ -3189,15 +4310,25 @@ async fn start_capture_bridge(
                                         || low.ends_with(".torrent")
                                         || low.contains(".torrent?")
                                     {
-                                        let display = name_dl.clone().unwrap_or_else(|| {
-                                            "Fetching torrent metadata...".into()
-                                        });
+                                        let display = name_dl
+                                            .clone()
+                                            .filter(|n| !n.trim().is_empty())
+                                            .unwrap_or_else(|| {
+                                                torrent_source_display_name(&url_dl)
+                                            });
+                                        let started_at = std::time::Instant::now();
                                         let pending_id = state
                                             .pending_next_id
                                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                         {
                                             let mut pending = state.pending_torrents.lock().await;
-                                            pending.push((pending_id, display));
+                                            pending.push(PendingTorrent {
+                                                id: pending_id,
+                                                name: display,
+                                                source: url_dl.clone(),
+                                                destination: settings.default_destination.clone(),
+                                                started_at,
+                                            });
                                         }
                                         let pending_ref = Arc::clone(&state.pending_torrents);
                                         let pending_ref_outer = Arc::clone(&state.pending_torrents);
@@ -3208,13 +4339,17 @@ async fn start_capture_bridge(
                                         let app_inner = app_dl.clone();
                                         let inner = tauri::async_runtime::spawn(async move {
                                             let res = torrents_bg
-                                                .add_torrent_to_dir(&url_bg, Some(&dest_bg))
+                                                .add_torrent_to_dir_started(
+                                                    &url_bg,
+                                                    Some(&dest_bg),
+                                                    Some(started_at),
+                                                )
                                                 .await;
                                             let still_pending = {
                                                 let mut pending = pending_ref.lock().await;
                                                 let existed =
-                                                    pending.iter().any(|(k, _)| *k == pending_id);
-                                                pending.retain(|(k, _)| *k != pending_id);
+                                                    pending.iter().any(|t| t.id == pending_id);
+                                                pending.retain(|t| t.id != pending_id);
                                                 existed
                                             };
                                             match res {
@@ -3248,7 +4383,7 @@ async fn start_capture_bridge(
                                         if let Err(join_err) = inner.await {
                                             {
                                                 let mut pending = pending_ref_outer.lock().await;
-                                                pending.retain(|(k, _)| *k != pending_id);
+                                                pending.retain(|t| t.id != pending_id);
                                             }
                                             let _ = app_dl.emit(
                                                 "torrent-error",
@@ -3462,6 +4597,106 @@ async fn start_capture_bridge(
                                 )
                                 .await;
                             }
+                        } else if parsed.path() == "/handoff/offer" {
+                            // Device Transfer: Sender offers a transfer session
+                            let session_id = uuid::Uuid::new_v4().to_string();
+                            let sender_name = aux_url.clone().unwrap_or_else(|| "Unknown".to_string());
+                            let files_str = aux_title.clone().unwrap_or_else(|| "[]".to_string());
+                            let empty_dirs_str = custom_name.clone().unwrap_or_else(|| "[]".to_string());
+                            let total_bytes = size_param.unwrap_or(0);
+                            let files: Vec<TransferFileInfo> = serde_json::from_str(&files_str).unwrap_or_default();
+                            let empty_dirs: Vec<String> = serde_json::from_str(&empty_dirs_str).unwrap_or_default();
+                            let offer = TransferOffer {
+                                session_id: session_id.clone(),
+                                sender_name,
+                                files,
+                                empty_dirs,
+                                total_bytes,
+                            };
+                            let state = app.state::<AppState>();
+                            let mut sessions = state.pending_transfer_sessions.lock().await;
+                            sessions.insert(session_id.clone(), PendingTransferSession {
+                                session_id: session_id.clone(),
+                                sender_name: offer.sender_name.clone(),
+                                files: offer.files.clone(),
+                                empty_dirs: offer.empty_dirs.clone(),
+                                total_bytes: offer.total_bytes,
+                                destination_path: None,
+                                started_at: std::time::Instant::now(),
+                            });
+                            let body = serde_json::to_string(&offer).unwrap_or_else(|_| "{}".into());
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = socket.write_all(resp.as_bytes()).await;
+                            return;
+                        } else if parsed.path() == "/handoff/respond" {
+                            // Device Transfer: Receiver accepts/declines the offer
+                            let session_id = aux_url.clone().unwrap_or_default();
+                            let accepted = aux_enabled.unwrap_or(false);
+                            let destination_path = aux_title.clone().filter(|s| !s.trim().is_empty());
+                            let state = app.state::<AppState>();
+                            let mut sessions = state.pending_transfer_sessions.lock().await;
+                            if let Some(session) = sessions.get_mut(&session_id) {
+                                if accepted {
+                                    session.destination_path = destination_path.clone();
+                                }
+                                let response = TransferResponse {
+                                    session_id: session_id.clone(),
+                                    accepted,
+                                    destination_path: destination_path.clone(),
+                                };
+                                let body = serde_json::to_string(&response).unwrap_or_else(|_| "{}".into());
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = socket.write_all(resp.as_bytes()).await;
+                                if !accepted {
+                                    sessions.remove(&session_id);
+                                }
+                            } else {
+                                let resp = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                                let _ = socket.write_all(resp).await;
+                            }
+                            return;
+                        } else if parsed.path() == "/handoff/cancel" {
+                            // Device Transfer: Cancel a pending or active transfer
+                            let session_id = aux_url.clone().unwrap_or_default();
+                            let state = app.state::<AppState>();
+                            let mut sessions = state.pending_transfer_sessions.lock().await;
+                            sessions.remove(&session_id);
+                            let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = socket.write_all(resp).await;
+                            return;
+                        } else if parsed.path() == "/handoff/status" {
+                            // Device Transfer: Get transfer progress
+                            let session_id = aux_url.clone().unwrap_or_default();
+                            let state = app.state::<AppState>();
+                            let sessions = state.pending_transfer_sessions.lock().await;
+                            if let Some(session) = sessions.get(&session_id) {
+                                let progress = TransferProgressUpdate {
+                                    session_id: session.session_id.clone(),
+                                    bytes_transferred: 0, // Will be updated during actual transfer
+                                    speed_bps: 0,
+                                    status: if session.destination_path.is_some() { "accepted" } else { "pending" }.to_string(),
+                                    error: None,
+                                };
+                                let body = serde_json::to_string(&progress).unwrap_or_else(|_| "{}".into());
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = socket.write_all(resp.as_bytes()).await;
+                            } else {
+                                let resp = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                                let _ = socket.write_all(resp).await;
+                            }
+                            return;
                         } else {
                             eprintln!("[capture] rejected url={target}");
                         }
@@ -3497,8 +4732,16 @@ fn build_browser_init_js(
         return String::new();
     }
     let home_json = serde_json::to_string(&home_url).unwrap_or_else(|_| "null".to_string());
-    let ad_hosts_json =
-        serde_json::to_string(DEFAULT_AD_HOSTS).unwrap_or_else(|_| "[]".to_string());
+    // Compact JS-side shield list only: DEFAULT_AD_HOSTS + common popup networks.
+    // The full (tens of thousands) filter-list cache is enforced natively in Kotlin,
+    // never injected into page JS.
+    let mut js_ad_hosts: Vec<&str> = Vec::with_capacity(DEFAULT_AD_HOSTS.len() + POPUP_AD_HOSTS.len());
+    for h in DEFAULT_AD_HOSTS.iter().chain(POPUP_AD_HOSTS.iter()) {
+        if !js_ad_hosts.iter().any(|x| x.eq_ignore_ascii_case(h)) {
+            js_ad_hosts.push(h);
+        }
+    }
+    let ad_hosts_json = serde_json::to_string(&js_ad_hosts).unwrap_or_else(|_| "[]".to_string());
     let custom_hosts_json =
         serde_json::to_string(&cfg.custom_domains).unwrap_or_else(|_| "[]".to_string());
     let allowlist_json =
@@ -3506,7 +4749,7 @@ fn build_browser_init_js(
     let shields = cfg.shields_enabled;
     format!(
         r#"(function() {{
-  if (!document.documentElement || window.__admInitDone) return;
+  if (window.__admInitDone) return;
   window.__admInitDone = true;
   const ENDPOINT = "http://127.0.0.1:{port}/capture?token={token}&url=";
   const LIST_ENDPOINT = "http://127.0.0.1:{port}/list?token={token}";
@@ -3533,10 +4776,18 @@ fn build_browser_init_js(
   const IS_CHALLENGE_PAGE = /cloudflare\.com$/i.test(location.hostname) || location.pathname.startsWith('/cdn-cgi/');
   if (ACTIVE_SHIELDS && !IS_CHALLENGE_PAGE && !document.getElementById('__adm_cosmetic_css')) {{
     try {{
-      const st = document.createElement('style');
-      st.id = '__adm_cosmetic_css';
-      st.textContent = '.adsbygoogle,ins.adsbygoogle,[id^="div-gpt-ad"],iframe[src*="doubleclick.net"],iframe[src*="googlesyndication.com"],[class*="ad-banner"],[class*="sticky-ad"]{{display:none!important;visibility:hidden!important;height:0!important;}}';
-      (document.head || document.documentElement).appendChild(st);
+      const injectCosmetic = () => {{
+        try {{
+          if (document.getElementById('__adm_cosmetic_css')) return;
+          const st = document.createElement('style');
+          st.id = '__adm_cosmetic_css';
+          st.textContent = '.adsbygoogle,ins.adsbygoogle,[id^="div-gpt-ad"],iframe[src*="doubleclick.net"],iframe[src*="googlesyndication.com"],[class*="ad-banner"],[class*="sticky-ad"]{{display:none!important;visibility:hidden!important;height:0!important;}}';
+          const parent = document.head || document.documentElement;
+          if (parent) parent.appendChild(st);
+        }} catch (_) {{}}
+      }};
+      if (document.head || document.documentElement) injectCosmetic();
+      else document.addEventListener('DOMContentLoaded', injectCosmetic, {{ once: true }});
     }} catch (_) {{}}
   }}
   const origFetchRef = window.fetch.bind(window);
@@ -3721,13 +4972,26 @@ fn build_browser_init_js(
     }}
   }}
   if (!IS_CHALLENGE_PAGE) {{
-    // Block ad popups / redirects via window.open when Shields are active
+    // Block ad popups / popunders / redirects via window.open when Shields are active.
+    // Ad/popup-network hosts are always blocked; blank popups are blocked unless they
+    // come from a real user gesture (video players, OAuth flows), which are then
+    // inspected natively by onCreateWindow. Non-ad URLs pass through untouched.
     const origWinOpen = window.open;
-    window.open = function(u) {{
+    window.open = function(u, name, features) {{
       try {{
-        if (ACTIVE_SHIELDS && (!u || isAd(String(u)))) {{
-          sendShieldPing();
-          return null;
+        if (ACTIVE_SHIELDS) {{
+          const raw = (u === undefined || u === null) ? '' : String(u).trim();
+          const low = raw.toLowerCase();
+          const userGesture = !!(navigator.userActivation && navigator.userActivation.isActive);
+          if (!raw || low === 'about:blank' || low === 'javascript:void(0)' || low === 'javascript:;') {{
+            if (!userGesture) {{
+              sendShieldPing();
+              return null;
+            }}
+          }} else if (isAd(raw)) {{
+            sendShieldPing();
+            return null;
+          }}
         }}
       }} catch (_) {{}}
       return origWinOpen.apply(this, arguments);
@@ -3921,12 +5185,14 @@ fn build_browser_init_js(
         report(el.href, false, false);
       }});
     }}
+    // Cross-origin safe iframe probing: fetch iframe HTML (with credentials) and scan for media
     document.querySelectorAll('iframe[src]').forEach((fr) => {{
       try {{
         const abs = new URL(fr.src, location.href).toString();
         const low = abs.toLowerCase();
         if (/^https?:\/\//i.test(abs) && !low.includes('cloudflare.com') && !low.includes('/cdn-cgi/') && !low.includes('recaptcha') && !low.includes('hcaptcha') && !seenFrames.has(abs)) {{
           seenFrames.add(abs);
+          // Use fetch with credentials to get iframe content, then scan for media URLs
           origFetchRef(ENDPOINT + encodeURIComponent(abs) + '&frame=1' + hdrQuery()).catch(() => {{}});
         }}
       }} catch (_) {{}}
@@ -3937,6 +5203,69 @@ fn build_browser_init_js(
     }} catch (_) {{}}
     scanPlayerData(window.ytInitialPlayerResponse);
   }}
+
+  // MutationObserver for dynamically added media elements (safe for cross-origin iframes).
+  // Throttled (>=1000ms) and limited to VIDEO/AUDIO/SOURCE tags: node collection is the
+  // only work in the observer callback, all real work happens in the debounced flush.
+  let pendingMediaNodes = new Set();
+  let mediaFlushTimer = null;
+  function flushMediaNodes() {{
+    mediaFlushTimer = null;
+    const nodes = pendingMediaNodes;
+    pendingMediaNodes = new Set();
+    nodes.forEach((n) => {{
+      try {{
+        if (!n || n.nodeType !== 1) return;
+        const tag = n.tagName.toUpperCase();
+        if (tag === 'VIDEO' || tag === 'AUDIO') {{
+          const el = n;
+          const handlePlay = () => {{
+            try {{
+              if (isRealMediaElement(el)) {{
+                report(el.currentSrc || el.src, true, true);
+                if (el.querySelectorAll) {{
+                  el.querySelectorAll('source[src]').forEach((s) => report(s.src, true, true));
+                }}
+              }}
+            }} catch (_) {{}}
+          }};
+          el.addEventListener('play', handlePlay, {{ once: true }});
+          el.addEventListener('playing', handlePlay, {{ once: true }});
+        }} else if (tag === 'SOURCE') {{
+          const parent = n.parentElement;
+          if (parent && (parent.tagName === 'VIDEO' || parent.tagName === 'AUDIO')) {{
+            const handlePlay = () => {{
+              try {{
+                if (n.src) report(n.src, true, true);
+              }} catch (_) {{}}
+            }};
+            parent.addEventListener('play', handlePlay, {{ once: true }});
+            parent.addEventListener('playing', handlePlay, {{ once: true }});
+          }}
+        }}
+      }} catch (_) {{}}
+    }});
+  }}
+  try {{
+    const mediaObserver = new MutationObserver((records) => {{
+      for (let i = 0; i < records.length; i++) {{
+        const added = records[i].addedNodes;
+        for (let j = 0; j < added.length; j++) {{
+          const n = added[j];
+          if (n && n.nodeType === 1) {{
+            const tag = n.tagName;
+            if (tag === 'VIDEO' || tag === 'AUDIO' || tag === 'SOURCE') {{
+              pendingMediaNodes.add(n);
+            }}
+          }}
+        }}
+      }}
+      if (pendingMediaNodes.size > 0 && !mediaFlushTimer) {{
+        mediaFlushTimer = setTimeout(flushMediaNodes, 1000);
+      }}
+    }});
+    mediaObserver.observe(document.documentElement || document, {{ childList: true, subtree: true }});
+  }} catch (_) {{}}
   let onCountChange = null;
   function applyCapturedList(items) {{
     if (!Array.isArray(items)) return;
@@ -3996,6 +5325,10 @@ fn build_browser_init_js(
   }} catch (_) {{}}
   function mountBar() {{
     if (window !== window.top) return;
+    // Android uses the native toolbar + right-side drawer (MainActivity.kt);
+    // never mount the overlapping floating pill there. Desktop is unchanged.
+    if (window.AdmBridge) return;
+    if (/Android/i.test(navigator.userAgent || '')) return;
     if (window.__admBarMounted || !document.documentElement) return;
     window.__admBarMounted = true;
     const host = document.createElement('div');
@@ -4197,7 +5530,7 @@ fn build_browser_init_js(
         const added = records[i].addedNodes;
         for (let j = 0; j < added.length; j++) {{
           const n = added[j];
-          if (n.nodeType === 1 && /^(VIDEO|AUDIO|SOURCE|TRACK|IFRAME)$/.test(n.tagName)) {{
+          if (n.nodeType === 1 && /^(VIDEO|AUDIO|SOURCE)$/.test(n.tagName)) {{
             scheduleScan();
             return;
           }}
@@ -4226,8 +5559,13 @@ async fn open_live_browser(
     private_mode: Option<bool>,
     bounds: Option<BrowserBounds>,
 ) -> Result<(), String> {
-    if url.trim().to_ascii_lowercase().starts_with("magnet:?") {
-        add_torrent(app, state, url.trim().to_string(), None).await?;
+    let trimmed_lower = url.trim().to_ascii_lowercase();
+    if trimmed_lower.starts_with("magnet:?")
+        || trimmed_lower.split(['?', '#']).next().unwrap_or("").ends_with(".torrent")
+    {
+        // Never auto-download: hand the magnet / .torrent URL to the UI so the
+        // user can review name, location and press Add or Start in the modal.
+        let _ = app.emit("browser-magnet-captured", url.trim().to_string());
         return Ok(());
     }
     let target = resolve_search_or_url(&url, "https://www.google.com/search?q=");
@@ -4318,47 +5656,19 @@ async fn open_live_browser(
         let init_js = build_browser_init_js(port, &token, &cfg, None);
 
         let app_nav = app.clone();
-        let torrents = Arc::clone(&state.torrents);
-        let engine_nav = Arc::clone(&state.engine);
-        let def_dest_nav = state.default_dest.clone();
         let builder =
             tauri::webview::WebviewBuilder::new("adm-browser", tauri::WebviewUrl::External(parsed))
                 .incognito(incognito)
                 .initialization_script_for_all_frames(&init_js)
                 .on_navigation(move |nav_url| {
                     let s = nav_url.as_str();
-                    if s.starts_with("magnet:?") {
-                        let t = Arc::clone(&torrents);
-                        let eng = Arc::clone(&engine_nav);
-                        let def_d = def_dest_nav.clone();
-                        let u = s.to_string();
-                        let a = app_nav.clone();
-                        tauri::async_runtime::spawn(async move {
-                            let dest = eng
-                                .storage
-                                .get_settings(&def_d)
-                                .await
-                                .map(|st| st.default_destination)
-                                .unwrap_or(def_d);
-                            match t.add_torrent_to_dir(&u, Some(&dest)).await {
-                                Ok(tp) => {
-                                    let _ = eng
-                                        .storage
-                                        .upsert_saved_torrent(&SavedTorrent {
-                                            info_hash: tp.info_hash,
-                                            source: u.clone(),
-                                            name: tp.name,
-                                            destination: dest,
-                                            status: tp.status,
-                                        })
-                                        .await;
-                                    let _ = a.emit("browser-magnet-captured", u);
-                                }
-                                Err(e) => {
-                                    let _ = a.emit("torrent-error", e.to_string());
-                                }
-                            }
-                        });
+                    let low = s.to_ascii_lowercase();
+                    if low.starts_with("magnet:?")
+                        || low.split(['?', '#']).next().unwrap_or("").ends_with(".torrent")
+                    {
+                        // Block the navigation and let the ADM UI open the pre-filled
+                        // AddDownloadModal. Never auto-add a torrent from a click.
+                        let _ = app_nav.emit("browser-magnet-captured", s.to_string());
                         return false;
                     }
                     if s.starts_with("http://") || s.starts_with("https://") {
@@ -4406,6 +5716,114 @@ async fn set_browser_bounds(
             let _ = wv.hide();
         }
         Ok(())
+    }
+}
+
+#[tauri::command]
+async fn pick_folder(app: AppHandle) -> Result<String, String> {
+    #[cfg(target_os = "android")]
+    return pick_folder_android(&app);
+    #[cfg(target_os = "windows")]
+    {
+        let _ = &app;
+        return pick_folder_windows();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = &app;
+        return pick_folder_macos();
+    }
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    {
+        let _ = &app;
+        return pick_folder_linux();
+    }
+    #[cfg(not(any(target_os = "android", target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = &app;
+        return Err("Folder picker not supported on this platform".to_string());
+    }
+}
+
+#[cfg(target_os = "android")]
+fn pick_folder_android(app: &AppHandle) -> Result<String, String> {
+    // Ask the native Android bridge to launch the SAF folder picker. The result
+    // arrives asynchronously through window.__admOnFolderPicked(uri).
+    let win = app
+        .get_webview_window("main")
+        .ok_or_else(|| "Main webview is unavailable".to_string())?;
+    win.eval(
+        "(function(){try{if(window.AdmBridge&&typeof window.AdmBridge.pickFolder==='function'){window.AdmBridge.pickFolder();}}catch(_){}})()",
+    )
+    .map_err(|e| e.to_string())?;
+    Ok("pending".to_string())
+}
+
+#[cfg(target_os = "windows")]
+fn pick_folder_windows() -> Result<String, String> {
+    use std::process::Command;
+    let output = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "Add-Type -AssemblyName System.Windows.Forms; $dialog = New-Object System.Windows.Forms.FolderBrowserDialog; $dialog.Description = 'Select Download Folder'; $dialog.ShowNewFolderButton = $true; if ($dialog.ShowDialog() -eq 'OK') { $dialog.SelectedPath }"
+        ])
+        .output()
+        .map_err(|e| e.to_string())?;
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if path.is_empty() {
+        return Err("No folder selected".to_string());
+    }
+    Ok(path)
+}
+
+#[cfg(target_os = "macos")]
+fn pick_folder_macos() -> Result<String, String> {
+    use std::process::Command;
+    // Use osascript with proper escaping
+    let script = "tell application \"System Events\" to set folderPath to choose folder with prompt \"Select Download Folder\"\nPOSIX path of folderPath";
+    let output = Command::new("osascript")
+        .args(["-e", script])
+        .output()
+        .map_err(|e| e.to_string())?;
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if path.is_empty() {
+        return Err("No folder selected".to_string());
+    }
+    Ok(path)
+}
+
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
+fn pick_folder_linux() -> Result<String, String> {
+    use std::process::Command;
+    // Try zenity first, then kdialog
+    let output = Command::new("zenity")
+        .args(["--file-selection", "--directory", "--title=Select Download Folder"])
+        .output();
+    let path = if let Ok(out) = output {
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    } else {
+        let out = Command::new("kdialog")
+            .args(["--getexistingdirectory", "--title", "Select Download Folder"])
+            .output()
+            .map_err(|e| e.to_string())?;
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    if path.is_empty() {
+        return Err("No folder selected".to_string());
+    }
+    Ok(path)
+}
+
+#[tauri::command]
+async fn resolve_folder_uri(uri: String) -> Result<String, String> {
+    #[cfg(target_os = "android")]
+    {
+        return Ok("android_saf".to_string());
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Ok(uri)
     }
 }
 
@@ -4563,6 +5981,75 @@ fn init_android_tls_verifier() {
         eprintln!("[adm] rustls-platform-verifier initialized for Android");
     }
 }
+
+/// Starts (or restarts) the Android foreground service so ColorOS/other OEMs do
+/// not freeze the process while a magnet is still INITIALIZING (librqbit is
+/// resolving metadata and has not produced a torrent handle yet).
+#[cfg(target_os = "android")]
+fn start_android_foreground_service() {
+    use jni::objects::JValue;
+    use jni::{jni_sig, jni_str};
+    let ctx = ndk_context::android_context();
+    let vm_ptr = ctx.vm().cast::<jni::sys::JavaVM>();
+    let ctx_ptr = ctx.context() as jni::sys::jobject;
+    if vm_ptr.is_null() || ctx_ptr.is_null() {
+        return;
+    }
+    let vm = unsafe { jni::JavaVM::from_raw(vm_ptr) };
+    let res = vm.attach_current_thread_for_scope(|env| -> Result<(), jni::errors::Error> {
+        let context = unsafe { jni::objects::JObject::from_raw(env, ctx_ptr) };
+        // Resolve the service class through the app's own ClassLoader: FindClass on an
+        // attached native thread only sees the boot classpath.
+        let loader = env
+            .call_method(
+                &context,
+                jni_str!("getClassLoader"),
+                jni_sig!("()Ljava/lang/ClassLoader;"),
+                &[],
+            )?
+            .l()?;
+        let class_name = env.new_string("com.adm.desktop.DownloadForegroundService")?;
+        let svc_class = env
+            .call_method(
+                &loader,
+                jni_str!("loadClass"),
+                jni_sig!("(Ljava/lang/String;)Ljava/lang/Class;"),
+                &[JValue::from(&class_name)],
+            )?
+            .l()?;
+        let intent = env.new_object(
+            jni_str!("android/content/Intent"),
+            jni_sig!("(Landroid/content/Context;Ljava/lang/Class;)V"),
+            &[JValue::from(&context), JValue::from(&svc_class)],
+        )?;
+        let started = env.call_method(
+            &context,
+            jni_str!("startForegroundService"),
+            jni_sig!("(Landroid/content/Intent;)Landroid/content/ComponentName;"),
+            &[JValue::from(&intent)],
+        );
+        if started.is_err() {
+            // API < 26 has no startForegroundService; clear any pending exception
+            // before falling back to startService.
+            if env.exception_check() {
+                env.exception_clear();
+            }
+            env.call_method(
+                &context,
+                jni_str!("startService"),
+                jni_sig!("(Landroid/content/Intent;)Landroid/content/ComponentName;"),
+                &[JValue::from(&intent)],
+            )?;
+        }
+        Ok(())
+    });
+    if let Err(e) = res {
+        eprintln!("[adm] start_android_foreground_service failed: {e}");
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn start_android_foreground_service() {}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -5037,6 +6524,21 @@ pub fn run() {
                             }
                             seeded_torrents = true;
                         }
+                        // Pending (INITIALIZING) torrents are not in librqbit's engine list yet,
+                        // so count them here to keep the foreground service alive while metadata
+                        // is still being discovered.
+                        {
+                            let st = app_notify.state::<AppState>();
+                            let pend = st.pending_torrents.lock().await;
+                            if !pend.is_empty() {
+                                active += pend.len();
+                                if first_name.is_empty() {
+                                    if let Some(p) = pend.last() {
+                                        first_name = p.name.clone();
+                                    }
+                                }
+                            }
+                        }
                         if completed_events.len() > 20 {
                             let drain_n = completed_events.len() - 20;
                             completed_events.drain(0..drain_n);
@@ -5116,8 +6618,12 @@ pub fn run() {
                 handoff_token,
                 handoff_port: 47832,
                 handoff_task: Arc::new(tokio::sync::Mutex::new(None)),
+                pending_transfer_sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 data_usage: initial_usage,
             });
+            // Kick off the filter-list cache refresh in the background (instant startup:
+            // stale/missing cache is updated here while the WebView loads).
+            spawn_adblock_updater(app.handle().clone());
             Ok(())
         })
         .on_page_load(|webview, payload| {
@@ -5176,6 +6682,12 @@ pub fn run() {
             get_handoff_status,
             set_handoff_enabled,
             send_to_pc_handoff,
+            send_files_to_pc,
+            transfer_send_offer,
+            transfer_accept,
+            transfer_decline,
+            transfer_cancel,
+            transfer_status,
             pause_all_transfers,
             resume_all_transfers,
             clear_completed_downloads,
@@ -5199,6 +6711,7 @@ pub fn run() {
             add_custom_ad_domain,
             remove_custom_ad_domain,
             reset_adblock_stats,
+            update_adblock_blocklist,
             list_captured_media,
             clear_captured_media,
             download_captured_item,
@@ -5211,7 +6724,9 @@ pub fn run() {
             set_torrent_selected_files,
             get_torrent_details,
             get_settings,
-            save_settings
+            save_settings,
+            pick_folder,
+            resolve_folder_uri
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

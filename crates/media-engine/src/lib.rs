@@ -110,6 +110,10 @@ pub struct MediaQuality {
     pub estimated_size_bytes: Option<u64>,
     #[serde(default)]
     pub segments_count: Option<usize>,
+    #[serde(default)]
+    pub codecs: Option<String>,
+    #[serde(default)]
+    pub audio_group: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,6 +132,7 @@ pub struct MediaAnalysis {
     pub master_url: String,
     pub qualities: Vec<MediaQuality>,
     pub audio_tracks: Vec<MediaAudioTrack>,
+    pub subtitle_tracks: Vec<MediaAudioTrack>,
     pub segments_count: usize,
     pub protection: DrmDiagnosticReport,
     #[serde(default)]
@@ -286,8 +291,10 @@ pub fn parse_hls_manifest(content: &str, base_url: &str) -> MediaAnalysis {
         .collect();
     let mut qualities = Vec::new();
     let mut audio_tracks = Vec::new();
+    let mut subtitle_tracks = Vec::new();
     let mut segments_count = 0usize;
     let mut duration_secs = 0.0f64;
+    let mut is_master = false;
 
     let mut i = 0;
     while i < lines.len() {
@@ -300,20 +307,30 @@ pub fn parse_hls_manifest(content: &str, base_url: &str) -> MediaAnalysis {
                 }
             }
         } else if line.starts_with("#EXT-X-MEDIA:") {
-            if parse_attr(line, "TYPE").as_deref() == Some("AUDIO") {
-                let name = parse_attr(line, "NAME")
-                    .or_else(|| parse_attr(line, "LANGUAGE"))
-                    .unwrap_or_else(|| format!("Audio {}", audio_tracks.len() + 1));
-                let language = parse_attr(line, "LANGUAGE").unwrap_or_else(|| "und".to_string());
-                let url = parse_attr(line, "URI").map(|u| resolve_url(&u, base_url));
-                audio_tracks.push(MediaAudioTrack {
+            let media_type = parse_attr(line, "TYPE").unwrap_or_default();
+            let name = parse_attr(line, "NAME")
+                .or_else(|| parse_attr(line, "LANGUAGE"))
+                .unwrap_or_else(|| format!("Track {}", audio_tracks.len() + subtitle_tracks.len() + 1));
+            let language = parse_attr(line, "LANGUAGE").unwrap_or_else(|| "und".to_string());
+            let url = parse_attr(line, "URI").map(|u| resolve_url(&u, base_url));
+            let _group_id = parse_attr(line, "GROUP-ID");
+            match media_type.as_str() {
+                "AUDIO" => audio_tracks.push(MediaAudioTrack {
                     id: format!("hls-aud-{}", audio_tracks.len()),
                     name,
                     language,
                     url,
-                });
+                }),
+                "SUBTITLES" => subtitle_tracks.push(MediaAudioTrack {
+                    id: format!("hls-sub-{}", subtitle_tracks.len()),
+                    name,
+                    language,
+                    url,
+                }),
+                _ => {}
             }
         } else if line.starts_with("#EXT-X-STREAM-INF:") {
+            is_master = true;
             let bw = parse_attr(line, "BANDWIDTH").and_then(|s| s.parse::<u64>().ok());
             let (width, height) = parse_attr(line, "RESOLUTION")
                 .and_then(|r| {
@@ -323,6 +340,8 @@ pub fn parse_hls_manifest(content: &str, base_url: &str) -> MediaAnalysis {
                     Some((Some(w), Some(h)))
                 })
                 .unwrap_or((None, None));
+            let codecs = parse_attr(line, "CODECS");
+            let audio_group = parse_attr(line, "AUDIO");
 
             if let Some(next_url) = lines.get(i + 1).filter(|l| !l.starts_with('#')) {
                 let label = match (height, bw) {
@@ -341,6 +360,8 @@ pub fn parse_hls_manifest(content: &str, base_url: &str) -> MediaAnalysis {
                     duration_secs: None,
                     estimated_size_bytes: None,
                     segments_count: None,
+                    codecs,
+                    audio_group,
                 });
                 i += 1;
             }
@@ -350,6 +371,38 @@ pub fn parse_hls_manifest(content: &str, base_url: &str) -> MediaAnalysis {
         i += 1;
     }
 
+    // Also parse media playlist for segment count and duration if this is a media playlist
+    if !is_master {
+        for line in &lines {
+            if let Some(inf) = line.strip_prefix("#EXTINF:") {
+                let num_part = inf.split(',').next().unwrap_or("").trim();
+                if let Ok(d) = num_part.parse::<f64>() {
+                    if d.is_finite() && d > 0.0 {
+                        duration_secs += d;
+                    }
+                }
+            } else if !line.starts_with('#') {
+                segments_count += 1;
+            }
+        }
+    }
+
+    // Estimate size for each quality from bandwidth * duration
+    let dur_opt = if duration_secs > 0.0 {
+        Some(duration_secs)
+    } else {
+        None
+    };
+    for q in &mut qualities {
+        if let (Some(dur), Some(bw)) = (dur_opt, q.bandwidth) {
+            if dur > 0.0 && bw > 0 {
+                q.estimated_size_bytes = Some(((dur * bw as f64) / 8.0) as u64);
+            }
+        }
+        q.duration_secs = dur_opt;
+        q.segments_count = if segments_count > 0 { Some(segments_count) } else { None };
+    }
+
     qualities.sort_by(|a, b| {
         b.height
             .unwrap_or(0)
@@ -357,11 +410,11 @@ pub fn parse_hls_manifest(content: &str, base_url: &str) -> MediaAnalysis {
             .then_with(|| b.bandwidth.unwrap_or(0).cmp(&a.bandwidth.unwrap_or(0)))
     });
 
-    let dur_opt = if duration_secs > 0.0 {
-        Some(duration_secs)
-    } else {
-        None
-    };
+    // Mark recommended quality (highest non-4K, or best available)
+    if !qualities.is_empty() {
+        let rec_idx = qualities.iter().position(|q| q.height.unwrap_or(0) <= 1080).unwrap_or(0);
+        qualities[rec_idx].label = format!("{} ★ Recommended", qualities[rec_idx].label);
+    }
 
     if qualities.is_empty() {
         qualities.push(MediaQuality {
@@ -378,18 +431,22 @@ pub fn parse_hls_manifest(content: &str, base_url: &str) -> MediaAnalysis {
             } else {
                 None
             },
+            codecs: None,
+            audio_group: None,
         });
     }
 
+    let est_total = qualities.first().and_then(|q| q.estimated_size_bytes);
     MediaAnalysis {
         kind: MediaKind::Hls,
         master_url: base_url.to_string(),
         qualities,
         audio_tracks,
+        subtitle_tracks,
         segments_count,
         protection: inspect_manifest_protection(content),
         duration_secs: dur_opt,
-        estimated_size_bytes: None,
+        estimated_size_bytes: est_total,
     }
 }
 
@@ -438,6 +495,7 @@ fn count_dash_segments(scope: &str, mpd_xml: &str) -> usize {
 pub fn parse_dash_mpd(content: &str, base_url: &str) -> MediaAnalysis {
     let mut qualities = Vec::new();
     let mut audio_tracks = Vec::new();
+    let mut subtitle_tracks = Vec::new();
     let mut total_segments_count = 0usize;
 
     let pre_aset = content.split("<AdaptationSet").next().unwrap_or(content);
@@ -458,6 +516,7 @@ pub fn parse_dash_mpd(content: &str, base_url: &str) -> MediaAnalysis {
             .unwrap_or_default()
             .to_lowercase();
         let aset_lang = extract_xml_attr(aset_attrs, "lang");
+        let aset_content_type = extract_xml_attr(aset_attrs, "contentType").unwrap_or_default();
         let aset_body = aset.split("</AdaptationSet>").next().unwrap_or(aset);
         let aset_pre_rep = aset_body
             .split("<Representation")
@@ -481,7 +540,7 @@ pub fn parse_dash_mpd(content: &str, base_url: &str) -> MediaAnalysis {
             };
 
             let id = extract_xml_attr(attrs, "id")
-                .unwrap_or_else(|| format!("rep-{}", qualities.len() + audio_tracks.len()));
+                .unwrap_or_else(|| format!("rep-{}", qualities.len() + audio_tracks.len() + subtitle_tracks.len()));
             let bw = extract_xml_attr(attrs, "bandwidth").and_then(|s| s.parse::<u64>().ok());
             let width = extract_xml_attr(attrs, "width").and_then(|s| s.parse::<u32>().ok());
             let height = extract_xml_attr(attrs, "height").and_then(|s| s.parse::<u32>().ok());
@@ -491,6 +550,7 @@ pub fn parse_dash_mpd(content: &str, base_url: &str) -> MediaAnalysis {
             let lang = extract_xml_attr(attrs, "lang")
                 .or_else(|| aset_lang.clone())
                 .unwrap_or_else(|| "und".into());
+            let codecs = extract_xml_attr(attrs, "codecs");
 
             let rep_base_tag = extract_xml_tag(rep_body, "BaseURL");
             let direct_url = rep_base_tag
@@ -537,6 +597,8 @@ pub fn parse_dash_mpd(content: &str, base_url: &str) -> MediaAnalysis {
                     } else {
                         None
                     },
+                    codecs,
+                    audio_group: None,
                 });
             } else if mime.starts_with("audio") {
                 audio_tracks.push(MediaAudioTrack {
@@ -547,6 +609,14 @@ pub fn parse_dash_mpd(content: &str, base_url: &str) -> MediaAnalysis {
                         bw.map(|b| format!("{} kbps", b / 1000))
                             .unwrap_or_else(|| "track".into())
                     ),
+                    language: lang,
+                    url: Some(direct_url),
+                });
+            } else if aset_content_type == "text" || mime.starts_with("text/") || mime.contains("vtt") || mime.contains("ttml") {
+                // Subtitle/caption track
+                subtitle_tracks.push(MediaAudioTrack {
+                    id: id.clone(),
+                    name: format!("Subtitle ({})", lang),
                     language: lang,
                     url: Some(direct_url),
                 });
@@ -579,7 +649,13 @@ pub fn parse_dash_mpd(content: &str, base_url: &str) -> MediaAnalysis {
             } else {
                 None
             },
+            codecs: None,
+            audio_group: None,
         });
+    } else {
+        // Mark recommended quality
+        let rec_idx = qualities.iter().position(|q| q.height.unwrap_or(0) <= 1080).unwrap_or(0);
+        qualities[rec_idx].label = format!("{} ★ Recommended", qualities[rec_idx].label);
     }
 
     let est_total = qualities.first().and_then(|q| q.estimated_size_bytes);
@@ -589,6 +665,7 @@ pub fn parse_dash_mpd(content: &str, base_url: &str) -> MediaAnalysis {
         master_url: base_url.to_string(),
         qualities,
         audio_tracks,
+        subtitle_tracks,
         segments_count: total_segments_count,
         protection: inspect_manifest_protection(content),
         duration_secs: mpd_dur,
@@ -769,8 +846,11 @@ pub async fn analyze_media_url_with_headers(
                 duration_secs: None,
                 estimated_size_bytes: None,
                 segments_count: Some(1),
+                codecs: None,
+                audio_group: None,
             }],
             audio_tracks: vec![],
+            subtitle_tracks: vec![],
             segments_count: 1,
             protection: DrmDiagnosticReport {
                 status: ProtectionStatus::UnencryptedMedia,
@@ -830,8 +910,11 @@ pub async fn analyze_media_url_with_headers(
             duration_secs: None,
             estimated_size_bytes: None,
             segments_count: None,
+            codecs: None,
+            audio_group: None,
         }],
         audio_tracks: vec![],
+        subtitle_tracks: vec![],
         segments_count: 0,
         protection: inspect_manifest_protection(&text),
         duration_secs: None,

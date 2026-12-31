@@ -3,16 +3,24 @@ use librqbit::{
     ListenerOptions, PeerConnectionOptions, Session, SessionOptions,
 };
 use shared_types::TorrentProgress;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::{OnceCell, RwLock};
+
+const SESSION_INIT_TIMEOUT: Duration = Duration::from_secs(20);
 
 const FALLBACK_TRACKERS: &[&str] = &[
     "udp://tracker.opentrackr.org:1337/announce",
     "http://tracker.opentrackr.org:1337/announce",
+    // Plain HTTPS trackers on port 443: many 4G/CGNAT mobile carriers block or
+    // throttle UDP (and sometimes plain HTTP) tracker traffic, so having
+    // TLS/443 fallbacks alongside the UDP ones keeps peer discovery working.
+    "https://tracker.opentrackr.org:443/announce",
+    "https://open.stealth.si:443/announce",
+    "https://tracker.torrent.eu.org:443/announce",
     "https://tracker.tamersunion.org:443/announce",
     "https://tracker.gbitt.info:443/announce",
     "https://tracker.moeking.me:443/announce",
@@ -166,6 +174,121 @@ pub struct TorrentEngine {
     output_dir: Arc<RwLock<PathBuf>>,
     dht_dir: Option<PathBuf>,
     session: OnceCell<Arc<Session>>,
+    /// Wall-clock start of each torrent's INITIALIZING/download session so the UI
+    /// can show a real elapsed timer (no fabricated values).
+    started_at: RwLock<HashMap<usize, Instant>>,
+}
+
+/// Human-readable torrent status label. Never exposes Rust debug formatting.
+fn torrent_status_label(stats: &librqbit::TorrentStats, upload_bps: u64) -> String {
+    use librqbit::TorrentStatsState;
+    if stats.error.is_some() {
+        return "error".into();
+    }
+    match stats.state {
+        TorrentStatsState::Initializing { paused } => {
+            if paused {
+                "paused".into()
+            } else if stats.total_bytes > 0 && stats.progress_bytes > 0 {
+                // Existing data on disk is being verified (restored torrent).
+                "checking".into()
+            } else {
+                "initializing".into()
+            }
+        }
+        TorrentStatsState::Paused => "paused".into(),
+        TorrentStatsState::Error => "error".into(),
+        TorrentStatsState::Live => {
+            let complete = stats.finished
+                || (stats.total_bytes > 0 && stats.progress_bytes >= stats.total_bytes);
+            if complete {
+                if upload_bps > 0 {
+                    "seeding".into()
+                } else {
+                    "completed".into()
+                }
+            } else {
+                "downloading".into()
+            }
+        }
+    }
+}
+
+/// Build a TorrentProgress from librqbit's live stats. Every numeric field is
+/// taken verbatim from librqbit (`stats()`, `with_metadata()`), except elapsed
+/// seconds which we measure ourselves. When librqbit has no live snapshot yet
+/// (e.g. still initializing) the peer fields are exact zeros, never fake data.
+fn build_torrent_progress(
+    id: usize,
+    handle: &librqbit::ManagedTorrent,
+    started_at: Option<Instant>,
+) -> TorrentProgress {
+    let stats = handle.stats();
+    let total = stats.total_bytes;
+    let dl = stats.progress_bytes;
+    let pct = if total > 0 {
+        ((dl as f64 / total as f64) * 100.0).min(100.0)
+    } else {
+        0.0
+    };
+
+    let speed_bps = stats
+        .live
+        .as_ref()
+        .map(|l| (l.download_speed.mbps * 125_000.0) as u64)
+        .unwrap_or(0);
+    let upload_bps = stats
+        .live
+        .as_ref()
+        .map(|l| (l.upload_speed.mbps * 125_000.0) as u64)
+        .unwrap_or(0);
+    let peer_stats = stats.live.as_ref().map(|l| &l.snapshot.peer_stats);
+    let peers_live = peer_stats.map(|p| p.live as usize).unwrap_or(0);
+    let peers_seen = peer_stats.map(|p| p.seen as usize).unwrap_or(0);
+    // `live_seeders` is librqbit's count of connected peers flagged as seeders
+    // (full peers / seeds).
+    let seeders = peer_stats.map(|p| p.live_seeders as usize).unwrap_or(0);
+    // Exercise BEP-11 PEX on public torrents: librqbit advertises ut_pex and
+    // sends every 60s; nothing to configure here, just keep uploads/peers live.
+    let metadata_bytes_total = handle
+        .with_metadata(|m| m.info_bytes.len() as u64)
+        .unwrap_or(0);
+    let metadata_bytes_received = metadata_bytes_total;
+
+    TorrentProgress {
+        id,
+        name: handle.name().unwrap_or_else(|| "Torrent".into()),
+        info_hash: handle.info_hash().as_string(),
+        downloaded_bytes: dl,
+        total_bytes: total,
+        speed_bytes_per_second: speed_bps,
+        upload_speed_bytes_per_second: upload_bps,
+        peers_connected: peers_live,
+        peers_seen,
+        peers_live,
+        seeders,
+        percentage: pct,
+        status: torrent_status_label(&stats, upload_bps),
+        error: stats.error,
+        elapsed_seconds: started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0),
+        metadata_bytes_received,
+        metadata_bytes_total,
+    }
+}
+
+async fn init_session_bounded(
+    dir: PathBuf,
+    opts: SessionOptions,
+    label: &str,
+) -> Result<Arc<Session>, String> {
+    match tokio::time::timeout(SESSION_INIT_TIMEOUT, Session::new_with_opts(dir, opts)).await {
+        Ok(Ok(s)) => Ok(s),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err(format!(
+            "{label} session init timed out after {}s",
+            SESSION_INIT_TIMEOUT.as_secs()
+        )),
+    }
 }
 
 impl TorrentEngine {
@@ -178,6 +301,7 @@ impl TorrentEngine {
             output_dir: Arc::new(RwLock::new(output_dir)),
             dht_dir,
             session: OnceCell::new(),
+            started_at: RwLock::new(HashMap::new()),
         }
     }
 
@@ -193,7 +317,11 @@ impl TorrentEngine {
                 let _ = tokio::fs::create_dir_all(&dir).await;
                 let make_opts = |dht, use_listener: bool, fastresume: bool| {
                     let listen = use_listener.then(|| ListenerOptions {
+                        // TCP + uTP (librqbit-utp is always linked in librqbit 9.1.0).
                         mode: ListenerMode::TcpAndUtp,
+                        // Dual-stack: bind IPv6 and accept IPv4-mapped connections when
+                        // the OS supports it, with IPv4 fallback handled by librqbit.
+                        ipv4_only: false,
                         enable_upnp_port_forwarding: !cfg!(target_os = "android"),
                         ..Default::default()
                     });
@@ -219,6 +347,8 @@ impl TorrentEngine {
                         peer_limit: Some(300),
                         concurrent_init_limit: Some(20),
                         disable_local_service_discovery: cfg!(target_os = "android"),
+                        // Keep IPv6 peer/DHT connectivity enabled (dual-stack IPv4+IPv6).
+                        ipv4_only: false,
                         ..Default::default()
                     }
                 };
@@ -247,9 +377,16 @@ impl TorrentEngine {
                     })
                 };
 
+                // Each attempt is bounded by SESSION_INIT_TIMEOUT so a stalled
+                // listener/DHT/UPnP bootstrap can never block get_session() for 180s.
+                // DHT bootstrap itself runs in librqbit's spawned worker and is non-blocking.
                 if let Some(ref dht_file) = persistent_dht_file {
-                    match Session::new_with_opts(dir.clone(), make_opts(make_dht(true), true, true))
-                        .await
+                    match init_session_bounded(
+                        dir.clone(),
+                        make_opts(make_dht(true), true, true),
+                        "persistent-dht",
+                    )
+                    .await
                     {
                         Ok(s) => {
                             eprintln!(
@@ -266,8 +403,12 @@ impl TorrentEngine {
                     }
                 }
 
-                match Session::new_with_opts(dir.clone(), make_opts(make_dht(false), true, true))
-                    .await
+                match init_session_bounded(
+                    dir.clone(),
+                    make_opts(make_dht(false), true, true),
+                    "primary",
+                )
+                .await
                 {
                     Ok(s) => {
                         eprintln!(
@@ -279,9 +420,10 @@ impl TorrentEngine {
                         eprintln!(
                             "[torrent-engine] primary session init failed ({e1}); trying no-listener fallback"
                         );
-                        match Session::new_with_opts(
+                        match init_session_bounded(
                             dir.clone(),
                             make_opts(make_dht(false), false, true),
+                            "no-listener",
                         )
                         .await
                         {
@@ -295,8 +437,12 @@ impl TorrentEngine {
                                 eprintln!(
                                     "[torrent-engine] no-listener session init failed ({e2}); trying minimal dht=off fallback"
                                 );
-                                match Session::new_with_opts(dir, make_opts(None, false, false))
-                                    .await
+                                match init_session_bounded(
+                                    dir,
+                                    make_opts(None, false, false),
+                                    "minimal",
+                                )
+                                .await
                                 {
                                     Ok(s) => {
                                         eprintln!(
@@ -324,6 +470,19 @@ impl TorrentEngine {
         &self,
         source: &str,
         custom_dir: Option<&str>,
+    ) -> Result<TorrentProgress, TorrentError> {
+        self.add_torrent_to_dir_started(source, custom_dir, None)
+            .await
+    }
+
+    /// Same as `add_torrent_to_dir`, but lets the caller pass the `Instant` when
+    /// the user originally queued the torrent (the pending/INITIALIZING row's start
+    /// time) so elapsed_seconds stays continuous once librqbit returns a handle.
+    pub async fn add_torrent_to_dir_started(
+        &self,
+        source: &str,
+        custom_dir: Option<&str>,
+        started_at: Option<Instant>,
     ) -> Result<TorrentProgress, TorrentError> {
         validate_torrent_source(source)?;
         let session = self.get_session().await?;
@@ -450,103 +609,31 @@ impl TorrentEngine {
             handle.info_hash().as_string()
         );
 
-        let stats = handle.stats();
-        let total = stats.total_bytes;
-        let dl = stats.progress_bytes;
-        let pct = if total > 0 {
-            ((dl as f64 / total as f64) * 100.0).min(100.0)
-        } else {
-            0.0
-        };
-
-        let speed_bps = stats
-            .live
-            .as_ref()
-            .map(|l| (l.download_speed.mbps * 125_000.0) as u64)
-            .unwrap_or(0);
-        let upload_bps = stats
-            .live
-            .as_ref()
-            .map(|l| (l.upload_speed.mbps * 125_000.0) as u64)
-            .unwrap_or(0);
-        let peers = stats
-            .live
-            .as_ref()
-            .map(|l| l.snapshot.peer_stats.live)
-            .unwrap_or(0);
-
-        Ok(TorrentProgress {
-            id: handle.id(),
-            name: handle
-                .name()
-                .unwrap_or_else(|| "Fetching metadata...".into()),
-            info_hash: handle.info_hash().as_string(),
-            downloaded_bytes: dl,
-            total_bytes: total,
-            speed_bytes_per_second: speed_bps,
-            upload_speed_bytes_per_second: upload_bps,
-            peers_connected: peers as usize,
-            percentage: pct,
-            status: if stats.finished {
-                "completed".into()
-            } else {
-                format!("{:?}", stats.state).to_lowercase()
-            },
-            error: stats.error,
-        })
+        let id = handle.id();
+        let start = started_at.unwrap_or_else(Instant::now);
+        self.started_at.write().await.insert(id, start);
+        Ok(build_torrent_progress(id, &handle, Some(start)))
     }
 
     pub async fn list_torrents(&self) -> Result<Vec<TorrentProgress>, TorrentError> {
         let Some(session) = self.session.get() else {
             return Ok(vec![]);
         };
-        let items = session.with_torrents(|torrents| {
-            torrents
-                .map(|(id, handle)| {
-                    let stats = handle.stats();
-                    let total = stats.total_bytes;
-                    let dl = stats.progress_bytes;
-                    let pct = if total > 0 {
-                        ((dl as f64 / total as f64) * 100.0).min(100.0)
-                    } else {
-                        0.0
-                    };
-                    let speed_bps = stats
-                        .live
-                        .as_ref()
-                        .map(|l| (l.download_speed.mbps * 125_000.0) as u64)
-                        .unwrap_or(0);
-                    let upload_bps = stats
-                        .live
-                        .as_ref()
-                        .map(|l| (l.upload_speed.mbps * 125_000.0) as u64)
-                        .unwrap_or(0);
-                    let peers = stats
-                        .live
-                        .as_ref()
-                        .map(|l| l.snapshot.peer_stats.live)
-                        .unwrap_or(0);
-                    TorrentProgress {
-                        id,
-                        name: handle.name().unwrap_or_else(|| "Torrent".into()),
-                        info_hash: handle.info_hash().as_string(),
-                        downloaded_bytes: dl,
-                        total_bytes: total,
-                        speed_bytes_per_second: speed_bps,
-                        upload_speed_bytes_per_second: upload_bps,
-                        peers_connected: peers as usize,
-                        percentage: pct,
-                        status: if stats.finished {
-                            "completed".into()
-                        } else {
-                            format!("{:?}", stats.state).to_lowercase()
-                        },
-                        error: stats.error,
-                    }
-                })
-                .collect()
-        });
-        Ok(items)
+        // Snapshot handles first so we can read the async started_at map outside the
+        // synchronous with_torrents callback.
+        let snapshot: Vec<(usize, Arc<librqbit::ManagedTorrent>)> =
+            session.with_torrents(|torrents| {
+                torrents
+                    .map(|(id, handle)| (id, handle.clone()))
+                    .collect()
+            });
+        let starts = self.started_at.read().await.clone();
+        Ok(snapshot
+            .into_iter()
+            .map(|(id, handle)| {
+                build_torrent_progress(id, handle.as_ref(), starts.get(&id).copied())
+            })
+            .collect())
     }
 
     pub async fn pause_torrent(&self, id: usize) -> Result<(), TorrentError> {
@@ -604,10 +691,14 @@ impl TorrentEngine {
             .session
             .get()
             .ok_or_else(|| TorrentError::Session(format!("torrent {id} not found")))?;
-        session
+        let res = session
             .delete(id.into(), delete_files)
             .await
-            .map_err(|e| TorrentError::Session(e.to_string()))
+            .map_err(|e| TorrentError::Session(e.to_string()));
+        if res.is_ok() {
+            self.started_at.write().await.remove(&id);
+        }
+        res
     }
 
     pub async fn list_torrent_files(
@@ -683,6 +774,20 @@ impl TorrentEngine {
         let peers_seen = peer_stats.map(|p| p.seen as usize).unwrap_or(0);
         let peers_queued = peer_stats.map(|p| p.queued as usize).unwrap_or(0);
         let peers_connecting = peer_stats.map(|p| p.connecting as usize).unwrap_or(0);
+        // Connected peers flagged as seeders (full peers) from librqbit's live snapshot.
+        let seeders = peer_stats.map(|p| p.live_seeders as usize).unwrap_or(0);
+        let elapsed_seconds = self
+            .started_at
+            .read()
+            .await
+            .get(&id)
+            .map(|t| t.elapsed().as_secs())
+            .unwrap_or(0);
+        // Exact metadata size once librqbit has resolved the metainfo; 0/0 otherwise.
+        let metadata_bytes_total = handle
+            .with_metadata(|m| m.info_bytes.len() as u64)
+            .unwrap_or(0);
+        let metadata_bytes_received = metadata_bytes_total;
 
         let only_files = handle.only_files();
         let files = handle
@@ -722,11 +827,7 @@ impl TorrentEngine {
             info_hash: handle.info_hash().as_string(),
             source,
             output_folder: handle.output_folder().to_string_lossy().to_string(),
-            status: if stats.finished {
-                "completed".into()
-            } else {
-                format!("{:?}", stats.state).to_lowercase()
-            },
+            status: torrent_status_label(&stats, upload_bps),
             error: stats.error,
             finished: stats.finished,
             percentage: pct,
@@ -739,9 +840,13 @@ impl TorrentEngine {
             peers_seen,
             peers_queued,
             peers_connecting,
+            seeders,
             file_count: files.len(),
             files,
             trackers,
+            elapsed_seconds,
+            metadata_bytes_received,
+            metadata_bytes_total,
         })
     }
 

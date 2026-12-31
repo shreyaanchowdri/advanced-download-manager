@@ -79,7 +79,7 @@ export const SpeedGraph = memo(function SpeedGraph({
               y1={(height * ratio).toFixed(1)}
               x2={width}
               y2={(height * ratio).toFixed(1)}
-              stroke="#262626"
+              stroke="var(--adm-border, #1E292B)"
               strokeDasharray="3 3"
               strokeWidth="1"
             />
@@ -91,7 +91,7 @@ export const SpeedGraph = memo(function SpeedGraph({
               y1="0"
               x2={(width * ratio).toFixed(1)}
               y2={height}
-              stroke="#262626"
+              stroke="var(--adm-border, #1E292B)"
               strokeDasharray="3 3"
               strokeWidth="1"
             />

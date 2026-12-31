@@ -57,9 +57,15 @@ export interface TorrentProgress {
   speedBytesPerSecond: number;
   uploadSpeedBytesPerSecond?: number;
   peersConnected?: number;
+  peersSeen?: number;
+  peersLive?: number;
+  seeders?: number;
   percentage: number;
   status: string;
   error?: string;
+  elapsedSeconds?: number;
+  metadataBytesReceived?: number;
+  metadataBytesTotal?: number;
 }
 
 export interface TorrentFileInfo {
@@ -89,9 +95,13 @@ export interface TorrentDetails {
   peersSeen: number;
   peersQueued: number;
   peersConnecting: number;
+  seeders?: number;
   fileCount: number;
   files: TorrentFileInfo[];
   trackers: string[];
+  elapsedSeconds?: number;
+  metadataBytesReceived?: number;
+  metadataBytesTotal?: number;
 }
 
 export interface AppSettings {

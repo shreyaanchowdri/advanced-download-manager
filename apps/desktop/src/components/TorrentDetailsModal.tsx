@@ -16,6 +16,16 @@ interface TorrentDetailsModalProps {
   isLight?: boolean;
 }
 
+function formatElapsed(seconds?: number): string {
+  const total = Math.max(0, Math.floor(seconds ?? 0));
+  if (total < 60) return `${total}s`;
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  if (m < 60) return `${m}m ${s}s`;
+  const h = Math.floor(m / 60);
+  return `${h}h ${m % 60}m`;
+}
+
 function getTrackerScheme(url: string): string {
   const idx = url.indexOf('://');
   if (idx <= 0) return 'TRACKER';
@@ -365,6 +375,32 @@ export function TorrentDetailsModal({
                       </div>
                       <div className="mt-1 text-xs font-semibold text-neutral-100">
                         {details.peersLive} live · {details.peersSeen} seen
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-neutral-800 bg-neutral-950/60 p-3">
+                      <div className="text-[10px] uppercase tracking-wider text-neutral-500">
+                        Seeders
+                      </div>
+                      <div className="mt-1 text-xs font-semibold text-neutral-100">
+                        {details.seeders ?? 0}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-neutral-800 bg-neutral-950/60 p-3">
+                      <div className="text-[10px] uppercase tracking-wider text-neutral-500">
+                        Elapsed
+                      </div>
+                      <div className="mt-1 text-xs font-semibold text-neutral-100">
+                        {formatElapsed(details.elapsedSeconds)}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-neutral-800 bg-neutral-950/60 p-3">
+                      <div className="text-[10px] uppercase tracking-wider text-neutral-500">
+                        Metadata
+                      </div>
+                      <div className="mt-1 text-xs font-semibold text-neutral-100">
+                        {(details.metadataBytesTotal ?? 0) > 0
+                          ? `${formatBytes(details.metadataBytesReceived ?? 0)} / ${formatBytes(details.metadataBytesTotal ?? 0)}`
+                          : 'Not received yet'}
                       </div>
                     </div>
                     <div className="rounded-xl border border-neutral-800 bg-neutral-950/60 p-3">

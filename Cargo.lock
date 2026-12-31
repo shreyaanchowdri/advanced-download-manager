@@ -1006,6 +1006,7 @@ dependencies = [
  "md-5",
  "media-engine",
  "ndk-context",
+ "reqwest 0.12.28",
  "rustls-platform-verifier",
  "security",
  "serde",
