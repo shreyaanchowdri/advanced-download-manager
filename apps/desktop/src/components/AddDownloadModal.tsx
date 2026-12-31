@@ -169,7 +169,37 @@ export function AddDownloadModal({
       setBaseName(parsed.base);
       setExt(finalExt);
     }
-    setUsePageTitle(false);
+    // Auto-set usePageTitle when a page title is available and valid
+    const isBareHostname = (s: string | undefined | null) => {
+      if (!s || s.trim().length === 0) return false;
+      const t = s.trim().toLowerCase();
+      if (!t.includes('.') || t.includes('/')) return false;
+      const afterHost = t.replace(/^([^:]+)(:\d+)?$/, '$1');
+      return /^[a-z0-9][a-z0-9.-]*\.[a-z]{2,}$/.test(afterHost);
+    };
+    const pageTitleStr = data.pageTitle || '';
+    const cleanAdmPageTitle = isBareHostname(pageTitleStr) ? '' : pageTitleStr;
+    const resolvedPageTitle =
+      cleanAdmPageTitle && cleanAdmPageTitle !== 'New Tab'
+        ? cleanAdmPageTitle
+        : pageTitleStr;
+    // Strip site suffixes (.html, .htm) and trailing digits/angles
+    const stripSiteSuffix = (title: string): string => {
+      return title
+        .replace(/\.html?$/i, '')
+        .replace(/\d+$/, '')
+        .replace(/[<>]/g, '')
+        .trim();
+    };
+    const sanitizedTitle = stripSiteSuffix(resolvedPageTitle);
+    // Only use page title if it's not a bare hostname, not empty, and has meaningful content
+    if (sanitizedTitle && sanitizedTitle.length > 3 && !isBareHostname(pageTitleStr)) {
+      setUsePageTitle(true);
+      const clean = sanitizeBaseName(sanitizedTitle);
+      if (clean) setBaseName(clean);
+    } else {
+      setUsePageTitle(false);
+    }
     setDestination(data.destination || '');
     setWifiOnly(false);
     const subMap: Record<string, boolean> = {};
@@ -199,8 +229,30 @@ export function AddDownloadModal({
   const toggleUsePageTitle = (checked: boolean) => {
     setUsePageTitle(checked);
     if (checked && data.pageTitle) {
-      const clean = sanitizeBaseName(data.pageTitle);
-      if (clean) setBaseName(clean);
+      const isBareHostname = (s: string) => {
+        if (!s || s.trim().length === 0) return false;
+        const t = s.trim().toLowerCase();
+        if (!t.includes('.') || t.includes('/')) return false;
+        const afterHost = t.replace(/^([^:]+)(:\d+)?$/, '$1');
+        return /^[a-z0-9][a-z0-9.-]*\.[a-z]{2,}$/.test(afterHost);
+      };
+      const cleanAdmPageTitle = isBareHostname(data.pageTitle) ? '' : data.pageTitle;
+      const resolvedPageTitle =
+        cleanAdmPageTitle && cleanAdmPageTitle !== 'New Tab'
+          ? cleanAdmPageTitle
+          : data.pageTitle;
+      const stripSiteSuffix = (title: string): string => {
+        return title
+          .replace(/\.html?$/i, '')
+          .replace(/\d+$/, '')
+          .replace(/[<>]/g, '')
+          .trim();
+      };
+      const sanitizedTitle = stripSiteSuffix(resolvedPageTitle);
+      if (sanitizedTitle && sanitizedTitle.length > 3 && !isBareHostname(resolvedPageTitle)) {
+        const clean = sanitizeBaseName(sanitizedTitle);
+        if (clean) setBaseName(clean);
+      }
     } else if (!checked) {
       if (torrent) {
         setBaseName(deriveTorrentName(data.url, data.filename));

@@ -270,6 +270,16 @@ fn infer_media_type_badge(url: &str, filename: &str) -> String {
     }
 }
 
+/// True if the URL refers to an HLS/DASH stream (contains /m3/, /hls/, master.txt, .m3u8, or .mpd)
+fn is_hls_or_dash_url(url: &str) -> bool {
+    let low = url.to_lowercase();
+    low.contains("/m3/")
+        || low.contains("/hls/")
+        || low.contains("master.txt")
+        || low.contains(".m3u8")
+        || low.contains(".mpd")
+}
+
 fn enrich_download(mut d: DownloadProgress, meta: Option<&DownloadMeta>) -> DownloadProgress {
     if let Some(m) = meta {
         d.media_type = m
@@ -1066,9 +1076,7 @@ async fn pump_download_queue(
             continue;
         }
         active_count += 1;
-        let low = job.url.to_lowercase();
-        let is_stream = low.contains(".m3u8")
-            || low.contains(".mpd")
+        let is_stream = is_hls_or_dash_url(&job.url)
             || m.and_then(|x| x.media_type.as_deref())
                 .is_some_and(|t| t == "HLS" || t == "DASH");
         if is_stream {
@@ -1213,9 +1221,7 @@ async fn queue_download_from_sheet(
         params.destination.trim().to_string()
     };
     let clean_name = normalize_stream_filename(params.filename.trim());
-    let low = params.url.to_lowercase();
-    let is_stream = low.contains(".m3u8")
-        || low.contains(".mpd")
+    let is_stream = is_hls_or_dash_url(&params.url)
         || matches!(params.media_type.as_deref(), Some("HLS") | Some("DASH"));
     let hdrs = params.headers.clone().unwrap_or_default();
 

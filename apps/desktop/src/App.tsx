@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+﻿import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { SpeedGraph } from './components/SpeedGraph';
 import { TorrentDetailsModal } from './components/TorrentDetailsModal';
 import { AddDownloadModal, type AddDownloadSheetData } from './components/AddDownloadModal';
 import { DownloadPropertiesModal } from './components/DownloadPropertiesModal';
+import { PendingTransferModal } from './components/PendingTransferModal';
 import type {
   AppSettings,
   DownloadCategory,
@@ -15,7 +16,7 @@ import type {
   TorrentProgress,
 } from '../../../packages/shared-types';
 
-type WorkspaceView = 'transfers' | 'media' | 'browser' | 'settings';
+type WorkspaceView = 'transfers' | 'media' | 'browser' | 'settings' | 'pair';
 type StatusFilter = 'all' | 'downloading' | 'completed' | 'paused' | 'queued' | 'failed';
 type EngineFilter = 'all' | 'http' | 'torrent';
 type InspectorTab = 'speed' | 'general' | 'controls';
@@ -679,7 +680,7 @@ function computeFoldersFromOffer(files: { relativePath: string }[], emptyDirs: s
 }
 
 function formatEta(sec?: number): string {
-  if (sec === undefined || sec === null || !Number.isFinite(sec) || sec < 0) return '∞';
+  if (sec === undefined || sec === null || !Number.isFinite(sec) || sec < 0) return 'âˆž';
   if (sec < 60) return `${sec}s`;
   const m = Math.floor(sec / 60);
   const s = sec % 60;
@@ -827,6 +828,7 @@ export default function App() {
   const folderPickPurposeRef = useRef<'download' | 'transfer'>('download');
   const sendFileInputRef = useRef<HTMLInputElement | null>(null);
   const sendFolderInputRef = useRef<HTMLInputElement | null>(null);
+  const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
   const [sendingLocalFiles, setSendingLocalFiles] = useState(false);
   // Device Transfer (Phone <-> PC) state
   const [transferDestination, setTransferDestination] = useState('');
@@ -842,6 +844,12 @@ export default function App() {
   const [receiveDestinationDraft, setReceiveDestinationDraft] = useState('');
   const [transferPicking, setTransferPicking] = useState(false);
   const [receiveAccepting, setReceiveAccepting] = useState(false);
+  const [pendingTransfer, setPendingTransfer] = useState<{
+    sessionId: string | null;
+    senderName: string;
+    fileCount: number;
+    totalSize: string;
+  } | null>(null);
   const transferCancelRef = useRef<{ sessionId: string | null; cancelled: boolean }>({
     sessionId: null,
     cancelled: false,
@@ -1020,6 +1028,23 @@ export default function App() {
     invoke<typeof handoffStatus>('get_handoff_status').then(setHandoffStatus).catch(() => {});
   }, [view]);
 
+  // Refresh LAN IPs when Receive toggles ON or Settings/Transfer opens
+  useEffect(() => {
+    if (!isTauri) return;
+    const refreshLocalIps = async () => {
+      try {
+        const status = await invoke<typeof handoffStatus>('get_handoff_status');
+        setHandoffStatus(status);
+      } catch (err) {
+        setErrorMsg(String(err));
+      }
+    };
+    // Run on view change to settings or transfers
+    if (view === 'settings' || view === 'transfers') {
+      refreshLocalIps();
+    }
+  }, [view, isTauri]);
+
   const resolvedTheme = themeMode === 'system' ? (systemPrefersLight ? 'light' : 'dark') : themeMode;
 
   useEffect(() => {
@@ -1031,7 +1056,6 @@ export default function App() {
     }
   }, [resolvedTheme, themeMode]);
 
-  const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
   const lastTorrentSigRef = useRef('');
 
   // Keep the dedicated transfer destination in sync with saved settings / receiver status.
@@ -1317,6 +1341,12 @@ export default function App() {
       setReceiveOffers((prev) => [offer, ...prev.filter((o) => o.sessionId !== offer.sessionId)]);
       setReceiveDestinationDraft((prev) => prev || offer.receiverDefaultDestination || '');
       showToast(`Incoming transfer from ${offer.senderName || 'another device'}`);
+      setPendingTransfer({
+        sessionId: offer.sessionId,
+        senderName: offer.senderName || 'Unknown',
+        fileCount: offer.files.length,
+        totalSize: offer.totalBytes > 0 ? formatBytes(offer.totalBytes) : 'Unknown',
+      });
     });
 
     const unlistenReceiveProgress = listen<TransferUiProgress>('transfer-receive-progress', (event) => {
@@ -1462,22 +1492,42 @@ export default function App() {
     };
   }, [isTauri, privateMode]);
 
+  // Normalize an HTTP/stream URL for dedup: lowercase, strip query/fragment,
+  // remove /m3/, /hls/, master.txt prefixes, and extract the essential path.
+  function normalizeHttpUrl(url: string): string {
+    let u = url.toLowerCase().split('?')[0].split('#')[0];
+    // Strip /m3/, /hls/, master.txt prefixes and .m3u8/.mpd extensions
+    u = u.replace(/^\/m3\//, '/').replace(/^\/hls\//, '/').replace(/master\.txt/, '');
+    u = u.replace(/\.m3u8$/i, '').replace(/\.mpd$/i, '');
+    // Remove trailing slashes and collapse multiple
+    u = u.replace(/\/+$/, '').replace(/\/+/g, '/');
+    return u;
+  }
+
   const unifiedTransfers = useMemo<UnifiedTransfer[]>(() => {
-    const httpItems: UnifiedTransfer[] = downloads.map((d) => ({
-      key: `http:${d.id}`,
-      kind: 'http',
-      name: d.filename,
-      status: d.status,
-      downloadedBytes: d.downloadedBytes,
-      totalBytes: d.totalBytes,
-      speedBytesPerSecond: d.speedBytesPerSecond || 0,
-      percentage: d.percentage ?? 0,
-      etaSeconds: d.etaSeconds,
-      category: d.category,
-      meta: `${d.connections} conn`,
-      error: d.error,
-      raw: d,
-    }));
+    const seen = new Set<string>();
+    const httpItems: UnifiedTransfer[] = downloads.map((d) => {
+      const normUrl = normalizeHttpUrl(d.url);
+      // Dedup by normalized URL: skip if we've already seen this normalized URL
+      if (seen.has(normUrl)) return null;
+      seen.add(normUrl);
+      return {
+        key: `http:${d.id}`,
+        kind: 'http',
+        name: d.filename,
+        status: d.status,
+        downloadedBytes: d.downloadedBytes,
+        totalBytes: d.totalBytes,
+        speedBytesPerSecond: d.speedBytesPerSecond || 0,
+        percentage: d.percentage ?? 0,
+        etaSeconds: d.etaSeconds,
+        category: d.category,
+        meta: `${d.connections} conn`,
+        error: d.error,
+        raw: d,
+      };
+    })
+    .filter(Boolean) as UnifiedTransfer[];
 
     const torrentItems: UnifiedTransfer[] = [...pendingTorrents, ...torrents].map((t) => {
       const remaining =
@@ -1527,9 +1577,9 @@ export default function App() {
             }
           }
           if ((t.uploadSpeedBytesPerSecond ?? 0) > 0 && norm !== 'paused') {
-            parts.push(`↑ ${formatBytes(t.uploadSpeedBytesPerSecond ?? 0)}/s`);
+            parts.push(`â†‘ ${formatBytes(t.uploadSpeedBytesPerSecond ?? 0)}/s`);
           }
-          return parts.join(' • ');
+          return parts.join(' â€¢ ');
         })(),
         error: t.error,
         raw: t,
@@ -1802,7 +1852,7 @@ export default function App() {
     const host = pcTargetHost.trim();
     const token = pcTargetToken.trim();
     if (!host || !token) {
-      showToast('Set Paired PC IP and token in Settings → Device Transfer first');
+      showToast('Set Paired PC IP and token in Settings â†’ Device Transfer first');
       return;
     }
     if (!isTauri || sendingKey) return;
@@ -1953,7 +2003,7 @@ export default function App() {
     }
     if (!isTauri || sendingLocalFiles) return;
     if (!transferPing || !transferPing.online || !transferPing.authorized) {
-      showToast('Target device is not reachable — check IP and pairing code');
+      showToast('Target device is not reachable â€” check IP and pairing code');
       return;
     }
     // Before-send check: show paired target device info and transfer details
@@ -1969,13 +2019,13 @@ export default function App() {
     const hasMoreFiles = preview.files.length > 8 ? `\n... + ${preview.files.length - 8} more` : '';
     const transferType = preview.source === 'native' ? 'Native Pick' : 'Web Files';
     const ok = window.confirm(
-      `Device Transfer — Send ${filesCount} file${filesCount !== 1 ? 's' : ''} (${modeLabel})\n\n` +
+      `Device Transfer â€” Send ${filesCount} file${filesCount !== 1 ? 's' : ''} (${modeLabel})\n\n` +
         `Target: ${(handoffStatus?.deviceName || '').trim() || (isAndroid ? 'Android Device' : 'ADM Device')}\n` +
         `IP: ${transferPing.online ? 'Connected' : 'Offline'} (port 47832)\n` +
         `Total size: ${totalSize}\n` +
         `Transfer type: ${transferType}\n\n` +
         `Files:\n${fileListItems}${hasMoreFiles}\n\n` +
-        `Health check: probing port 47832 on ${host} …\n\n` +
+        `Health check: probing port 47832 on ${host} â€¦\n\n` +
         `This will stream raw binary over Wi-Fi. Continue?`
     );
     if (!ok) {
@@ -2710,7 +2760,7 @@ export default function App() {
     };
     if (cleaned.proxyUrl && !/^(https?|socks5h?):\/\//i.test(cleaned.proxyUrl)) {
       setErrorMsg('Proxy URL must start with http://, https://, socks5://, or socks5h://');
-      showToast('Invalid proxy URL — settings not saved');
+      showToast('Invalid proxy URL â€” settings not saved');
       return;
     }
     setSettings(cleaned);
@@ -2834,7 +2884,7 @@ export default function App() {
     if (!q) return;
     const found = (window as unknown as { find?: (q: string) => boolean }).find?.(q);
     if (!found) {
-      showToast('Embedded WebView content is isolated — use Open in external browser for full-page Find');
+      showToast('Embedded WebView content is isolated â€” use Open in external browser for full-page Find');
     }
   }
 
@@ -2843,6 +2893,43 @@ export default function App() {
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#0B0F10] pt-[env(safe-area-inset-top)] text-neutral-100 select-none md:pt-0">
+      <PendingTransferModal
+        show={pendingTransfer !== null}
+        sessionId={pendingTransfer?.sessionId ?? null}
+        senderName={pendingTransfer?.senderName ?? ''}
+        fileCount={pendingTransfer?.fileCount ?? 0}
+        totalSize={pendingTransfer?.totalSize ?? ''}
+        onAccept={async () => {
+          if (!isTauri) return;
+          setReceiveAccepting(true);
+          try {
+            await invoke('respond_transfer_offer', {
+              sessionId: pendingTransfer?.sessionId,
+              accept: true,
+              destination: undefined,
+            });
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : String(err));
+          } finally {
+            setReceiveAccepting(false);
+          }
+        }}
+        onDecline={async () => {
+          if (!isTauri) return;
+          setReceiveAccepting(true);
+          try {
+            await invoke('respond_transfer_offer', {
+              sessionId: pendingTransfer?.sessionId,
+              accept: false,
+              destination: null,
+            });
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : String(err));
+          } finally {
+            setReceiveAccepting(false);
+          }
+        }}
+      />
       {/* Top Toolbar (Desktop) / Clean Header (Mobile) */}
       <header className="flex shrink-0 items-center justify-between gap-2 border-b border-[#1E292B] bg-[#12181A] px-3 py-2 md:px-4">
         <div className="flex min-w-0 items-center gap-2.5">
@@ -2989,12 +3076,12 @@ export default function App() {
             {themeMode === 'system' ? 'System' : themeMode === 'light' ? 'Light' : 'Dark'}
           </button>
           <div className="flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-semibold text-emerald-400 tabular-nums">
-            ↓ {formatBytes(totalSpeed)}/s
+            â†“ {formatBytes(totalSpeed)}/s
           </div>
         </div>
       </header>
 
-      {/* Quick Add URL / Magnet / .torrent bar — Transfers screen only */}
+      {/* Quick Add URL / Magnet / .torrent bar â€” Transfers screen only */}
       {view === 'transfers' && (
         <form
           onSubmit={handleAddDownload}
@@ -3424,7 +3511,7 @@ export default function App() {
                                       ? `${formatBytes(metaRx)} / ${formatBytes(metaTotal)}`
                                       : isCheckingInit
                                         ? 'Checking files'
-                                        : `Waiting for peers${elapsed > 0 ? ` • ${elapsed}s` : '…'}`
+                                        : `Waiting for peers${elapsed > 0 ? ` â€¢ ${elapsed}s` : 'â€¦'}`
                                     : norm === 'completed'
                                       ? item.status === 'seeding'
                                         ? 'Seeding'
@@ -3436,7 +3523,7 @@ export default function App() {
                                           : item.etaSeconds !== undefined
                                             ? `ETA ${formatEta(item.etaSeconds)}`
                                             : norm === 'downloading'
-                                              ? 'ETA —'
+                                              ? 'ETA â€”'
                                               : ''}
                                 </div>
                               </div>
@@ -3477,7 +3564,7 @@ export default function App() {
                           </div>
                         )}
 
-                        {/* Slim progress bar — indeterminate while a torrent is initializing */}
+                        {/* Slim progress bar â€” indeterminate while a torrent is initializing */}
                         <div className="mt-2.5 flex items-center gap-2">
                           {isInit ? (
                             <>
@@ -3486,7 +3573,7 @@ export default function App() {
                               </div>
                               <span className="flex items-center gap-1 text-[10px] font-medium text-emerald-300 tabular-nums">
                                 <span className="adm-pulse-dot h-1.5 w-1.5 rounded-full bg-emerald-400" />
-                                {metaTotal > 0 ? `${pct.toFixed(0)}%` : isCheckingInit ? 'Checking…' : `${elapsed}s`}
+                                {metaTotal > 0 ? `${pct.toFixed(0)}%` : isCheckingInit ? 'Checkingâ€¦' : `${elapsed}s`}
                               </span>
                             </>
                           ) : (
@@ -3640,7 +3727,7 @@ export default function App() {
                                   className="flex min-h-[36px] items-center gap-1 rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1 text-[11px] text-sky-300 disabled:opacity-40 active:bg-[#1E292B]"
                                   title="Send to paired PC"
                                 >
-                                  <Icon name="send" className="h-3 w-3" /> {sendingKey === item.key ? 'Sending…' : 'Send'}
+                                  <Icon name="send" className="h-3 w-3" /> {sendingKey === item.key ? 'Sendingâ€¦' : 'Send'}
                                 </button>
                               )}
                               <button
@@ -3835,7 +3922,7 @@ export default function App() {
                               </div>
                               <span className="w-9 text-right text-[11px] text-slate-400 tabular-nums">
                                 {isInit && (item.raw.metadataBytesTotal ?? 0) === 0
-                                  ? '…'
+                                  ? 'â€¦'
                                   : `${pct.toFixed(0)}%`}
                               </span>
                             </div>
@@ -3855,7 +3942,7 @@ export default function App() {
                           </td>
                           <td className="px-2 py-2 font-medium text-emerald-400 tabular-nums">
                             {isInit
-                              ? '—'
+                              ? 'â€”'
                               : norm === 'completed' || item.speedBytesPerSecond <= 0
                                 ? '0 B/s'
                                 : `${formatBytes(item.speedBytesPerSecond)}/s`}
@@ -3863,7 +3950,7 @@ export default function App() {
                           <td className="px-2 py-2 text-slate-400 tabular-nums">
                             {isInit
                               ? (item.raw.metadataBytesTotal ?? 0) > 0
-                                ? `${formatBytes(item.raw.metadataBytesReceived ?? 0)} / ${formatBytes(item.raw.metadataBytesTotal ?? 0)} · ${pct.toFixed(0)}%`
+                                ? `${formatBytes(item.raw.metadataBytesReceived ?? 0)} / ${formatBytes(item.raw.metadataBytesTotal ?? 0)} Â· ${pct.toFixed(0)}%`
                                 : 'Initializing'
                               : norm === 'completed'
                                 ? 'Completed'
@@ -3871,7 +3958,7 @@ export default function App() {
                                   ? 'Paused'
                                   : item.etaSeconds !== undefined
                                     ? formatEta(item.etaSeconds)
-                                    : '—'}
+                                    : 'â€”'}
                           </td>
                           <td
                             className="px-2 py-2 text-right"
@@ -3917,7 +4004,7 @@ export default function App() {
                                   className="rounded-md border border-sky-500/30 px-1.5 py-0.5 text-[11px] text-sky-300 hover:bg-sky-500/10 disabled:opacity-40"
                                   title="Send to paired PC"
                                 >
-                                  {sendingKey === item.key ? 'Sending…' : 'Send'}
+                                  {sendingKey === item.key ? 'Sendingâ€¦' : 'Send'}
                                 </button>
                               )}
                               <button
@@ -4005,7 +4092,7 @@ export default function App() {
                   onClick={() => setInspectorOpen((v) => !v)}
                   className="text-[11px] text-neutral-400 hover:text-neutral-200"
                 >
-                  {inspectorOpen ? '▾ Minimize' : '▴ Expand'}
+                  {inspectorOpen ? 'â–¾ Minimize' : 'â–´ Expand'}
                 </button>
               </div>
 
@@ -4049,7 +4136,7 @@ export default function App() {
                           </div>
                           <div className="mt-0.5 break-all font-mono text-[11px] text-neutral-300">
                             {selectedTransfer.kind === 'http'
-                              ? `${selectedTransfer.raw.url} → ${selectedTransfer.raw.destination}`
+                              ? `${selectedTransfer.raw.url} â†’ ${selectedTransfer.raw.destination}`
                               : selectedTransfer.raw.infoHash}
                           </div>
                           {selectedTransfer.error && (
@@ -4156,7 +4243,7 @@ export default function App() {
                   disabled={mediaBusy || !mediaUrl.trim()}
                   className="flex min-h-[42px] shrink-0 items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-400 disabled:opacity-50"
                 >
-                  {mediaBusy ? 'Analyzing…' : 'Analyze Stream'}
+                  {mediaBusy ? 'Analyzingâ€¦' : 'Analyze Stream'}
                 </button>
               </form>
 
@@ -4187,7 +4274,7 @@ export default function App() {
                     <span>{mediaAnalysis.qualities.length} quality option(s)</span>
                     <span>{mediaAnalysis.segmentsCount} segments</span>
                     {mediaAnalysis.durationSecs ? <span>{formatEta(Math.round(mediaAnalysis.durationSecs))} duration</span> : null}
-                    {mediaAnalysis.estimatedSizeBytes ? <span>≈ {formatBytes(mediaAnalysis.estimatedSizeBytes)}</span> : null}
+                    {mediaAnalysis.estimatedSizeBytes ? <span>â‰ˆ {formatBytes(mediaAnalysis.estimatedSizeBytes)}</span> : null}
                   </div>
 
                   {mediaAnalysis.protection.status === 'drm_protected_media' && (
@@ -4248,7 +4335,7 @@ export default function App() {
                       className="flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-5 py-2 text-sm font-semibold text-white hover:bg-emerald-400 disabled:opacity-40"
                     >
                       <Icon name="download" className="h-4 w-4" />
-                      {mediaBusy ? 'Starting…' : 'Download Stream'}
+                      {mediaBusy ? 'Startingâ€¦' : 'Download Stream'}
                     </button>
                   </div>
                 </div>
@@ -4280,7 +4367,7 @@ export default function App() {
                     }`}
                     title="Manage Tabs"
                   >
-                    {privateMode ? '🕵' : tabs.length}
+                    {privateMode ? 'ðŸ•µ' : tabs.length}
                   </button>
                   <div
                     className={`flex min-w-0 flex-1 items-center gap-1.5 rounded-lg px-2.5 py-1 focus-within:ring-1 focus-within:ring-emerald-500 ${
@@ -4353,7 +4440,7 @@ export default function App() {
                     }`}
                     title="Captured Videos, Subtitles, Audio & Files"
                   >
-                    <span>⬇</span>
+                    <span>â¬‡</span>
                     <span>{scannedLinks.length}</span>
                   </button>
                   <button
@@ -4366,7 +4453,7 @@ export default function App() {
                     title="Browser Menu"
                     aria-label="Browser menu"
                   >
-                    ⋮
+                    â‹®
                   </button>
                 </form>
                 <div className="mt-1 h-[2px] w-full overflow-hidden rounded-full bg-neutral-800">
@@ -4405,7 +4492,7 @@ export default function App() {
                     onClick={() => setShowFindInPage(false)}
                     className="text-neutral-400 hover:text-neutral-100"
                   >
-                    ✕
+                    âœ•
                   </button>
                 </div>
               )}
@@ -4470,7 +4557,7 @@ export default function App() {
                           className="ml-1 text-neutral-500 hover:text-rose-400"
                           title="Close Tab"
                         >
-                          ×
+                          Ã—
                         </button>
                       </div>
                     );
@@ -4478,7 +4565,7 @@ export default function App() {
                 </div>
               )}
 
-              {/* Right-Side Slide-Over Browser Drawer (⋮) */}
+              {/* Right-Side Slide-Over Browser Drawer (â‹®) */}
               {showBrowserMenu && (
                 <div
                   className="fixed inset-0 z-50 flex justify-end bg-black/60 backdrop-blur-sm"
@@ -4857,7 +4944,7 @@ export default function App() {
                             }`}
                           >
                             <span className="flex items-center gap-2"><Icon name="shield" className="h-3.5 w-3.5" /> Block Ads</span>
-                            <span className="tabular-nums">{shieldsEnabled ? `ON · ${shieldsBlocked.toLocaleString()} blocked` : 'OFF'}</span>
+                            <span className="tabular-nums">{shieldsEnabled ? `ON Â· ${shieldsBlocked.toLocaleString()} blocked` : 'OFF'}</span>
                           </button>
                           {browserUrl && (
                             <button
@@ -5138,7 +5225,7 @@ export default function App() {
                               }
                             }}
                             className="ml-2 text-neutral-500 hover:text-rose-400"
-                          >✕</button>
+                          >âœ•</button>
                         )}
                       </div>
                     ))}
@@ -5146,7 +5233,7 @@ export default function App() {
                 </div>
               )}
 
-              {/* ⬇ Smart Capture Picker Drawer (Categorized, Recommended Video, Subtitle Languages) */}
+              {/* â¬‡ Smart Capture Picker Drawer (Categorized, Recommended Video, Subtitle Languages) */}
               {showCapturedDrawer && (() => {
                 const filteredByPref = scannedLinks.filter((l) => {
                   if (['directvideo', 'hls', 'dash'].includes(l.kind)) return captureEnabledTypes.video;
@@ -5460,7 +5547,7 @@ export default function App() {
                       aria-label="Go"
                     >
                       {scanning ? (
-                        <span className="adm-pulse-dot text-xs">…</span>
+                        <span className="adm-pulse-dot text-xs">â€¦</span>
                       ) : (
                         <Icon name="arrowRight" className="h-4 w-4" />
                       )}
@@ -5585,7 +5672,7 @@ export default function App() {
                   </div>
                   {browseResult.links.length === 0 ? (
                     <div className="py-8 text-center text-xs text-neutral-400">
-                      No links found on this page. Check the ⬇ {scannedLinks.length} button above for captured media.
+                      No links found on this page. Check the â¬‡ {scannedLinks.length} button above for captured media.
                     </div>
                   ) : (
                     <div className="space-y-1.5">
@@ -5697,7 +5784,7 @@ export default function App() {
                   </div>
                   <div>
                     <label className="text-[11px] font-medium uppercase tracking-wide text-neutral-500">
-                      Segments (1–32)
+                      Segments (1â€“32)
                     </label>
                     <input
                       type="number"
@@ -5737,7 +5824,7 @@ export default function App() {
                   <p className="mt-1 text-[11px] text-neutral-500 tabular-nums">
                     {Number(settings.globalSpeedLimitBps) > 0
                       ? `Cap: ${formatBytes(Number(settings.globalSpeedLimitBps))}/s`
-                      : 'Unlimited — uses full available bandwidth'}
+                      : 'Unlimited â€” uses full available bandwidth'}
                   </p>
                 </div>
                 <div>
@@ -5764,7 +5851,7 @@ export default function App() {
                           setSettings(nextSettings);
                           try {
                             if (isTauri) await invoke('save_settings', { settings: nextSettings });
-                            showToast(`Speed preset: ${label} (${conns} segments) — saved`);
+                            showToast(`Speed preset: ${label} (${conns} segments) â€” saved`);
                           } catch (e) {
                             setErrorMsg(String(e));
                             showToast('Could not save speed preset');
@@ -6087,15 +6174,15 @@ export default function App() {
                         if (reachable) {
                           dotCls = 'bg-emerald-500';
                           textCls = 'text-emerald-300';
-                          label = `Online • ${transferPing?.deviceName || pcTargetName.trim() || host}`;
+                          label = `Online â€¢ ${transferPing?.deviceName || pcTargetName.trim() || host}`;
                         } else if (transferPingBusy && !transferPing) {
                           dotCls = 'bg-amber-400';
                           textCls = 'text-amber-300';
-                          label = 'Checking…';
+                          label = 'Checkingâ€¦';
                         } else if (transferPing?.online && !transferPing.authorized) {
                           dotCls = 'bg-amber-400';
                           textCls = 'text-amber-300';
-                          label = 'Reachable — pairing code mismatch';
+                          label = 'Reachable â€” pairing code mismatch';
                         } else {
                           dotCls = 'bg-rose-500';
                           textCls = 'text-rose-300';
@@ -6161,7 +6248,7 @@ export default function App() {
                       onClick={() => void handlePickTransferFiles()}
                       className="flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs font-semibold text-sky-300 hover:bg-sky-500/20 disabled:opacity-50 active:scale-95"
                     >
-                      <Icon name="file" className="h-3.5 w-3.5" /> {transferPicking ? 'Choosing…' : 'Choose Files'}
+                      <Icon name="file" className="h-3.5 w-3.5" /> {transferPicking ? 'Choosingâ€¦' : 'Choose Files'}
                     </button>
                     <button
                       type="button"
@@ -6210,9 +6297,9 @@ export default function App() {
                         <span className="text-[11px] text-neutral-300">
                           {sendPreview.files.length} item{sendPreview.files.length === 1 ? '' : 's'}
                         </span>
-                        <span className="text-[11px] text-neutral-300">• {formatBytes(sendPreview.totalBytes)}</span>
+                        <span className="text-[11px] text-neutral-300">â€¢ {formatBytes(sendPreview.totalBytes)}</span>
                         {sendPreview.rootName && (
-                          <span className="truncate text-[11px] text-neutral-500">• {sendPreview.rootName}</span>
+                          <span className="truncate text-[11px] text-neutral-500">â€¢ {sendPreview.rootName}</span>
                         )}
                       </div>
                       <details className="group rounded-lg border border-[#1E292B] bg-[#0B0F10] px-2.5 py-2">
@@ -6241,7 +6328,7 @@ export default function App() {
                           onClick={() => void handleConfirmSend()}
                           className="flex min-h-[38px] flex-1 items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-40 active:scale-95"
                         >
-                          <Icon name="send" className="h-3.5 w-3.5" /> {sendingLocalFiles ? 'Sending…' : 'Send'}
+                          <Icon name="send" className="h-3.5 w-3.5" /> {sendingLocalFiles ? 'Sendingâ€¦' : 'Send'}
                         </button>
                         <button
                           type="button"
@@ -6286,7 +6373,7 @@ export default function App() {
                       </div>
                       {sendProgress.status === 'waiting' && (
                         <div className="text-[11px] text-neutral-400">
-                          Waiting for {sendProgress.peerName || 'the other device'} to accept…
+                          Waiting for {sendProgress.peerName || 'the other device'} to acceptâ€¦
                         </div>
                       )}
                       {(sendProgress.status === 'transferring' || sendProgress.status === 'completed') && (
@@ -6316,7 +6403,7 @@ export default function App() {
                               {sendProgress.totalBytes > 0
                                 ? Math.round((sendProgress.bytesDone / sendProgress.totalBytes) * 100)
                                 : 0}
-                              % • {formatBytes(sendProgress.bytesDone)} / {formatBytes(sendProgress.totalBytes)}
+                              % â€¢ {formatBytes(sendProgress.bytesDone)} / {formatBytes(sendProgress.totalBytes)}
                             </span>
                             <span>{formatSpeedBps(sendProgress.speedBps)}</span>
                           </div>
@@ -6380,7 +6467,7 @@ export default function App() {
                         </span>
                       </div>
                       {receiveProgress.status === 'importing' && (
-                        <div className="text-[11px] text-neutral-400">Saving files to the selected folder…</div>
+                        <div className="text-[11px] text-neutral-400">Saving files to the selected folderâ€¦</div>
                       )}
                       {(receiveProgress.status === 'transferring' || receiveProgress.status === 'importing' || receiveProgress.status === 'completed') && (
                         <>
@@ -6409,7 +6496,7 @@ export default function App() {
                               {receiveProgress.totalBytes > 0
                                 ? Math.round((receiveProgress.bytesDone / receiveProgress.totalBytes) * 100)
                                 : 0}
-                              % • {formatBytes(receiveProgress.bytesDone)} / {formatBytes(receiveProgress.totalBytes)}
+                              % â€¢ {formatBytes(receiveProgress.bytesDone)} / {formatBytes(receiveProgress.totalBytes)}
                             </span>
                             <span>{formatSpeedBps(receiveProgress.speedBps)}</span>
                           </div>
@@ -6453,7 +6540,7 @@ export default function App() {
               <SettingsCard icon="info" title="About Advanced DM" subtitle="Version, engine, and diagnostics">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="text-[11px] text-neutral-400">
-                    v0.1.0 • {isAndroid ? 'Android' : 'Desktop'} • HTTP Range + HLS/DASH + librqbit 9.1.0
+                    v0.1.0 â€¢ {isAndroid ? 'Android' : 'Desktop'} â€¢ HTTP Range + HLS/DASH + librqbit 9.1.0
                   </div>
                   <button
                     type="button"
@@ -6494,7 +6581,7 @@ export default function App() {
                   onClick={handleResetDefaults}
                   className="flex min-h-[42px] items-center gap-1.5 rounded-xl border border-[#1E292B] bg-[#0B0F10] px-4 py-2 text-sm text-neutral-300 hover:bg-[#1E292B] disabled:opacity-50"
                 >
-                  <Icon name="retry" className="h-4 w-4" /> {resettingSettings ? 'Resetting…' : 'Reset Defaults'}
+                  <Icon name="retry" className="h-4 w-4" /> {resettingSettings ? 'Resettingâ€¦' : 'Reset Defaults'}
                 </button>
                 {savedNotice && (
                   <span className="flex items-center gap-1 text-sm font-medium text-emerald-400">
@@ -6708,7 +6795,7 @@ export default function App() {
                 onClick={() => setShowCategoryDrawer(false)}
                 className="rounded px-2 py-0.5 text-sm text-neutral-400 hover:bg-neutral-800"
               >
-                ×
+                Ã—
               </button>
             </div>
             <div className="mb-1.5 text-[10px] font-bold tracking-wider text-neutral-500 uppercase">
@@ -6717,13 +6804,13 @@ export default function App() {
             <div className="flex flex-col gap-1">
               {(
                 [
-                  ['Everything', 'all', 'all', '▦'],
-                  ['Torrents', 'all', 'torrent', '🧲'],
-                  ['Videos', 'video', 'all', '🎬'],
-                  ['Music / Audio', 'audio', 'all', '🎵'],
-                  ['Compressed', 'archives', 'all', '📦'],
-                  ['Documents', 'documents', 'all', '📄'],
-                  ['Others', 'other', 'all', '📁'],
+                  ['Everything', 'all', 'all', 'â–¦'],
+                  ['Torrents', 'all', 'torrent', 'ðŸ§²'],
+                  ['Videos', 'video', 'all', 'ðŸŽ¬'],
+                  ['Music / Audio', 'audio', 'all', 'ðŸŽµ'],
+                  ['Compressed', 'archives', 'all', 'ðŸ“¦'],
+                  ['Documents', 'documents', 'all', 'ðŸ“„'],
+                  ['Others', 'other', 'all', 'ðŸ“'],
                 ] as const
               ).map(([label, cat, eng, icon]) => {
                 const active = categoryFilter === cat && engineFilter === eng;
@@ -6858,7 +6945,7 @@ export default function App() {
                           <div className="flex items-center justify-between">
                             <span className="font-medium text-neutral-100">{q.label}</span>
                             {qpSelectedQualityIdx === idx && (
-                              <span className="text-emerald-400">✓</span>
+                              <span className="text-emerald-400">âœ“</span>
                             )}
                           </div>
                           <div className="mt-0.5 flex flex-wrap gap-1.5 text-[10px] text-neutral-400">
@@ -6914,7 +7001,7 @@ export default function App() {
                                 onChange={() => setQpSelectedAudioIdx(idx)}
                                 className="accent-emerald-500"
                               />
-                              <span className="text-xs text-neutral-200 truncate">{a.name} — {a.language}</span>
+                              <span className="text-xs text-neutral-200 truncate">{a.name} â€” {a.language}</span>
                             </label>
                           ))}
                         </div>
@@ -6946,7 +7033,7 @@ export default function App() {
                                 }
                                 className="accent-amber-500"
                               />
-                              <span className="text-xs text-neutral-200 truncate">{s.name} — {s.language}</span>
+                              <span className="text-xs text-neutral-200 truncate">{s.name} â€” {s.language}</span>
                             </label>
                           ))}
                         </div>
@@ -7147,7 +7234,7 @@ export default function App() {
                     onClick={() => setShowFiltersModal(false)}
                     className="rounded px-2 py-0.5 text-sm text-neutral-400 hover:bg-neutral-800"
                   >
-                    ×
+                    Ã—
                   </button>
                 </div>
               </div>
