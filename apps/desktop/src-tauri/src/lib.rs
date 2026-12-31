@@ -245,6 +245,10 @@ fn save_download_meta(data_dir: &Path, map: &HashMap<String, DownloadMeta>) {
 fn infer_media_type_badge(url: &str, filename: &str) -> String {
     let low_u = url.to_lowercase();
     let low_f = filename.to_lowercase();
+    // Route to HLS/DASH engine if URL contains /m3/, /hls/, or master.txt
+    if low_u.contains("/m3/") || low_u.contains("/hls/") || low_u.contains("master.txt") {
+        return "HLS".into();
+    }
     if low_u.contains(".m3u8") {
         return "HLS".into();
     }
@@ -1172,12 +1176,19 @@ struct SheetDownloadParams {
     destination: String,
     start_immediately: bool,
     wifi_only: bool,
+    #[serde(default)]
     source_page: Option<String>,
+    #[serde(default)]
     headers: Option<HashMap<String, String>>,
+    #[serde(default)]
     media_type: Option<String>,
+    #[serde(default)]
     duration_secs: Option<f64>,
+    #[serde(default)]
     resolution: Option<String>,
+    #[serde(default)]
     parts_total: Option<usize>,
+    #[serde(default)]
     can_resume: Option<bool>,
     #[serde(default)]
     subtitles: Vec<SheetSubtitleInput>,
@@ -1961,6 +1972,19 @@ fn lan_ip_preference(ip: &std::net::IpAddr) -> u8 {
         }
         std::net::IpAddr::V6(_) => 20,
     }
+}
+
+/// Normalize a captured media URL for deduplication.
+/// - Lowercase the entire URL
+/// - Remove query string (everything after `?`)
+/// - Remove fragment (everything after `#`)
+/// - This ensures the same HLS stream captured with different session IDs/timestamps
+///   is treated as the same entry.
+fn normalize_url(url: &str) -> String {
+    let lower = url.to_lowercase();
+    let without_query = lower.splitn(2, '?').next().unwrap_or(&lower).to_string();
+    let without_fragment = without_query.splitn(2, '#').next().unwrap_or(&without_query).to_string();
+    without_fragment
 }
 
 /// Interfaces that are virtual / offline / cellular and must never be advertised
@@ -6510,7 +6534,8 @@ async fn push_captured_item(
 ) {
     let (inserted, total) = {
         let mut guard = captured_items.lock().await;
-        if let Some(existing) = guard.iter_mut().find(|x| x.url == item.url) {
+        let norm_item = normalize_url(&item.url);
+        if let Some(existing) = guard.iter_mut().find(|x| normalize_url(&x.url) == norm_item) {
             if !item.headers.is_empty() && existing.headers.is_empty() {
                 existing.headers = item.headers.clone();
             }

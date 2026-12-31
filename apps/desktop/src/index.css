@@ -28,14 +28,19 @@ body,
   height: 100%;
 }
 
+/* Force system font fallback stack on html/body — applies globally but can be
+   overridden by component-specific rules; ensures modal/card text uses system-ui. */
 html,
-body,
-button,
-input,
-select,
-textarea,
-#root {
-  font-family: Inter, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+body {
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", sans-serif;
+}
+
+/* Ensure modal and card containers also use the system font stack —
+   Tailwind/windicants may inject font-family; this rule guarantees the fallback. */
+@layer components {
+  .font-sans-serif {
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", sans-serif;
+  }
 }
 
 body {

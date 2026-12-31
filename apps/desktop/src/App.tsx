@@ -709,7 +709,10 @@ function cleanMetaText(value?: string | null): string {
 function friendlyDestination(path?: string | null): string {
   const p = (path ?? '').trim();
   if (!p) return 'Not set';
-  if (/com\.adm\.desktop|\/Android\/data\//i.test(p)) return 'App storage (default)';
+  // Show public ADM folder instead of app-private Android/data/... path
+  if (/com\.adm\.desktop|\/Android\/data\//i.test(p)) {
+    return '/storage/emulated/0/Download/ADM';
+  }
   return p;
 }
 
@@ -1207,10 +1210,17 @@ export default function App() {
       });
     });
 
+    // Normalize URL for comparison: lowercase, strip query string and fragment
+    function normalizeCapturedUrl(url: string): string {
+      return url.toLowerCase().split('?')[0].split('#')[0];
+    }
+
     const unlistenCapture = listen<CapturedMediaItem>('browser-media-captured', (event) => {
       const captured = event.payload;
       setScannedLinks((prev) =>
-        prev.some((x) => x.url === captured.url) ? prev : [captured, ...prev]
+        prev.some((x) => normalizeCapturedUrl(x.url) === normalizeCapturedUrl(captured.url))
+          ? prev
+          : [captured, ...prev]
       );
     });
 
@@ -2433,11 +2443,23 @@ export default function App() {
       setQpSelectedSubtitleIdxs([]);
       return;
     }
+    // Returns true if s looks like a bare hostname (e.g. "google.com") without a path.
+    function isBareHostname(s: string): boolean {
+      if (!s || s.trim().length === 0) return false;
+      const t = s.trim().toLowerCase();
+      if (!t.includes('.') || t.includes('/')) return false;
+      // Remove optional port number and check if remaining is a valid hostname
+      const afterHost = t.replace(/^([^:]+)(:\d+)?$/, '$1');
+      return /^[a-z0-9][a-z0-9.-]*\.[a-z]{2,}$/.test(afterHost);
+    }
+
     const activeTabTitle = tabs.find((t) => t.id === activeTabId)?.title;
     const admPageTitle = (window as any).__admPageTitle;
+    // Filter out bare hostnames (e.g. "google.com") so they don't become the filename.
+    const cleanAdmPageTitle = isBareHostname(admPageTitle) ? '' : admPageTitle;
     const resolvedPageTitle =
-      admPageTitle && admPageTitle !== 'New Tab'
-        ? admPageTitle
+      cleanAdmPageTitle && cleanAdmPageTitle !== 'New Tab'
+        ? cleanAdmPageTitle
         : activeTabTitle && activeTabTitle !== 'New Tab'
           ? activeTabTitle
           : browseResult?.title || undefined;
@@ -6995,14 +7017,14 @@ export default function App() {
                 filename: payload.filename,
                 destination: payload.destination,
                 startImmediately: payload.startImmediately,
-                wifi_only: payload.wifiOnly,
-                source_page: payload.sourcePage ?? null,
+                wifiOnly: payload.wifiOnly,
+                sourcePage: payload.sourcePage ?? null,
                 headers: payload.headers ?? null,
-                media_type: payload.mediaType ?? null,
-                duration_secs: payload.durationSecs ?? null,
+                mediaType: payload.mediaType ?? null,
+                durationSecs: payload.durationSecs ?? null,
                 resolution: payload.resolution ?? null,
-                parts_total: payload.partsTotal ?? null,
-                can_resume: payload.canResume ?? null,
+                partsTotal: payload.partsTotal ?? null,
+                canResume: payload.canResume ?? null,
                 subtitles: payload.subtitles,
               },
             });

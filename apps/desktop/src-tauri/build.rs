@@ -3551,6 +3551,7 @@ class MainActivity : TauriActivity() {
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
         setPadding(dp(4), dp(22), dp(4), dp(22))
         gravity = Gravity.CENTER
+        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
       }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
     } else {
       for (obj in enabledItems) {
@@ -4317,8 +4318,9 @@ class MainActivity : TauriActivity() {
             currentPageHost = URL(finalUrl).host.lowercase()
           } catch (_: Exception) {
           }
-          syncActiveTab(finalUrl, title.ifBlank { hostOf(finalUrl) })
-          recordHistory(finalUrl, title.ifBlank { hostOf(finalUrl) })
+          // Don't overwrite a real page title with a bare hostname; preserve the title as-is
+          syncActiveTab(finalUrl, title)
+          recordHistory(finalUrl, title)
         } else if (local && (finalUrl.startsWith("http://tauri.localhost") || finalUrl.startsWith("http://127.0.0.1") || finalUrl.startsWith("http://localhost"))) {
           lastLocalUiUrl = finalUrl
         }
